@@ -111,6 +111,9 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 | | products of complete P only | one rank per (k, spin, band, atom), as for $\rho^a_{ij}$ |
 | | on-site terms | the owner of the atom |
 | | total | one global sum over these contributions |
+| Wannier overlaps | $M(\mathbf k,\mathbf b)$ | the group of k owns the link. It receives the coefficients of k + b, matched by the identity of G **including the shift** by a reciprocal vector, never by row number, and the amplitudes P of k + b. Smooth part: sum over the group; atom part: one rank per atom |
+| | $A(\mathbf k)$ | inside the group of k: smooth part summed over the group, atom part from one rank per atom |
+| | localization | M, A and eigenvalues to all ranks or to one; first version: one process |
 
 The two boxes differ if `ecutrho` > 4 `ecutwfc`. The sum over P in every application belongs to the kernel and is part of T0.4 and T2.3.
 
