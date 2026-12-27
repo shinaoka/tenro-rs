@@ -82,13 +82,17 @@ With several groups each SCF step needs these exchanges:
 | Step | Exchange |
 |---|---|
 | Occupations | all eigenvalues to all groups; one global chemical potential |
-| Smooth density | weighted sum over groups, between ranks that hold the same part of the grid |
+| Smooth density inside a group | with whole FFTs of distributed bands, each rank has the full box of its own bands: reduce-scatter to the owners of the grid parts. With a distributed FFT: none |
+| Smooth density between groups | weighted sum between ranks that hold the same part of the grid |
 | Occupation matrices | weighted sum over groups and bands to the owner of the atom |
+| Augmentation charge | the owner of the atom computes it in G space from the occupation matrices; reduce-scatter to the owners of the dense G vectors, in all groups |
 | Potential | computed once per grid part, or redundantly in each group after the sum |
+| Potential on the wavefunction box | with whole FFTs: gathered to every rank of the group, once per SCF step |
 | D | from the owner of the atom to every rank that holds its projectors, in all groups |
 | Energies, forces, stress | sums over the owners; each term counted once |
 
-The minimal test for this table is two groups of two ranks against a serial SCF.
+The minimal test for this table is two groups of two ranks, with bands on both ranks of a group, against a serial SCF: once norm-conserving, once ultrasoft and once PAW.
+Occupation matrices, augmented density, D and energies are compared, not only the electron count.
 
 ## Distributed FFT: pencil-rs
 
@@ -100,14 +104,14 @@ For **wavefunctions** only a sphere of coefficients is nonzero. For a box that h
 
 | | whole FFTs of distributed bands | full box, pencil-rs | sphere columns only |
 |---|---|---|---|
-| Exchange per transform | the sphere, once | the box, once per change of axis | $\pi/16 \approx 0.20$ of the box, once |
+| From the G layout of GEMM to that of the FFT | the sphere, once | the sphere, once | the sphere, once (none if the columns are the GEMM layout) |
+| Exchanges inside the FFT | none | the box, once per change of axis | $\pi/16 \approx 0.20$ of the box, once |
 | 1D transforms (full box = 1), empty lines skipped along the first axis only | 0.73 | 1 | — |
 | the same, skipped along the first and second axis | 0.57 | — | 0.57 |
 | Scales to more ranks than bands | no | yes | yes, up to the number of planes |
 | State | local FFT; zero columns to be added | available | missing |
 
-The counts are for an ideal sphere in a cubic box: $(\pi/16+1/2+1)/3$ and $(\pi/16+1+1)/3$. The exchange row counts one transpose inside the FFT; the way from the G layout
-of GEMM to the layout of the FFT and back comes on top and differs between the variants. The numbers are operation counts, not timings. Latency, message sizes and cache use can reverse the order. **Task T0.3 measures all three**
+The counts are for an ideal sphere in a cubic box: $(\pi/16+1/2+1)/3$ and $(\pi/16+1+1)/3$. Exchanges are counted per direction. The numbers are operation counts, not timings. Latency, message sizes and cache use can reverse the order. **Task T0.3 measures all three**
 for small and large boxes and rank counts, as complete round trips that start and end in the same G layout; the result decides whether a sphere plan is written. If it is, it belongs in pencil-rs, because it needs only a set of
 columns and no physics. The first candidate also defines the single-node and the GPU case.
 
