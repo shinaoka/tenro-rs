@@ -72,33 +72,49 @@ threads instead, and the block size is normally one.
 
 ## Distribution over ranks (CPU)
 
-1. k points and spins over groups of ranks. Little communication; always used first.
-2. Bands within a group for the FFT, G columns within a group for GEMM. The switch is an all-to-all, planned once per k point,
-   as in `Wave_functions_fft` of SIRIUS.
-3. The dense grid over all ranks of a group.
-4. On-site atoms over all ranks.
+The ranks are divided into **k groups**. Each k point and spin belongs to one group; this division is always used first because it needs little communication.
 
-**In every application of H and S**, and in every projection used for the density: the amplitudes $P=\beta^\dagger\psi$ of a chunk of projectors are summed over the ranks that share the
-G vectors, before they are multiplied by D and q. H and S use the same sums. The time of this reduction belongs to the kernel and is part of T0.4 and T2.3.
+### One owner for everything
 
-With several groups each SCF step needs these exchanges:
+Every quantity that is summed or updated has exactly one owner. Copies are read-only and are made after the update. This rule prevents double counting.
 
-| Step | Exchange |
-|---|---|
-| Occupations | all eigenvalues to all groups; one global chemical potential |
-| Smooth density inside a group | with whole FFTs of distributed bands, each rank has the full box of its own bands: reduce-scatter to the owners of the grid parts. With a distributed FFT: none |
-| Wavefunction box to dense box | the boxes differ if `ecutrho` > 4 `ecutwfc`: the smooth density goes to G space, and its components are sent to the owners of the same G on the dense box (zero elsewhere) |
-| Smooth density between groups | weighted sum between ranks that hold the same part of the grid |
-| Occupation matrices | weighted sum over groups and bands to the owner of the atom |
-| Augmentation charge | the owner of the atom computes it in G space from the occupation matrices; reduce-scatter over all ranks to one owner of each dense G vector, then broadcast to the ranks that hold this G in the other groups |
-| Potential | computed once per grid part, or redundantly in each group after the sum |
-| Potential on the wavefunction box | the adjoint of the box map: components inside the wavefunction box are selected in G space and sent back. With whole FFTs, then gathered to every rank of the group. Once per SCF step |
-| D | from the owner of the atom to every rank that holds its projectors, in all groups |
-| Energies, forces, stress | sums over the owners; each term counted once |
+| Data | Owner | Read-only copies |
+|---|---|---|
+| Coefficients $c_{G n}$ of a block | in the group, one rank per G vector (layout of GEMM). For whole FFTs the block is moved to one rank per band and back | — |
+| Subspace matrices, Ritz values, band norms | result of a sum over the group | identical on all ranks of the group |
+| Projector amplitudes $P=\beta^\dagger\psi$ | result of a sum over the group | identical on all ranks of the group |
+| Occupations, chemical potential | one global calculation from all eigenvalues | all ranks |
+| Dense fields: density, magnetization, potentials, in real space and G space | one rank per part of the grid, among the **grid ranks**: a chosen subset of all ranks, up to all. For small cells it is smaller | none on the dense grid |
+| $V_{\mathrm{eff}}$ on the wavefunction box | derived from the dense field | every group: per rank the full box (whole FFTs) or its part (distributed FFT) |
+| $\rho^a_{ij}$, D, on-site energies of atom a | one rank per atom, among all ranks | D: all ranks that hold projectors of a, in all groups. $\rho^a_{ij}$: where the augmentation charge is formed |
+| Mixer history | with the owners of the dense fields and of the atoms | coefficients of the mixing on all of them, from globally summed inner products |
 
-The minimal test for this table is two groups of two ranks, with bands on both ranks of a group, against a serial SCF: once norm-conserving, once ultrasoft and once PAW,
-the last two with unequal boxes and with the atoms owned by different groups.
-Occupation matrices, augmented density, D and energies are compared, not only the electron count.
+### Exchanges
+
+| When | Step | Exchange |
+|---|---|---|
+| Each application of H and S | local part | block to the FFT layout and back |
+| | nonlocal part | sum of the local parts of P over the group; then each rank forms its rows of $\beta DP$ and $\beta qP$ without further exchange. H and S share the sum |
+| Each solver step | subspace matrices, norms | sum over the group (`BlockMetric`) |
+| Density | smooth part | each rank accumulates its bands (whole FFTs) or its part of the box (distributed FFT); sum over bands, k points and spins into the G components of the wavefunction box; these go to the owners of the same G on the dense grid |
+| | $\rho^a_{ij}$ | P is replicated in a group, so **one** rank contributes for each (k, spin, band, atom); sum over all ranks to the owner of the atom |
+| | symmetrization | G components and $\rho^a_{ij}$ go to the owners of their images |
+| | augmentation charge | $\rho^a_{ij}$ to the owners of the dense G vectors; each adds the charge of all atoms at its G vectors |
+| Mixing | inner products | one global sum over the owners |
+| Potential | Hartree, XC, gradients | distributed FFTs of the grid ranks |
+| | augmentation part of D (adjoint of the augmentation charge) | the owners of the dense G vectors contract $V_Q$ with $Q_{ij}(\mathbf G)$ over **all** dense G vectors they own; the parts are summed to the owner of the atom |
+| | on-site part of D | none; done by the owner of the atom, which then sends D out |
+| | $V_{\mathrm{eff}}$ for the wavefunctions | components inside the wavefunction box to every group: the adjoint of the step of the smooth density |
+| Energy, forces, stress | all terms | each owner adds its part; terms built from P follow the rule for $\rho^a_{ij}$; one global sum |
+
+The two boxes differ if `ecutrho` > 4 `ecutwfc`. The sum over P in every application belongs to the kernel and is part of T0.4 and T2.3.
+
+### Tests
+
+- Each exchange that has an adjoint is tested with it: smooth density with $V_{\mathrm{eff}}$ on the box, augmentation charge with the augmentation part of D, with random fields that are nonzero outside
+  the wavefunction box.
+- $\rho^a_{ij}$, augmented density, D, energies, forces and stress of two groups of two ranks agree with a serial SCF: once norm-conserving, once ultrasoft and once PAW, the last two with unequal boxes,
+  with bands and G vectors on both ranks of a group, projectors nonzero on both, and atoms owned by ranks of different groups.
 
 ## Distributed FFT: pencil-rs
 

@@ -101,7 +101,8 @@ pub struct OnsiteBatch { species: SpeciesId, data: Tensor<Complex64> /* f64 wher
 pub trait BlockMetric<T> {
     /// A^† B per slot, equal on every rank of the group.
     fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()>;
-    fn norms_sq(&self, a: &WaveBlock<T>, out: &mut [T]) -> Result<()>;
+    /// [band, slot], on the device of the block.
+    fn norms_sq(&self, a: &WaveBlock<T>, out: &mut Tensor<T>) -> Result<()>;
 }
 
 pub trait BlockOperator<T> {

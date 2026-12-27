@@ -45,7 +45,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T2.2 | `atoms`: projector tables, blocks, gradient and strain derivatives; Q(G); structure factors | T1.1, T2.1 | values against SIRIUS; derivatives by finite differences |
 | T2.3 | `operator`: block H and S | T2.2 | equals the dense matrix, also with G vectors split over ranks and a projector nonzero on all of them; Hermitian; CPU gate of `performance.md` |
 | T2.4 | `eigen`: block Davidson over `BlockOperator` and `BlockMetric` | T0.5 | random and degenerate problems against dense solutions; two slots that lock different numbers of bands; rows split over two ranks give the Ritz values, residuals and locked bands of the serial run; no false convergence |
-| T2.5 | `density`: valence density, occupation matrices, augmentation charge and its adjoint, symmetrization (G vectors and occupation matrices) | T1.1, T1.3, T2.2 | electron number; adjointness to rounding |
+| T2.5 | `density`: valence density, occupation matrices, augmentation charge and its adjoint, symmetrization (G vectors and occupation matrices) | T1.1, T1.3, T2.2 | electron number; adjointness to rounding, also across ranks and for potentials outside the wavefunction box; occupation matrices equal the serial ones with G vectors split over ranks |
 | T2.6 | `potential`: Hartree, local, LDA and GGA by xcx | T2.1 | derivative of the discrete energy; values against SIRIUS |
 | T2.7 | `onsite`: Coulomb tensors, XC on the angular grid, derivatives for each spin | T1.1, T1.2, T0.2 | finite differences; energies and D against SIRIUS |
 
@@ -75,7 +75,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | Task | Work | Needs | Accepted when |
 |---|---|---|---|
 | T5.0 | GPU prototype: batched FFT, one fused kernel, projector GEMM; choice of the way to write device kernels. SIRIUS on the same GPU: H and S, SCF and memory with the inputs and drivers of T0.2 | decision 15, T0.2, T0.4 | decision 17 closed; GPU references stored; block of k points and FFT batch measured |
-| T5.1 | FFT, H and S, residuals, subspace steps on the device, k blocks | T2.1–T2.4, T5.0 | CPU results within rounding; no transfer to the host inside Davidson except the small matrices that are solved there; GPU gate for H |
+| T5.1 | FFT, H and S, residuals, subspace steps on the device, k blocks | T2.1–T2.4, T5.0 | CPU results within rounding; no transfer to the host inside Davidson except small per-band and subspace data (projected matrices if they are solved there, residual norms and lock decisions), whose cost is included in the timing; GPU gate for H |
 | T5.2 | Density, augmentation, potentials and on-site terms on the device | T3.3, T5.1 | same SCF as the CPU; SCF gate on the GPU |
 | T5.3 | Throughput: many small calculations on one GPU | T5.2 | calculations per hour recorded for the gate cases |
 
