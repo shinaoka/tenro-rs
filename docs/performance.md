@@ -35,6 +35,17 @@ FFTs dominate small cells, GEMM and the eigensolver large ones. Everything else 
 - Dense-grid fields: real; distributed over ranks as a pencil-rs array in MPI runs.
 - On-site data: `[pair, component, atom]`, grouped by species, so that all atoms of a species form one batch.
 
+### Full sphere and Γ
+
+Two modes, chosen once per calculation and part of the type of a wavefunction block:
+
+- **Full**: complex coefficients on the whole sphere; ordinary complex inner products. Always valid.
+- **Real Γ**: only for k = 0, collinear or unpolarized, with a real Hamiltonian. Half of the sphere is stored for real orbitals. The inner product is real:
+  $\langle a|b\rangle = 2\,\mathrm{Re}\sum_{G>0}a_G^*b_G + a_0b_0$, where the sum runs over one of each pair ±G and $a_0$ is real. GEMMs are real GEMMs on the
+  coefficients as pairs of reals, with a correction for G = 0. Two bands share one complex FFT; an odd last band goes alone. Spinors never use this mode.
+
+Projections, overlaps, H, S, residual norms and densities of the Γ mode are tested against the full mode.
+
 ### Batches over k points
 
 For small cells one k point does not fill a GPU. The number of plane waves differs between k points, but the FFT box does not.
@@ -42,7 +53,10 @@ Therefore blocks of several k points use padded arrays `[G_max, spinor, band, k]
 
 - FFT: any set of (band, k) pairs forms one batch. Each k point has its own map from the sphere to the box.
 - GEMM: rows beyond the true length are zero, so inner products are unchanged. The padding costs the spread of the sphere sizes.
-- Davidson: the k points of a block advance together. A converged k point leaves the block.
+- Every block carries an ordered list of k and spin identities. The operator looks up its FFT maps, kinetic energies and projectors by identity, never by
+  position or length.
+- Davidson: the k points of a block advance together, but lock bands at different rates. The number of new vectors per k point is kept beside the block; unused columns
+  are zero and are excluded from orthogonalization. When a k point has converged, the block is compacted and its identity list changes with it.
 - Subspace problems: a batch of matrices of equal size. Open: speed of batched Hermitian eigensolvers on CUDA for sizes of 20–200.
 
 A block of one k point is the ordinary case, so the interfaces take blocks everywhere. On CPUs k points are distributed over ranks and
@@ -63,6 +77,19 @@ threads instead, and the block size is normally one.
 3. The dense grid over all ranks of a group.
 4. On-site atoms over all ranks.
 
+With several groups each SCF step needs these exchanges:
+
+| Step | Exchange |
+|---|---|
+| Occupations | all eigenvalues to all groups; one global chemical potential |
+| Smooth density | weighted sum over groups, between ranks that hold the same part of the grid |
+| Occupation matrices | weighted sum over groups and bands to the owner of the atom |
+| Potential | computed once per grid part, or redundantly in each group after the sum |
+| D | from the owner of the atom to every rank that holds its projectors, in all groups |
+| Energies, forces, stress | sums over the owners; each term counted once |
+
+The minimal test for this table is two groups of two ranks against a serial SCF.
+
 ## Distributed FFT: pencil-rs
 
 [pencil-rs](https://github.com/tensor4all/pencil-rs) provides the distributed FFT on CPUs. For the **dense grid** (density, Hartree, GGA
@@ -74,12 +101,14 @@ For **wavefunctions** only a sphere of coefficients is nonzero. For a box that h
 | | whole FFTs of distributed bands | full box, pencil-rs | sphere columns only |
 |---|---|---|---|
 | Exchange per transform | the sphere, once | the box, once per change of axis | $\pi/16 \approx 0.20$ of the box, once |
-| 1D transforms (full box = 1) | 0.57 with skipping of zero columns | 1 | 0.57 |
+| 1D transforms (full box = 1), empty lines skipped along the first axis only | 0.73 | 1 | — |
+| the same, skipped along the first and second axis | 0.57 | — | 0.57 |
 | Scales to more ranks than bands | no | yes | yes, up to the number of planes |
 | State | local FFT; zero columns to be added | available | missing |
 
-The numbers are operation counts, not timings. Latency, message sizes and cache use can reverse the order. **Task T0.3 measures all three**
-for small and large boxes and rank counts; the result decides whether a sphere plan is written. If it is, it belongs in pencil-rs, because it needs only a set of
+The counts are for an ideal sphere in a cubic box: $(\pi/16+1/2+1)/3$ and $(\pi/16+1+1)/3$. The exchange row counts one transpose inside the FFT; the way from the G layout
+of GEMM to the layout of the FFT and back comes on top and differs between the variants. The numbers are operation counts, not timings. Latency, message sizes and cache use can reverse the order. **Task T0.3 measures all three**
+for small and large boxes and rank counts, as complete round trips that start and end in the same G layout; the result decides whether a sphere plan is written. If it is, it belongs in pencil-rs, because it needs only a set of
 columns and no physics. The first candidate also defines the single-node and the GPU case.
 
 ## One GPU
@@ -105,12 +134,12 @@ Same dataset, cutoffs, k points, convergence and hardware; the median of repeate
 
 | Gate | CPU | One GPU |
 |---|---|---|
-| Time of one application of H and S to a block | not above SIRIUS and QE | not above SIRIUS |
+| Time of one application of H and S to the same block (driver program linked to SIRIUS) | not above SIRIUS | not above SIRIUS |
 | Time to a converged SCF | not above SIRIUS and QE | not above SIRIUS |
 | Peak memory | not above 1.1 × SIRIUS | not above 1.1 × SIRIUS |
 | Allocations inside the Davidson loop after warm-up | none | none |
 
-QE offers a timer for H as a whole, so the first row compares with QE by its own printed timings. SIRIUS and QE are run as unmodified programs, each with
+QE is compared only by complete SCF runs: its printed kernel timers cover a different amount of work. SIRIUS and QE are run as unmodified programs, each with
 its best thread and rank settings.
 
 Cases: Si (small, many k points), Al or Cu (metal, dense k mesh), a transition-metal oxide (hard projectors), a slab, and a cell of several
@@ -130,6 +159,6 @@ Checked on 2026-12-28 (tenferro-rs fdb685c1d, tenferro-sci-rs 9f8f3f9, pencil-rs
 | MPI collectives on tensors | host point-to-point only ([tenferro-rs#2655](https://github.com/tensor4all/tenferro-rs/issues/2655)) | tenferro-mpi |
 | Block Davidson for generalized problems | re-exported but not validated; one process | `tenro-planewave::eigen` |
 | Large distributed subspace eigenproblem | CPU version exists, tuning open ([dlinalg-rs#14](https://github.com/tensor4all/dlinalg-rs/issues/14)) | dlinalg-rs |
-| User-written device kernels | open (decision 17) | T5.1, or the GPU prototype |
+| User-written device kernels | open (decision 17) | T5.0, or the GPU prototype |
 | Distributed FFT on device buffers, GPU-aware MPI | missing; last stage, if needed | pencil-rs, tenferro-mpi |
 | AMD GPUs | not supported | later |

@@ -20,7 +20,8 @@ The formulation allows the terms to be switched on in this order, so that a diff
 2. Ultrasoft: S, augmentation charge, the integral of V with Q.
 3. PAW: on-site energies and their derivatives.
 
-Forces and stress follow the same order, term by term, against finite differences of the same energy term.
+Forces and stress follow the same order. Single terms are compared with finite differences at frozen coefficients, occupations and eigenvalues, including the overlap constraint.
+Only the total is compared with finite differences of reconverged free energies: the response of the states cancels in the total, not term by term.
 
 ## Reference programs
 
@@ -47,11 +48,13 @@ programs to the same limit is shown instead.
 
 UPF files are downloaded by a script that knows URL and SHA-256, into a cache outside the repository. Tests that need a file are skipped locally with a
 message when it is absent; in the nightly run its absence is a failure. First set: Si, O, Al, Fe and Ti from pslibrary (PAW and ultrasoft), and
-norm-conserving files for the same elements.
+norm-conserving files for the same elements, at least one of them without partial waves. For stage 4 also Cu, Sr and V.
 
 ## Physical checks
 
 - Translation, rotation and permutation of atoms; supercell against primitive cell; symmetric against full k mesh.
 - The same result for different numbers of ranks and threads, and for CPU and GPU, within rounding.
 - The converged energy does not depend on mixing, start vectors or single-precision start.
+- Two k groups of two ranks each against a serial run.
+- An antiferromagnetic cell with symmetry on and off; a magnetic cell with nonzero forces.
 - Later: equations of state against the all-electron ACWF data (CC BY 4.0).

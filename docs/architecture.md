@@ -12,11 +12,11 @@ A part becomes a crate only if at least one of these holds. Everything else is a
 
 | Crate | Contents | Depends on | MPI / GPU |
 |---|---|---|---|
-| `tenro-atomdata` | dataset readers, internal dataset form, radial grids and integrals, spherical Bessel transforms, real harmonics, Gaunt coefficients | — | no / no |
-| `tenro-crystal` | cell, k mesh, symmetry (moyo), Ewald energy, force and stress | — | no / no |
+| `tenro-atomdata` | dataset readers, internal dataset form, radial grids and integrals, spherical Bessel transforms, real harmonics and their rotations, Gaunt coefficients, transforms of the augmentation functions Q(G) and Q(b) | — | no / no |
+| `tenro-crystal` | cell, k mesh, symmetry operations, atom maps and shifts (moyo), Ewald energy, force and stress | — | no / no |
 | `tenro-scf-tools` | occupations and chemical potential, Anderson mixing over a vector with a metric | — | no / no |
 | `tenro-wannier` | b vectors, disentanglement, localization, interpolation, Wannier90 files | `crystal` | no / no |
-| `tenro-onsite` | on-site energies, their derivatives, precomputed tensors, q, Q(b) | `atomdata` | no / optional |
+| `tenro-onsite` | on-site energies, their derivatives, precomputed tensors; PAW species only | `atomdata` | no / optional |
 | `tenro-planewave` | everything that touches the plane-wave layout (below) | `atomdata`, `crystal` | yes / yes |
 | `tenro` | SCF driver, bands, relaxation, PAW overlaps for Wannier functions, input and output; binary `tenro-cli` | all | yes / yes |
 
@@ -34,6 +34,7 @@ atoms     projector tables and blocks, augmentation functions, structure factors
 operator  block application of H and S
 eigen     block Davidson; knows only the BlockOperator trait
 density   valence density, occupation matrices, augmentation charge, symmetrization
+          (operations from crystal, rotation of harmonics from atomdata)
 potential Hartree, local, XC
 forces    force and stress terms
 ```
@@ -80,22 +81,32 @@ pub struct Species {
 
 pub enum SpinMode { Unpolarized, Collinear, Spinor }
 
-/// Wavefunctions of one or more k points: [G_max, n_spinor, band, k].
-pub struct WaveBlock<T> { data: Tensor<Complex<T>>, n_g: Vec<usize> /* true length per k */ }
+pub struct KsId { k: usize, spin: usize }
+pub enum GSphere { Full, RealGamma }         // performance.md, "Full sphere and Γ"
+
+/// Wavefunctions of one or more k points: [G_max, n_spinor, band, slot].
+pub struct WaveBlock<T> {
+    data: Tensor<Complex<T>>, sphere: GSphere,
+    slots: Vec<KsId>,        // which k and spin each slot holds
+    n_g: Vec<usize>,         // true length per slot
+    n_band: Vec<usize>,      // active bands per slot
+}
 
 /// On-site matrices of all atoms of one species: [pair, component, atom], pairs packed (i <= j).
 /// component = 1 (unpolarized), 2 (collinear), 4 (spinor: charge and three magnetization parts).
 pub struct OnsiteBatch { species: SpeciesId, data: Tensor<Complex64> /* f64 where real */ }
 
 pub trait BlockOperator<T> {
-    /// Writes H psi and S psi for a block. `spsi` is None when S = 1 for all species.
+    /// Writes H psi and S psi for a block. `s` is None when S = 1 for all species.
+    /// The k points and spins are those of `psi.slots`; the outputs must have the same slots.
     fn apply(&mut self, psi: &WaveBlock<T>, h: &mut WaveBlock<T>, s: Option<&mut WaveBlock<T>>) -> Result<()>;
-    fn diagonals(&self) -> (&Tensor<T>, Option<&Tensor<T>>);   // for the preconditioner
+    /// Diagonals of H and S for one slot identity, for the preconditioner.
+    fn diagonals(&self, id: KsId) -> Result<(&[T], Option<&[T]>)>;
 }
 ```
 
 Consequences of one formulation for speed: a species without augmentation adds nothing to S and to the augmentation charge; a species without
-partial waves is not passed to `tenro-onsite`. The test is made once per species, not per atom. If S = 1 for all species, the solver skips every product
+partial waves is not passed to `tenro-onsite`. The transforms Q(G) and Q(b) are in `atomdata`, because ultrasoft species need them too. The test is made once per species, not per atom. If S = 1 for all species, the solver skips every product
 with S.
 
 ## SCF driver
@@ -124,7 +135,7 @@ the kernels. Therefore functions are ported and the structure is not.
 | Target | Source in SIRIUS | Change |
 |---|---|---|
 | `planewave::sphere` | `core/fft/gvec` | plain data; no FFT library handle |
-| `atomdata` | `core/sht`, `core/sf`, `radial` | pure functions |
+| `atomdata` | `core/sht`, `core/sf`, `radial` | pure functions; **not** `core/sht/lebedev_grids.hpp` (below) |
 | `planewave::atoms` | `beta_projectors`, `density/augmentation_operator` | tables from `atomdata`; derivatives from the same generator |
 | `planewave::operator` | `hamiltonian/local_operator`, `non_local_operator` | batches of bands and k points |
 | `planewave::eigen` | `hamiltonian/davidson.hpp`, `residuals.hpp` | no context; no LAPW branches; k blocks |
@@ -133,6 +144,9 @@ the kernels. Therefore functions are ported and the structure is not.
 | `scf-tools` | `mixer` (stabilized Anderson) | one flat vector and a metric |
 | `planewave::forces` | `geometry` | one function per term |
 | `tenro` (relaxation) | `vcsqnm` | check its own notice first |
+
+`lebedev_grids.hpp` is third-party code distributed through CCL, whose header asks for a citation and states no licence. It is not ported. Rules are generated from published
+orbit parameters; `sphaira-grid` (MIT/Apache-2.0) has such an implementation. Before porting any file, check that its own header does not name another origin.
 
 Each ported file starts with the origin (file, commit), the copyright line and `SPDX-License-Identifier: BSD-3-Clause`. A crate with such files has the licence
 `(MIT OR Apache-2.0) AND BSD-3-Clause`.
