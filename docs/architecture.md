@@ -108,8 +108,9 @@ pub trait BlockOperator<T> {
     /// Writes H psi and S psi for a block. `s` is None when S = 1 for all species.
     /// The k points and spins are those of `psi.slots`; the outputs must have the same slots.
     fn apply(&mut self, psi: &WaveBlock<T>, h: &mut WaveBlock<T>, s: Option<&mut WaveBlock<T>>) -> Result<()>;
-    /// Diagonals of H and S for one slot identity, for the preconditioner.
-    fn diagonals(&self, id: KsId) -> Result<(&[T], Option<&[T]>)>;
+    /// Diagonals of H and S for the slots of `slots`, [G_max, spinor, slot], on the device of the block.
+    /// Written into buffers of the caller; needed again only when the slots or the potential change.
+    fn diagonals(&self, slots: &[KsId], h: &mut Tensor<T>, s: Option<&mut Tensor<T>>) -> Result<()>;
 }
 ```
 

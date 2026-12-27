@@ -78,6 +78,9 @@ threads instead, and the block size is normally one.
 3. The dense grid over all ranks of a group.
 4. On-site atoms over all ranks.
 
+**In every application of H and S**, and in every projection used for the density: the amplitudes $P=\beta^\dagger\psi$ of a chunk of projectors are summed over the ranks that share the
+G vectors, before they are multiplied by D and q. H and S use the same sums. The time of this reduction belongs to the kernel and is part of T0.4 and T2.3.
+
 With several groups each SCF step needs these exchanges:
 
 | Step | Exchange |
@@ -137,7 +140,8 @@ over the real type.
 
 ## Gates
 
-Same dataset, cutoffs, k points, convergence and hardware; the median of repeated runs is recorded.
+Same dataset, cutoffs, k points, convergence and hardware; the median of repeated runs is recorded. Peak memory is the sum over all processes of the job of their maximum resident
+size (on a GPU: the maximum device memory), measured in the same way and with the same ranks for all programs.
 
 | Gate | CPU | One GPU |
 |---|---|---|
