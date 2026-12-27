@@ -29,7 +29,7 @@ Modules of `tenro-planewave`, in dependency order:
 comm      communicator trait: one rank, simulated ranks, MPI
 sphere    G and k+G spheres, columns, maps to FFT boxes, distribution
 fft       wavefunction and dense-grid transforms; the variants of performance.md
-fields    dense-grid and G-space fields
+fields    dense-grid and G-space fields; map between the wavefunction box and the dense box and its adjoint, across ranks
 atoms     projector tables and blocks, augmentation functions, structure factors
 operator  block application of H and S
 eigen     block Davidson; knows only the BlockOperator trait
@@ -106,7 +106,9 @@ pub trait BlockOperator<T> {
 ```
 
 Consequences of one formulation for speed: a species without augmentation adds nothing to S and to the augmentation charge; a species without
-partial waves is not passed to `tenro-onsite`. The transforms Q(G) and Q(b) are in `atomdata`, because ultrasoft species need them too. The test is made once per species, not per atom. If S = 1 for all species, the solver skips every product
+partial waves is not passed to `tenro-onsite`. The transforms of pair functions are in `atomdata`, because ultrasoft species need them too. There are two
+tables with separate names and types: the **augmentation** transform (function of the file, used in the SCF) and the **overlap** transform (all-electron minus smooth partial waves,
+used for Wannier functions). For ultrasoft data the second falls back to the first. They agree only at zero. The test is made once per species, not per atom. If S = 1 for all species, the solver skips every product
 with S.
 
 ## SCF driver

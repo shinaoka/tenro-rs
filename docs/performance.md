@@ -56,7 +56,8 @@ Therefore blocks of several k points use padded arrays `[G_max, spinor, band, k]
 - Every block carries an ordered list of k and spin identities. The operator looks up its FFT maps, kinetic energies and projectors by identity, never by
   position or length.
 - Davidson: the k points of a block advance together, but lock bands at different rates. The number of new vectors per k point is kept beside the block; unused columns
-  are zero and are excluded from orthogonalization. When a k point has converged, the block is compacted and its identity list changes with it.
+  are zero and are excluded from orthogonalization. Projected problems are solved in batches of equal **active** dimension, the rest one by one; zero padding there would make
+  the overlap singular. When a k point has converged, the block is compacted and its identity list changes with it.
 - Subspace problems: a batch of matrices of equal size. Open: speed of batched Hermitian eigensolvers on CUDA for sizes of 20–200.
 
 A block of one k point is the ordinary case, so the interfaces take blocks everywhere. On CPUs k points are distributed over ranks and
@@ -83,15 +84,17 @@ With several groups each SCF step needs these exchanges:
 |---|---|
 | Occupations | all eigenvalues to all groups; one global chemical potential |
 | Smooth density inside a group | with whole FFTs of distributed bands, each rank has the full box of its own bands: reduce-scatter to the owners of the grid parts. With a distributed FFT: none |
+| Wavefunction box to dense box | the boxes differ if `ecutrho` > 4 `ecutwfc`: the smooth density goes to G space, and its components are sent to the owners of the same G on the dense box (zero elsewhere) |
 | Smooth density between groups | weighted sum between ranks that hold the same part of the grid |
 | Occupation matrices | weighted sum over groups and bands to the owner of the atom |
-| Augmentation charge | the owner of the atom computes it in G space from the occupation matrices; reduce-scatter to the owners of the dense G vectors, in all groups |
+| Augmentation charge | the owner of the atom computes it in G space from the occupation matrices; reduce-scatter over all ranks to one owner of each dense G vector, then broadcast to the ranks that hold this G in the other groups |
 | Potential | computed once per grid part, or redundantly in each group after the sum |
-| Potential on the wavefunction box | with whole FFTs: gathered to every rank of the group, once per SCF step |
+| Potential on the wavefunction box | the adjoint of the box map: components inside the wavefunction box are selected in G space and sent back. With whole FFTs, then gathered to every rank of the group. Once per SCF step |
 | D | from the owner of the atom to every rank that holds its projectors, in all groups |
 | Energies, forces, stress | sums over the owners; each term counted once |
 
-The minimal test for this table is two groups of two ranks, with bands on both ranks of a group, against a serial SCF: once norm-conserving, once ultrasoft and once PAW.
+The minimal test for this table is two groups of two ranks, with bands on both ranks of a group, against a serial SCF: once norm-conserving, once ultrasoft and once PAW,
+the last two with unequal boxes and with the atoms owned by different groups.
 Occupation matrices, augmented density, D and energies are compared, not only the electron count.
 
 ## Distributed FFT: pencil-rs
