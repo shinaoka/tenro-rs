@@ -38,8 +38,8 @@ Each stored number records program, version or commit, input, dataset name and h
 | Total energy | 0.01 mRy/atom |
 | Energy differences | 0.001 mRy/atom |
 | Forces | 0.01 mRy/bohr |
-| Stress | 0.05 kbar |
-| Eigenvalues relative to the Fermi level | 0.1 meV |
+| Stress (QE values are converted to our sign, positive for tension, when read in; the conversion is tested with shear) | 0.05 kbar |
+| Eigenvalues relative to the Fermi level (metals) or the highest occupied level (insulators) of the same SCF mesh | 0.1 meV |
 
 These are targets. If a term cannot reach them because of a different but valid discretization, the cause is documented, and the convergence of both
 programs to the same limit is shown instead.
@@ -54,7 +54,8 @@ norm-conserving files for the same elements, at least one of them without partia
 
 - Translation, rotation and permutation of atoms; supercell against primitive cell; symmetric against full k mesh.
 - The same result for different numbers of ranks and threads, and for CPU and GPU, within rounding.
-- The converged energy does not depend on mixing, start vectors or single-precision start.
+- The converged energy does not depend on mixing, start vectors or single-precision start, for a system with one solution. Magnetic runs are compared only at equal moments.
+- Full and reduced k mesh give the same density, also for a mesh with lower symmetry than the crystal.
 - Two k groups of two ranks each against a serial run.
 - An antiferromagnetic cell with symmetry on and off; a magnetic cell with nonzero forces.
 - Later: equations of state against the all-electron ACWF data (CC BY 4.0).

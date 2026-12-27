@@ -44,7 +44,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T2.1 | `comm`, `sphere`, `fft`, `fields` with the map between the two boxes | T0.5 | round trips; the box map and its adjoint agree with the serial result for unequal boxes; same result for 1, 2, 4 ranks; no allocation after planning |
 | T2.2 | `atoms`: projector tables, blocks, gradient and strain derivatives; Q(G); structure factors | T1.1, T2.1 | values against SIRIUS; derivatives by finite differences |
 | T2.3 | `operator`: block H and S | T2.2 | equals the dense matrix; Hermitian; CPU gate of `performance.md` |
-| T2.4 | `eigen`: block Davidson over `BlockOperator` | T0.5 | random and degenerate problems against dense solutions; two slots that lock different numbers of bands; no false convergence |
+| T2.4 | `eigen`: block Davidson over `BlockOperator` and `BlockMetric` | T0.5 | random and degenerate problems against dense solutions; two slots that lock different numbers of bands; rows split over two ranks give the Ritz values, residuals and locked bands of the serial run; no false convergence |
 | T2.5 | `density`: valence density, occupation matrices, augmentation charge and its adjoint, symmetrization (G vectors and occupation matrices) | T1.1, T1.3, T2.2 | electron number; adjointness to rounding |
 | T2.6 | `potential`: Hartree, local, LDA and GGA by xcx | T2.1 | derivative of the discrete energy; values against SIRIUS |
 | T2.7 | `onsite`: Coulomb tensors, XC on the angular grid, derivatives for each spin | T1.1, T1.2, T0.2 | finite differences; energies and D against SIRIUS |
@@ -67,14 +67,14 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | Task | Work | Needs | Accepted when |
 |---|---|---|---|
 | T4.1 | Non-self-consistent runs: dense meshes and band paths | T3.3 | eigenvalues against QE |
-| T4.2 | M and A from PAW and ultrasoft states; atomic, SCDM and projectability starts | T2.7, T4.1 | identities of the book; the choice of Q(b) in QE settled by black-box runs; gauge-invariant spread against QE with Wannier90 |
+| T4.2 | M and A from PAW and ultrasoft states; atomic, SCDM and projectability starts | T1.5, T2.7, T4.1 | identities of the book; the choice of Q(b) in QE settled by black-box runs; gauge-invariant spread against QE with Wannier90 |
 | T4.3 | Complete run from input to interpolated bands | T1.5, T3.6, T4.2 | interpolated against direct bands of T4.1 for Si, Cu and SrVO3, and for both spins of Fe |
 
 ## Stage 5: one GPU
 
 | Task | Work | Needs | Accepted when |
 |---|---|---|---|
-| T5.0 | GPU prototype: batched FFT, one fused kernel, projector GEMM; choice of the way to write device kernels | decision 15, T0.4 | decision 17 closed; block of k points and FFT batch measured |
+| T5.0 | GPU prototype: batched FFT, one fused kernel, projector GEMM; choice of the way to write device kernels. SIRIUS on the same GPU: H and S, SCF and memory with the inputs and drivers of T0.2 | decision 15, T0.2, T0.4 | decision 17 closed; GPU references stored; block of k points and FFT batch measured |
 | T5.1 | FFT, H and S, residuals, subspace steps on the device, k blocks | T2.1–T2.4, T5.0 | CPU results within rounding; GPU gate for H |
 | T5.2 | Density, augmentation, potentials and on-site terms on the device | T3.3, T5.1 | same SCF as the CPU; SCF gate on the GPU |
 | T5.3 | Throughput: many small calculations on one GPU | T5.2 | calculations per hour recorded for the gate cases |

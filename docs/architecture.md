@@ -32,7 +32,7 @@ fft       wavefunction and dense-grid transforms; the variants of performance.md
 fields    dense-grid and G-space fields; map between the wavefunction box and the dense box and its adjoint, across ranks
 atoms     projector tables and blocks, augmentation functions, structure factors
 operator  block application of H and S
-eigen     block Davidson; knows only the BlockOperator trait
+eigen     block Davidson; knows only the traits BlockOperator and BlockMetric
 density   valence density, occupation matrices, augmentation charge, symmetrization
           (operations from crystal, rotation of harmonics from atomdata)
 potential Hartree, local, XC
@@ -95,6 +95,14 @@ pub struct WaveBlock<T> {
 /// On-site matrices of all atoms of one species: [pair, component, atom], pairs packed (i <= j).
 /// component = 1 (unpolarized), 2 (collinear), 4 (spinor: charge and three magnetization parts).
 pub struct OnsiteBatch { species: SpeciesId, data: Tensor<Complex64> /* f64 where real */ }
+
+/// Inner products over all plane waves of a k group: weights of the sphere mode and the sum over ranks
+/// are inside. `eigen` never forms a product, a norm or a decision from local rows.
+pub trait BlockMetric<T> {
+    /// A^† B per slot, equal on every rank of the group.
+    fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()>;
+    fn norms_sq(&self, a: &WaveBlock<T>, out: &mut [T]) -> Result<()>;
+}
 
 pub trait BlockOperator<T> {
     /// Writes H psi and S psi for a block. `s` is None when S = 1 for all species.
