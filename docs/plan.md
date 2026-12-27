@@ -43,8 +43,8 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 |---|---|---|---|
 | T2.1 | `comm`, `sphere`, `fft`, `fields` with the map between the two boxes | T0.5 | round trips; the box map and its adjoint agree with the serial result for unequal boxes; same result for 1, 2, 4 ranks; no allocation after planning |
 | T2.2 | `atoms`: projector tables, blocks, gradient and strain derivatives; Q(G); structure factors | T1.1, T2.1 | values against SIRIUS; derivatives by finite differences |
-| T2.3 | `operator`: block H and S | T2.2 | equals the dense matrix, also with G vectors split over ranks and a projector nonzero on all of them; Hermitian; CPU gate of `performance.md` |
-| T2.4 | `eigen`: block Davidson over `BlockOperator` and `BlockMetric` | T0.5 | random and degenerate problems against dense solutions; two slots that lock different numbers of bands; rows split over two ranks give the Ritz values, residuals and locked bands of the serial run; no false convergence |
+| T2.3 | `operator`: block H and S | T2.2 | equals the dense matrix, also with G vectors split over ranks and a projector nonzero on all of them; Hermitian; gate for the time of H and S on the CPU |
+| T2.4 | `eigen`: block Davidson over `BlockOperator` and `BlockMetric` | T0.5 | random and degenerate problems against dense solutions; two slots that lock different numbers of bands; rows split over two ranks give the Ritz values, residuals and locked bands of the serial run; warm start after a level crossing finds the lowest states, not only states with zero residual; no allocation after warm-up; no false convergence |
 | T2.5 | `density`: valence density, occupation matrices, augmentation charge and its adjoint, symmetrization (G vectors and occupation matrices) | T1.1, T1.3, T2.2 | electron number; adjointness to rounding, also across ranks and for potentials outside the wavefunction box; occupation matrices equal the serial ones with G vectors split over ranks |
 | T2.6 | `potential`: Hartree, local, LDA and GGA by xcx | T2.1 | derivative of the discrete energy; values against SIRIUS |
 | T2.7 | `onsite`: Coulomb tensors, XC on the angular grid, derivatives for each spin | T1.1, T1.2, T0.2 | finite differences; energies and D against SIRIUS |
@@ -56,7 +56,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T3.1 | SCF for norm-conserving data, with start density and start states, energy terms, restart, exchanges between k groups | T0.2, T1.2–T1.4, T2.3–T2.6 | QE tolerance for Si and Al; two groups of two ranks agree with a serial run |
 | T3.2 | Ultrasoft: S and augmentation in the loop | T3.1 | QE tolerance for Si, O and Al; two groups of two ranks agree with a serial run in occupation matrices, augmented density, D and energy |
 | T3.3 | PAW: on-site terms in the loop; collinear spin | T2.7, T3.2 | the energy zero of PAW data in QE settled with isolated atoms (T0.2); QE tolerance for the first set, including magnetic Fe; an antiferromagnetic cell with symmetry on and off; the rank test of T3.2 for PAW |
-| T3.4 | Forces | T3.3 | terms at frozen states and the total after reconvergence, for each dataset kind and for unequal spins; QE tolerance |
+| T3.4 | Forces | T3.3 | terms at frozen states and the total after reconvergence, for each dataset kind and for unequal spins; each term equal to the serial one with G vectors split over ranks; QE tolerance |
 | T3.5 | Stress. The explicit formulas are first added to the book with a numerical check | T3.4 | as for forces |
 | T3.6 | `pw.x` input subset, result file, `tenro-cli` | T3.1 | sample inputs run in both programs; unsupported keywords are rejected |
 | T3.7 | Relaxation of atoms and cell | T3.4, T3.5, T3.6 | same minimum as QE, also at a nonzero pressure |

@@ -105,7 +105,12 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 | | augmentation part of D (adjoint of the augmentation charge) | the owners of the dense G vectors contract $V_Q$ with $Q_{ij}(\mathbf G)$ over **all** dense G vectors they own; the parts are summed to the owner of the atom |
 | | on-site part of D | none; done by the owner of the atom, which then sends D out |
 | | $V_{\mathrm{eff}}$ for the wavefunctions | components inside the wavefunction box to every group: the adjoint of the step of the smooth density |
-| Energy, forces, stress | all terms | each owner adds its part; terms built from P follow the rule for $\rho^a_{ij}$; one global sum |
+| Energy, forces, stress | replicated scalars: $w_kf_{nk}\varepsilon_{nk}$, entropy, Ewald | added once, by the global occupation calculation or one named rank |
+| | sums over G vectors: kinetic energy and its strain derivative, terms of the dense grid | each owner adds its G vectors |
+| | projector derivatives $(\partial\beta^\dagger\psi)^\dagger(D-\varepsilon q)P$ | $\partial\beta^\dagger\psi$ is a local part over the G vectors of a rank, P is the complete sum: **every** rank of the group contracts its part with P, and all parts are added |
+| | products of complete P only | one rank per (k, spin, band, atom), as for $\rho^a_{ij}$ |
+| | on-site terms | the owner of the atom |
+| | total | one global sum over these contributions |
 
 The two boxes differ if `ecutrho` > 4 `ecutwfc`. The sum over P in every application belongs to the kernel and is part of T0.4 and T2.3.
 
@@ -113,7 +118,7 @@ The two boxes differ if `ecutrho` > 4 `ecutwfc`. The sum over P in every applica
 
 - Each exchange that has an adjoint is tested with it: smooth density with $V_{\mathrm{eff}}$ on the box, augmentation charge with the augmentation part of D, with random fields that are nonzero outside
   the wavefunction box.
-- $\rho^a_{ij}$, augmented density, D, energies, forces and stress of two groups of two ranks agree with a serial SCF: once norm-conserving, once ultrasoft and once PAW, the last two with unequal boxes,
+- $\rho^a_{ij}$, augmented density, D, forces, stress and every energy term by itself (including the entropy) of two groups of two ranks agree with a serial SCF: once norm-conserving, once ultrasoft and once PAW, the last two with unequal boxes,
   with bands and G vectors on both ranks of a group, projectors nonzero on both, and atoms owned by ranks of different groups.
 
 ## Distributed FFT: pencil-rs
