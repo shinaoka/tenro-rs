@@ -1,0 +1,57 @@
+# Testing
+
+## Levels
+
+| Level | What | Where | When |
+|---|---|---|---|
+| 1 | Identities, analytic values, finite differences of one function | each crate | every pull request, well under a second per test |
+| 2 | One component against SIRIUS, with stored numbers | each crate | every pull request |
+| 3 | Whole calculations against QE | `tenro` | nightly |
+| 4 | Speed and memory gates | benchmark programs | on the reference machine, for changes of kernels |
+
+Level 1 uses synthetic datasets with Gaussian radial functions. The Python scripts of the book (`check_paw_design.py`) contain such a model for both PAW
+conventions; the same numbers are used as first tests in Rust.
+
+## One term at a time
+
+The formulation allows the terms to be switched on in this order, so that a difference is traced to one of them:
+
+1. Norm-conserving: spheres, FFT, local and nonlocal parts, XC, Ewald, SCF.
+2. Ultrasoft: S, augmentation charge, the integral of V with Q.
+3. PAW: on-site energies and their derivatives.
+
+Forces and stress follow the same order, term by term, against finite differences of the same energy term.
+
+## Reference programs
+
+- **SIRIUS** (component level): built from a fixed commit, with small driver programs that print D, q, Q(G), projectors and energy terms.
+- **QE** (whole calculations): an unmodified release, run as a black box.
+- **Wannier90** (localization): the same M, A and eigenvalues, or QE states.
+
+Each stored number records program, version or commit, input, dataset name and hash, and the command. Regeneration is a script in the repository.
+
+## Tolerances against QE at equal settings
+
+| Quantity | Target |
+|---|---|
+| Total energy | 0.01 mRy/atom |
+| Energy differences | 0.001 mRy/atom |
+| Forces | 0.01 mRy/bohr |
+| Stress | 0.05 kbar |
+| Eigenvalues relative to the Fermi level | 0.1 meV |
+
+These are targets. If a term cannot reach them because of a different but valid discretization, the cause is documented, and the convergence of both
+programs to the same limit is shown instead.
+
+## Datasets
+
+UPF files are downloaded by a script that knows URL and SHA-256, into a cache outside the repository. Tests that need a file are skipped locally with a
+message when it is absent; in the nightly run its absence is a failure. First set: Si, O, Al, Fe and Ti from pslibrary (PAW and ultrasoft), and
+norm-conserving files for the same elements.
+
+## Physical checks
+
+- Translation, rotation and permutation of atoms; supercell against primitive cell; symmetric against full k mesh.
+- The same result for different numbers of ranks and threads, and for CPU and GPU, within rounding.
+- The converged energy does not depend on mixing, start vectors or single-precision start.
+- Later: equations of state against the all-electron ACWF data (CC BY 4.0).

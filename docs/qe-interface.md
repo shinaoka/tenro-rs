@@ -1,0 +1,30 @@
+# QE interface
+
+Conventions and the comparison of numbers are in the book. This file fixes what the program reads and writes. It is written from QE's public input
+documentation (`INPUT_PW`), not from its source.
+
+## Principles
+
+- The library takes typed structures. The parser lives in the `tenro` crate and only fills them.
+- An unsupported keyword or value is an error that names the keyword. It is never ignored silently. Keywords that only steer QE internals
+  (for example `disk_io`, `wf_collect`) are accepted with a warning.
+- Input units are those of QE (Ry, bohr or ångström as the card says). Internal units are Hartree and bohr.
+
+## Input subset
+
+| Part | First version |
+|---|---|
+| `&CONTROL` | `calculation` = `scf`, `nscf`, `bands`, `relax`, `vc-relax`; `prefix`, `outdir`, `pseudo_dir`, `tprnfor`, `tstress`, `etot_conv_thr`, `forc_conv_thr`, `nstep` |
+| `&SYSTEM` | `ibrav` = 0; `nat`, `ntyp`, `ecutwfc`, `ecutrho`, `nbnd`, `occupations`, `smearing`, `degauss`, `nspin` = 1, 2, `starting_magnetization`, `tot_charge`, `nosym`, `noinv`, `nr1`–`nr3` |
+| `&ELECTRONS` | `conv_thr`, `electron_maxstep`, `mixing_beta`, `mixing_ndim`, `diagonalization` = `david` |
+| `&IONS`, `&CELL` | presence accepted; own optimizer; `press`, `cell_dofree` = `all` |
+| Cards | `ATOMIC_SPECIES`, `ATOMIC_POSITIONS`, `K_POINTS` (`automatic`, `gamma`, explicit lists, band paths), `CELL_PARAMETERS` |
+| Later | other `ibrav` values, `noncolin`, `lspinorb`, the `HUBBARD` card, hybrid functionals |
+
+## Output
+
+- A machine-readable result file (JSON): energies by term, forces, stress, eigenvalues, convergence, timings, dataset hashes, version.
+- A short text log for people. It does not imitate the text of `pw.x`.
+- `.nnkp` read; `.mmn`, `.amn`, `.eig` read and written; `hr.dat` and interpolated bands written.
+- A restart file of our own (HDF5).
+- Open: the QE save directory (XML and HDF5), which would connect EPW and other post-processing programs.

@@ -1,0 +1,138 @@
+# Architecture
+
+## When to make a crate
+
+A part becomes a crate only if at least one of these holds. Everything else is a module.
+
+1. Others use it alone.
+2. Its heavy dependencies differ (needs MPI or a GPU, or does not).
+3. More than one electronic-structure method uses it.
+
+## Crates
+
+| Crate | Contents | Depends on | MPI / GPU |
+|---|---|---|---|
+| `tenro-atomdata` | dataset readers, internal dataset form, radial grids and integrals, spherical Bessel transforms, real harmonics, Gaunt coefficients | — | no / no |
+| `tenro-crystal` | cell, k mesh, symmetry (moyo), Ewald energy, force and stress | — | no / no |
+| `tenro-scf-tools` | occupations and chemical potential, Anderson mixing over a vector with a metric | — | no / no |
+| `tenro-wannier` | b vectors, disentanglement, localization, interpolation, Wannier90 files | `crystal` | no / no |
+| `tenro-onsite` | on-site energies, their derivatives, precomputed tensors, q, Q(b) | `atomdata` | no / optional |
+| `tenro-planewave` | everything that touches the plane-wave layout (below) | `atomdata`, `crystal` | yes / yes |
+| `tenro` | SCF driver, bands, relaxation, PAW overlaps for Wannier functions, input and output; binary `tenro-cli` | all | yes / yes |
+
+External: tenferro (tensors, GEMM, eigensolvers, FFT), pencil-rs (distributed FFT), dlinalg-rs (distributed eigensolver), threadteam,
+rsmpi-rt, xcx (functionals), moyo.
+
+Modules of `tenro-planewave`, in dependency order:
+
+```text
+comm      communicator trait: one rank, simulated ranks, MPI
+sphere    G and k+G spheres, columns, maps to FFT boxes, distribution
+fft       wavefunction and dense-grid transforms; the variants of performance.md
+fields    dense-grid and G-space fields
+atoms     projector tables and blocks, augmentation functions, structure factors
+operator  block application of H and S
+eigen     block Davidson; knows only the BlockOperator trait
+density   valence density, occupation matrices, augmentation charge, symmetrization
+potential Hartree, local, XC
+forces    force and stress terms
+```
+
+This crate is large on purpose: these modules share the layouts, which will change while the speed is tuned. `eigen` does not use the other
+modules, so it can leave later.
+
+`operator` never sees whether an atom is PAW. It receives D and q. `density` returns the occupation matrices; the driver passes them to
+`tenro-onsite` and adds the result to D. So `planewave` and `onsite` do not depend on each other.
+
+## Rules that keep later separation cheap
+
+1. Dependencies follow the table. `atomdata`, `crystal`, `scf-tools` and `wannier` never depend on `planewave` or MPI.
+2. Tests and test data live in the crate, and CI runs each crate alone.
+3. Each crate states its licence.
+4. There is no common utility crate and no context object. Options are small structs passed by the caller.
+
+## Three lifetimes of data
+
+| Lifetime | Examples | Rebuilt when |
+|---|---|---|
+| Species | radial tables, Gaunt data, on-site tensors | never |
+| Structure | spheres, FFT plans, projector blocks, Q(G), V_loc(G), Ewald terms | the cell or the atoms move (split into both cases) |
+| SCF step | V_eff, D, wavefunctions, density | every step |
+
+SIRIUS keeps all three in one `Simulation_context`. Here they are separate types, so the borrow checker prevents use of stale data.
+
+## Data types
+
+Names are provisional; the shapes are the contract. Arrays are column-major.
+
+```rust
+/// One species after reading, independent of the file format.
+pub struct Species {
+    pub grid: RadialGrid,
+    pub projectors: Vec<Channel>,            // l, optional j, radial function
+    pub local: LocalPotential,
+    pub core: Option<CoreDensity>,
+    pub augmentation: Option<Augmentation>,  // Pairwise { q_ijl } | Shape { g_l, delta_ijl }
+    pub paw: Option<PartialWaves>,
+    pub convention: Convention,              // Augmented | Separate
+    pub d_ion: Matrix, pub z_valence: f64, pub xc: XcLabel, pub atomic: AtomicGuess, pub provenance: Provenance,
+}
+
+pub enum SpinMode { Unpolarized, Collinear, Spinor }
+
+/// Wavefunctions of one or more k points: [G_max, n_spinor, band, k].
+pub struct WaveBlock<T> { data: Tensor<Complex<T>>, n_g: Vec<usize> /* true length per k */ }
+
+/// On-site matrices of all atoms of one species: [pair, component, atom], pairs packed (i <= j).
+/// component = 1 (unpolarized), 2 (collinear), 4 (spinor: charge and three magnetization parts).
+pub struct OnsiteBatch { species: SpeciesId, data: Tensor<Complex64> /* f64 where real */ }
+
+pub trait BlockOperator<T> {
+    /// Writes H psi and S psi for a block. `spsi` is None when S = 1 for all species.
+    fn apply(&mut self, psi: &WaveBlock<T>, h: &mut WaveBlock<T>, s: Option<&mut WaveBlock<T>>) -> Result<()>;
+    fn diagonals(&self) -> (&Tensor<T>, Option<&Tensor<T>>);   // for the preconditioner
+}
+```
+
+Consequences of one formulation for speed: a species without augmentation adds nothing to S and to the augmentation charge; a species without
+partial waves is not passed to `tenro-onsite`. The test is made once per species, not per atom. If S = 1 for all species, the solver skips every product
+with S.
+
+## SCF driver
+
+The loop belongs to `tenro`, not to a shared framework. Only its parts are shared (`tenro-scf-tools`).
+
+```rust
+pub struct ScfState { density: GField, onsite: Vec<OnsiteBatch>, waves: Vec<WaveBlock<f64>>, mixer: MixerState, step: usize }
+pub struct StepReport { energy: EnergyTerms, energy_error: f64, residuals: Vec<f64>, timings: Timings }
+
+impl Scf<'_> {
+    pub fn step(&mut self, state: ScfState) -> Result<(ScfState, StepReport)>;
+}
+```
+
+- A caller can run single steps, change the mixing, stop, write the state and continue. A restart gives the same result as an uninterrupted run.
+- `step` takes the state by value and returns it; buffers are moved, not copied.
+- The energies are reported term by term, because this is what is compared with other programs.
+- `tenro-cli` parses input, builds the typed structures, calls the drivers and writes files. It holds no physics.
+
+## Porting from SIRIUS
+
+At commit 035af6f, 19 directories of SIRIUS (about 71,000 of 110,000 lines) include each other in cycles, and `Simulation_context` is read deep inside
+the kernels. Therefore functions are ported and the structure is not.
+
+| Target | Source in SIRIUS | Change |
+|---|---|---|
+| `planewave::sphere` | `core/fft/gvec` | plain data; no FFT library handle |
+| `atomdata` | `core/sht`, `core/sf`, `radial` | pure functions |
+| `planewave::atoms` | `beta_projectors`, `density/augmentation_operator` | tables from `atomdata`; derivatives from the same generator |
+| `planewave::operator` | `hamiltonian/local_operator`, `non_local_operator` | batches of bands and k points |
+| `planewave::eigen` | `hamiltonian/davidson.hpp`, `residuals.hpp` | no context; no LAPW branches; k blocks |
+| `planewave::density` | `density/density.cpp` | no PAW radial densities |
+| `onsite` | `potential/paw_potential.cpp` | Coulomb part by precomputed tensors; XC batched over atoms |
+| `scf-tools` | `mixer` (stabilized Anderson) | one flat vector and a metric |
+| `planewave::forces` | `geometry` | one function per term |
+| `tenro` (relaxation) | `vcsqnm` | check its own notice first |
+
+Each ported file starts with the origin (file, commit), the copyright line and `SPDX-License-Identifier: BSD-3-Clause`. A crate with such files has the licence
+`(MIT OR Apache-2.0) AND BSD-3-Clause`.

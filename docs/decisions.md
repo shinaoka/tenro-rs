@@ -1,0 +1,23 @@
+# Decisions
+
+Status: **decided** (by the maintainer), **proposed** (the working assumption; can still be changed), **open**.
+
+| # | Topic | Status | Content |
+|---|---|---|---|
+| 1 | Name | decided | `tenro` |
+| 2 | Goal | proposed | Fastest accurate calculations of many small cells; QE-comparable numbers |
+| 3 | One formulation | decided | PAW, ultrasoft and norm-conserving data go through the same equations and the same code path; missing terms are absent, not zero-filled |
+| 4 | QE compatibility | decided | UPF datasets, comparable numbers, a subset of `pw.x` input, files for downstream tools |
+| 5 | Hardware order | decided | CPU, then one GPU. Several GPUs last and only if needed, by GPU support in pencil-rs |
+| 6 | Speed | decided | Must not be traded away; gates in [performance.md](performance.md) |
+| 7 | Use of SIRIUS | proposed | Port functions and kernels, not the module structure |
+| 8 | Repository | decided | One workspace; crates may be split off later |
+| 9 | Crates | proposed | The seven of [architecture.md](architecture.md) |
+| 10 | Book and repository | decided | The book holds the formulation; this repository holds the implementation |
+| 11 | Spin | proposed | Data shapes allow two-component states from the start; collinear spin is implemented first, spin–orbit coupling later |
+| 12 | First dataset format | proposed | UPF only in the first version; PAW-XML and psp8 later, with the place for the second PAW convention prepared |
+| 13 | First version | proposed | SCF, forces, stress, relaxation, bands, Wannier functions; no hybrids, DFT+U or linear response |
+| 14 | FFT of wavefunctions | open | Three variants are measured in task T0.3 |
+| 15 | Reference hardware | open | CPU machine for the gates; NVIDIA GPU for the second stage |
+| 16 | Dataset files in tests | open | pslibrary is GPL-2.0; files are fetched, not committed |
+| 17 | Device kernels | open | tenferro extension points or own CUDA code; decided with the GPU prototype |
