@@ -32,6 +32,12 @@ Only the total is compared with finite differences of reconverged free energies:
 
 Each stored number records program, version or commit, input, dataset name and hash, and the command. Regeneration is a script in the repository.
 
+The scripts of step 0.5 are `scripts/build-sirius.py` (SIRIUS at commit `035af6f`, built out of tree with a build manifest),
+`scripts/install-qe.py` (the released conda-forge `qe` binary package; QE source is never downloaded or read) and
+`scripts/run-reference-sweep.py` (generates the inputs of every calculation in `datasets/calculations.toml` for both programs and
+starts each combination once with a time limit, writing the table of started/failed rows). The work directory, dataset cache,
+build trees and install prefixes are outside the repository.
+
 ## Tolerances against QE at equal settings
 
 | Quantity | Target |
