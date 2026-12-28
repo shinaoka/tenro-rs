@@ -27,6 +27,16 @@ Equations, conventions and algorithms are **not** repeated here. They are in the
 [specification book](https://github.com/shinaoka/ab-initio-common-rust-substrate/tree/main/src/methods/paw), at the commit recorded in
 [`SPEC_VERSION`](SPEC_VERSION).
 
+## Development checks
+
+- `python3 scripts/check-deps.py` compares `cargo metadata` with the dependency table of
+  [docs/architecture.md](docs/architecture.md): allowed inter-crate edges, forbidden external dependencies, the versions
+  recorded in `[workspace.dependencies]`, crate licences, and the notice hook for ported code.
+- `python3 -m unittest discover -s scripts/tests -v` tests that a forbidden dependency, a missing licence, a disallowed
+  inter-crate edge and a wrong source or version make the script fail.
+- CI also runs a feature-off build (`no-mpi`) and one MPI job (`mpirun -np 2` on the `tenro-planewave` and `tenro` test
+  binaries with `--features mpi`).
+
 ## Licence
 
 New code: [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Crates that contain code ported from SIRIUS or its

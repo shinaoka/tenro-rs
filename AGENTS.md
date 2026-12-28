@@ -30,6 +30,9 @@ In addition:
 
 - **Boundaries.** Follow the dependency table in [docs/architecture.md](docs/architecture.md). A new dependency between crates needs a change
   of that table in the same pull request.
+- **Dependency check.** After changing a manifest, run `python3 scripts/check-deps.py`. It checks the table in
+  [docs/architecture.md](docs/architecture.md), the versions recorded in `[workspace.dependencies]`, crate licences, and the
+  `NOTICE`/`THIRD-PARTY` hook for ported code. Its tests run with `python3 -m unittest discover -s scripts/tests -v`.
 - **Hot loops.** No allocation, formatting, logging or dynamic dispatch per band, per atom or per grid point.
 - **Linear algebra** goes through tenferro. A hand-written contraction or factorization is marked with the reason.
 - **Reductions are ordered**: the same number of ranks and threads gives bitwise the same result on a CPU.
