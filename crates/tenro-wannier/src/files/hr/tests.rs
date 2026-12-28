@@ -196,3 +196,32 @@ fn hr_dat_rejects_zero_degeneracy_and_duplicate_r() {
         other => panic!("expected duplicate R error, got {other:?}"),
     }
 }
+
+#[test]
+fn hr_dat_reads_hand_written_fixed_width_fixture() {
+    let text = "Created on 1Jan2026 at 00:00:00\n\
+2\n\
+2\n\
+ 1 2\n\
+    0    0    0    1    1    0.500000    0.000000\n\
+    0    0    0    2    1    0.000000   -0.250000\n\
+    0    0    0    1    2    0.000000    0.250000\n\
+    0    0    0    2    2   -0.500000    0.000000\n\
+    1    0    0    1    1    0.125000    0.000000\n\
+    1    0    0    2    1    0.000000    0.062500\n\
+    1    0    0    1    2    0.000000   -0.062500\n\
+    1    0    0    2    2   -0.125000    0.000000\n";
+    let parsed = read_hr_dat(Cursor::new(text)).unwrap();
+    assert_eq!(parsed.header, "Created on 1Jan2026 at 00:00:00");
+    assert_eq!(parsed.num_wann, 2);
+    assert_eq!(parsed.r_vectors, vec![[0, 0, 0], [1, 0, 0]]);
+    assert_eq!(parsed.degeneracies, vec![1, 2]);
+    assert_eq!(parsed.hoppings[0].get(0, 0), complex(0.5, 0.0));
+    assert_eq!(parsed.hoppings[0].get(1, 0), complex(0.0, -0.25));
+    assert_eq!(parsed.hoppings[0].get(0, 1), complex(0.0, 0.25));
+    assert_eq!(parsed.hoppings[0].get(1, 1), complex(-0.5, 0.0));
+    assert_eq!(parsed.hoppings[1].get(0, 0), complex(0.125, 0.0));
+    assert_eq!(parsed.hoppings[1].get(1, 0), complex(0.0, 0.0625));
+    assert_eq!(parsed.hoppings[1].get(0, 1), complex(0.0, -0.0625));
+    assert_eq!(parsed.hoppings[1].get(1, 1), complex(-0.125, 0.0));
+}

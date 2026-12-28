@@ -122,12 +122,27 @@ fn mmn_rejects_non_finite_values() {
 
 #[test]
 fn mmn_rejects_wrong_k_point_coverage() {
-    let text = "comment\n1 2 1\n1 1 0 0 0\n1.0 0.0\n1 1 0 0 0\n1.0 0.0\n";
+    let text = "comment\n1 2 1\n1 1 0 0 0\n1.0 0.0\n1 1 0 0 1\n1.0 0.0\n";
     match read_mmn(Cursor::new(text)) {
         Err(WannierError::Parse { file, kind, .. }) => {
             assert_eq!(file, "mmn");
             assert_eq!(kind, ParseErrorKind::InvalidValue);
         }
         other => panic!("expected parse error, got {other:?}"),
+    }
+}
+
+#[test]
+fn mmn_rejects_repeated_k_kp_g_link() {
+    let text = "comment\n1 1 2\n\
+        1 1 0 0 0\n1.0 0.0\n\
+        1 1 0 0 0\n1.0 0.0\n";
+    match read_mmn(Cursor::new(text)) {
+        Err(WannierError::Parse { file, line, kind }) => {
+            assert_eq!(file, "mmn");
+            assert_eq!(line, 5);
+            assert_eq!(kind, ParseErrorKind::DuplicateEntry);
+        }
+        other => panic!("expected duplicate link error, got {other:?}"),
     }
 }

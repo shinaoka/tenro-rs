@@ -26,12 +26,17 @@
 //! degeneracy convention follow Wannier.jl (and therefore Wannier90's
 //! documented `hr.dat` convention).
 //!
+//! Following the *After localization* section of the book, D4 uses the plain
+//! Wigner-Seitz image choice for every pair (all images in the Wigner-Seitz
+//! cell). The pair-dependent `MinimumDistance` choice (Wannier.jl's default)
+//! is deferred.
+//!
 //! `k` is in fractional reciprocal coordinates, `R` is an integer lattice
 //! vector, and the lattice is stored as rows in the same length unit as the
 //! caller (bohr for [`tenro_crystal::Cell`]). Energies keep the caller's unit.
 //! Velocities are `d eps / d k_cart`, in energy times the lattice length unit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::LinalgOps;
@@ -46,11 +51,13 @@ const TAU: f64 = std::f64::consts::TAU;
 /// Options of the Wigner-Seitz cell-image selection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageOptions {
-    /// Supercell translations searched in each direction (`ws_search_size` in
-    /// Wannier90; Wannier.jl's default is 3).
+    /// Initial radius of the supercell-translation search in each direction
+    /// (`ws_search_size` in Wannier90; Wannier.jl's default is 3). The box is
+    /// grown adaptively while a minimizer lies on its boundary.
     pub max_cell: usize,
-    /// Tolerance for equidistant images, in the length unit of the lattice
-    /// (Wannier90's `ws_distance_tol`; default `1e-5`).
+    /// Tolerance for equidistant images, in the caller's length unit (bohr
+    /// for [`tenro_crystal::Cell`], not Angstrom). This corresponds to
+    /// Wannier90's `ws_distance_tol`; default `1e-5`.
     pub distance_tolerance: f64,
 }
 
@@ -119,12 +126,15 @@ impl CellImages {
     /// `lattice` holds the primitive lattice vectors as rows; `dims` are the
     /// numbers of k points along the three reciprocal axes. The supercell
     /// translations are `T = (n0*dims[0], n1*dims[1], n2*dims[2])` in integer
-    /// primitive lattice coordinates.
+    /// primitive lattice coordinates. The search starts at
+    /// `options.max_cell` and grows while a minimizing image lies on its
+    /// boundary. Every image class modulo the mesh must contain exactly its
+    /// degeneracy in images.
     ///
     /// # Errors
     ///
-    /// Rejects an invalid lattice or mesh, invalid options, and an index
-    /// overflow.
+    /// Rejects an invalid lattice or mesh, invalid options, an index overflow,
+    /// and an incomplete image set.
     pub fn wigner_seitz(
         lattice: Matrix3,
         dims: [usize; 3],
@@ -176,90 +186,118 @@ impl CellImages {
             });
         }
 
-        let mut translations = Vec::new();
-        let side = 2 * options.max_cell + 1;
-        translations.reserve(
-            side.checked_mul(side)
-                .and_then(|value| value.checked_mul(side))
-                .ok_or(WannierError::InvalidInput {
-                    context: "cell image search overflow",
-                })?,
-        );
-        for t0 in -max_cell..=max_cell {
-            for t1 in -max_cell..=max_cell {
-                for t2 in -max_cell..=max_cell {
-                    translations.push(lattice_cartesian(
-                        lattice,
-                        [t0 * dims_i64[0], t1 * dims_i64[1], t2 * dims_i64[2]],
-                    ));
-                }
-            }
-        }
-
         let tolerance = options.distance_tolerance;
         let mut included: Vec<([i32; 3], u32)> = Vec::new();
         for q0 in 0..dims_i64[0] {
             for q1 in 0..dims_i64[1] {
                 for q2 in 0..dims_i64[2] {
-                    for t0 in -max_cell..=max_cell {
-                        for t1 in -max_cell..=max_cell {
-                            for t2 in -max_cell..=max_cell {
-                                let r = [
-                                    q0 + t0 * dims_i64[0],
-                                    q1 + t1 * dims_i64[1],
-                                    q2 + t2 * dims_i64[2],
-                                ];
-                                let r_cart = lattice_cartesian(lattice, r);
-                                let norm_sq = dot(r_cart, r_cart);
-                                let mut min_sq = f64::INFINITY;
-                                for translation in &translations {
-                                    let d = [
-                                        r_cart[0] - translation[0],
-                                        r_cart[1] - translation[1],
-                                        r_cart[2] - translation[2],
-                                    ];
-                                    let distance_sq = dot(d, d);
-                                    if distance_sq < min_sq {
-                                        min_sq = distance_sq;
+                    let q = [q0, q1, q2];
+                    let mut box_size = max_cell;
+                    let mut growth = 0_u32;
+                    loop {
+                        let mut min_sq = f64::INFINITY;
+                        for t0 in -box_size..=box_size {
+                            for t1 in -box_size..=box_size {
+                                for t2 in -box_size..=box_size {
+                                    let r = offset_image(q, [t0, t1, t2], dims_i64)?;
+                                    let r_cart = lattice_cartesian(lattice, r);
+                                    let norm_sq = dot(r_cart, r_cart);
+                                    if norm_sq < min_sq {
+                                        min_sq = norm_sq;
                                     }
                                 }
-                                let min_distance = min_sq.sqrt();
-                                let origin_distance = norm_sq.sqrt();
-                                if origin_distance - min_distance >= tolerance {
-                                    continue;
-                                }
-                                let mut degeneracy = 0_u32;
-                                for translation in &translations {
-                                    let d = [
-                                        r_cart[0] - translation[0],
-                                        r_cart[1] - translation[1],
-                                        r_cart[2] - translation[2],
-                                    ];
-                                    let distance = dot(d, d).sqrt();
-                                    if (distance - min_distance).abs() < tolerance {
-                                        degeneracy += 1;
-                                    }
-                                }
-                                let r32 = [
-                                    i32::try_from(r[0]).map_err(|_| {
-                                        WannierError::InvalidInput {
-                                            context: "cell image index overflow",
-                                        }
-                                    })?,
-                                    i32::try_from(r[1]).map_err(|_| {
-                                        WannierError::InvalidInput {
-                                            context: "cell image index overflow",
-                                        }
-                                    })?,
-                                    i32::try_from(r[2]).map_err(|_| {
-                                        WannierError::InvalidInput {
-                                            context: "cell image index overflow",
-                                        }
-                                    })?,
-                                ];
-                                included.push((r32, degeneracy));
                             }
                         }
+                        let min_distance = min_sq.sqrt();
+                        let mut minimizers = Vec::new();
+                        let mut on_boundary = false;
+                        for t0 in -box_size..=box_size {
+                            for t1 in -box_size..=box_size {
+                                for t2 in -box_size..=box_size {
+                                    let r = offset_image(q, [t0, t1, t2], dims_i64)?;
+                                    let r_cart = lattice_cartesian(lattice, r);
+                                    let distance = dot(r_cart, r_cart).sqrt();
+                                    if (distance - min_distance).abs() < tolerance {
+                                        if t0.abs() == box_size
+                                            || t1.abs() == box_size
+                                            || t2.abs() == box_size
+                                        {
+                                            on_boundary = true;
+                                        }
+                                        minimizers.push(r);
+                                    }
+                                }
+                            }
+                        }
+                        if on_boundary {
+                            growth += 1;
+                            if growth > 32 {
+                                return Err(WannierError::IncompleteCellImages {
+                                    context: "adaptive image search did not terminate",
+                                });
+                            }
+                            box_size = box_size.checked_mul(2).ok_or(
+                                WannierError::IncompleteCellImages {
+                                    context: "adaptive image search overflow",
+                                },
+                            )?;
+                            continue;
+                        }
+                        let degeneracy = u32::try_from(minimizers.len()).map_err(|_| {
+                            WannierError::InvalidInput {
+                                context: "cell image degeneracy overflow",
+                            }
+                        })?;
+                        for r in minimizers {
+                            let r32 = [
+                                i32::try_from(r[0]).map_err(|_| WannierError::InvalidInput {
+                                    context: "cell image index overflow",
+                                })?,
+                                i32::try_from(r[1]).map_err(|_| WannierError::InvalidInput {
+                                    context: "cell image index overflow",
+                                })?,
+                                i32::try_from(r[2]).map_err(|_| WannierError::InvalidInput {
+                                    context: "cell image index overflow",
+                                })?,
+                            ];
+                            included.push((r32, degeneracy));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Check completeness per class modulo the mesh: every class must
+        // contain exactly its degeneracy in images.
+        let mut classes: HashMap<[i64; 3], (u32, usize)> = HashMap::new();
+        for (r, degeneracy) in &included {
+            let class = [
+                i64::from(r[0]).rem_euclid(dims_i64[0]),
+                i64::from(r[1]).rem_euclid(dims_i64[1]),
+                i64::from(r[2]).rem_euclid(dims_i64[2]),
+            ];
+            let entry = classes.entry(class).or_insert((*degeneracy, 0));
+            if entry.0 != *degeneracy {
+                return Err(WannierError::IncompleteCellImages {
+                    context: "inconsistent degeneracy inside an image class",
+                });
+            }
+            entry.1 += 1;
+        }
+        for q0 in 0..dims_i64[0] {
+            for q1 in 0..dims_i64[1] {
+                for q2 in 0..dims_i64[2] {
+                    let class = [q0, q1, q2];
+                    let Some((degeneracy, count)) = classes.get(&class) else {
+                        return Err(WannierError::IncompleteCellImages {
+                            context: "missing image class",
+                        });
+                    };
+                    if *count != *degeneracy as usize {
+                        return Err(WannierError::IncompleteCellImages {
+                            context: "image count differs from degeneracy",
+                        });
                     }
                 }
             }
@@ -308,13 +346,16 @@ impl WannierHamiltonian {
     /// `mesh` supplies the actual k points (including a possible shift) in
     /// mesh order. `eigenvalues` is in eV or any caller unit, stored as
     /// `eigenvalues[k * num_bands + band]`. `gauge[k]` is the `num_bands` by
-    /// `num_wann` matrix `U(k)` from localization/disentanglement (isolated
-    /// bands have `num_bands == num_wann`).
+    /// `num_wann` isometric matrix `U(k)` (`U(k)^dagger U(k) = 1`) from
+    /// localization/disentanglement (isolated bands have
+    /// `num_bands == num_wann`). `U(k)` is relative to the input overlaps:
+    /// after a projected start the caller passes `U_initial * unitaries`, and
+    /// D3 supplies full `num_bands` rows with zeros outside the window.
     ///
     /// # Errors
     ///
-    /// Rejects inconsistent shapes, non-finite values, an invalid lattice and
-    /// cell-image selection errors.
+    /// Rejects inconsistent shapes, non-finite values, non-isometric gauge
+    /// matrices, an invalid lattice and cell-image selection errors.
     pub fn from_gauge(
         lattice: Matrix3,
         mesh: &UniformMesh,
@@ -365,6 +406,25 @@ impl WannierHamiltonian {
                         context: "gauge matrix",
                     });
                 }
+            }
+        }
+        for (k_index, matrix) in gauge.iter().enumerate() {
+            let mut max_residual = 0.0_f64;
+            for col_a in 0..num_wann {
+                for col_b in 0..num_wann {
+                    let mut sum = Complex64::new(0.0, 0.0);
+                    for band in 0..num_bands {
+                        sum += matrix.get(band, col_a).conj() * matrix.get(band, col_b);
+                    }
+                    let target = if col_a == col_b { 1.0 } else { 0.0 };
+                    max_residual = max_residual.max((sum - target).norm());
+                }
+            }
+            if max_residual > 1.0e-8 {
+                return Err(WannierError::NonIsometricGauge {
+                    k: k_index,
+                    max_residual,
+                });
             }
         }
         for value in eigenvalues {
@@ -706,6 +766,23 @@ impl WannierHamiltonian {
         }
         Ok(result)
     }
+}
+
+fn offset_image(q: [i64; 3], t: [i64; 3], dims: [i64; 3]) -> Result<[i64; 3]> {
+    let mut r = [0_i64; 3];
+    for axis in 0..3 {
+        let shift = t[axis]
+            .checked_mul(dims[axis])
+            .ok_or(WannierError::IncompleteCellImages {
+                context: "adaptive image search overflow",
+            })?;
+        r[axis] = q[axis]
+            .checked_add(shift)
+            .ok_or(WannierError::IncompleteCellImages {
+                context: "adaptive image search overflow",
+            })?;
+    }
+    Ok(r)
 }
 
 fn validate_lattice(lattice: Matrix3) -> Result<()> {

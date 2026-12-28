@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use tenferro_cpu::CpuEngine;
@@ -15,6 +16,14 @@ fn complex(re: f64, im: f64) -> Complex64 {
 
 fn cubic_lattice(a: f64) -> Matrix3 {
     [[a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]]
+}
+
+fn hexagonal_lattice(a: f64, c: f64) -> Matrix3 {
+    [
+        [a, 0.0, 0.0],
+        [-0.5 * a, 0.5 * 3.0_f64.sqrt() * a, 0.0],
+        [0.0, 0.0, c],
+    ]
 }
 
 fn fast_images() -> ImageOptions {
@@ -44,6 +53,84 @@ fn random_unitary(rng: &mut Lcg, order: usize, engine: &mut CpuEngine) -> Comple
     let tensor = TypedTensor::<Complex64>::from_vec_col_major(vec![order, order], data).unwrap();
     let qr = tensor.qr(engine).unwrap();
     ComplexMatrix::from_col_major(order, order, qr.q.host_data().unwrap().to_vec()).unwrap()
+}
+
+fn random_isometry(rng: &mut Lcg, nrows: usize, ncols: usize) -> ComplexMatrix {
+    assert!(nrows >= ncols);
+    let mut columns: Vec<Vec<Complex64>> = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let mut vector: Vec<Complex64> = (0..nrows)
+            .map(|_| complex(rng.next_f64(), rng.next_f64()))
+            .collect();
+        for column in &columns {
+            let mut overlap = complex(0.0, 0.0);
+            for row in 0..nrows {
+                overlap += column[row].conj() * vector[row];
+            }
+            for row in 0..nrows {
+                vector[row] -= overlap * column[row];
+            }
+        }
+        let norm = vector
+            .iter()
+            .map(|value| value.re * value.re + value.im * value.im)
+            .sum::<f64>()
+            .sqrt();
+        for value in &mut vector {
+            *value /= norm;
+        }
+        columns.push(vector);
+    }
+    let mut data = vec![complex(0.0, 0.0); nrows * ncols];
+    for (column, values) in columns.iter().enumerate() {
+        for row in 0..nrows {
+            data[column * nrows + row] = values[row];
+        }
+    }
+    ComplexMatrix::from_col_major(nrows, ncols, data).unwrap()
+}
+
+fn hermitian_gauge_and_eigenvalues(h: &ComplexMatrix) -> (Vec<f64>, ComplexMatrix) {
+    let n = h.nrows();
+    let tensor =
+        TypedTensor::<Complex64>::from_vec_col_major(vec![n, n], h.data().to_vec()).unwrap();
+    let mut engine = CpuEngine::serial();
+    let eigh = tensor.eigh(&mut engine).unwrap();
+    let eigenvalues = eigh.values.host_data().unwrap().to_vec();
+    let vectors = eigh.vectors.host_data().unwrap();
+    // H = V D V^dagger = U^dagger D U with U = V^dagger.
+    let mut u = ComplexMatrix::zeros(n, n);
+    for band in 0..n {
+        for wann in 0..n {
+            *u.get_mut(band, wann) = vectors[band * n + wann].conj();
+        }
+    }
+    (eigenvalues, u)
+}
+
+fn assert_complete_images(images: &CellImages, dims: [usize; 3]) {
+    let mut classes: BTreeMap<[i32; 3], (u32, usize)> = BTreeMap::new();
+    for (r, &degeneracy) in images.r_vectors().iter().zip(images.degeneracies()) {
+        let class = [
+            r[0].rem_euclid(dims[0] as i32),
+            r[1].rem_euclid(dims[1] as i32),
+            r[2].rem_euclid(dims[2] as i32),
+        ];
+        let entry = classes.entry(class).or_insert((degeneracy, 0));
+        assert_eq!(entry.0, degeneracy, "class {class:?}");
+        entry.1 += 1;
+    }
+    let n_k = dims[0] * dims[1] * dims[2];
+    assert_eq!(classes.len(), n_k);
+    for (class, (degeneracy, count)) in classes {
+        assert_eq!(count, degeneracy as usize, "class {class:?}");
+    }
+    let sum: f64 = images
+        .degeneracies()
+        .iter()
+        .map(|&degeneracy| 1.0 / degeneracy as f64)
+        .sum();
+    assert!((sum - n_k as f64).abs() < 1.0e-12, "sum {sum} vs {n_k}");
 }
 
 fn rotated_diagonal(energies: &[f64], u: &ComplexMatrix) -> ComplexMatrix {
@@ -150,6 +237,8 @@ fn from_gauge_reproduces_hamiltonian_on_gamma_and_shifted_meshes() {
         for (k_index, k) in mesh.points().enumerate() {
             hamiltonian.hamiltonian_at(k, &mut out).unwrap();
             let difference = max_matrix_difference(&out, &expected[k_index]);
+            // The inverse-DFT and eigensolver round-off is ~1e-15; this keeps
+            // a small margin.
             assert!(
                 difference < 1.0e-11,
                 "shift {shift:?}, k={k:?}: difference {difference}"
@@ -322,12 +411,7 @@ fn rectangular_gauge_interpolates_u_dagger_eps_u() {
     let n_k = mesh.len();
     let mut rng = Lcg(0x5151_aaaa_u64);
     let gauge: Vec<ComplexMatrix> = (0..n_k)
-        .map(|_| {
-            let data: Vec<Complex64> = (0..num_bands * num_wann)
-                .map(|_| complex(rng.next_f64(), rng.next_f64()))
-                .collect();
-            ComplexMatrix::from_col_major(num_bands, num_wann, data).unwrap()
-        })
+        .map(|_| random_isometry(&mut rng, num_bands, num_wann))
         .collect();
     let mut eigenvalues = Vec::with_capacity(n_k * num_bands);
     for k_index in 0..n_k {
@@ -398,4 +482,295 @@ fn interpolation_rejects_bad_shapes_and_non_finite_inputs() {
         ),
         Err(WannierError::InvalidInput { .. })
     ));
+}
+
+#[test]
+fn from_gauge_rejects_non_isometric_gauge() {
+    let lattice = cubic_lattice(2.0);
+    let mesh = UniformMesh::new([1, 1, 1], [0.0, 0.0, 0.0]).unwrap();
+    let eigenvalues = [0.0, 1.0];
+    let mut gauge = ComplexMatrix::zeros(2, 2);
+    *gauge.get_mut(0, 0) = complex(1.0, 0.0);
+    *gauge.get_mut(1, 1) = complex(1.0, 0.0);
+    *gauge.get_mut(0, 1) = complex(0.5, 0.0);
+    match WannierHamiltonian::from_gauge(lattice, &mesh, &eigenvalues, &[gauge], &fast_images()) {
+        Err(WannierError::NonIsometricGauge { k, max_residual }) => {
+            assert_eq!(k, 0);
+            assert!(max_residual > 1.0e-8);
+        }
+        other => panic!("expected NonIsometricGauge, got {other:?}"),
+    }
+}
+
+#[test]
+fn anisotropic_and_skewed_cells_use_adaptive_complete_images() {
+    let default = ImageOptions::default();
+    // fcc primitive lattice.
+    let fcc = [[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]];
+    // bcc primitive lattice.
+    let bcc = [[-0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, -0.5]];
+    // a2 = 3.6 a1 + y.
+    let skewed = [[1.0, 0.0, 0.0], [3.6, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let hex = hexagonal_lattice(1.0, 1.6);
+    let cases: [(Matrix3, [usize; 3], ImageOptions, u64); 4] = [
+        (fcc, [1, 1, 8], default.clone(), 0x1111_2222_u64),
+        (hex, [1, 12, 1], default.clone(), 0x3333_4444_u64),
+        (skewed, [3, 3, 3], default, 0x5555_6666_u64),
+        (
+            bcc,
+            [2, 2, 8],
+            ImageOptions {
+                max_cell: 2,
+                ..ImageOptions::default()
+            },
+            0x7777_8888_u64,
+        ),
+    ];
+    for (lattice, dims, options, seed) in cases {
+        let mesh = UniformMesh::new(dims, [0.0, 0.0, 0.0]).unwrap();
+        let images = CellImages::wigner_seitz(lattice, dims, &options).unwrap();
+        assert_complete_images(&images, dims);
+        let (eigenvalues, gauge, expected) = sample_gauge(&mesh, 2, seed);
+        let hamiltonian =
+            WannierHamiltonian::from_gauge(lattice, &mesh, &eigenvalues, &gauge, &options).unwrap();
+        let mut out = ComplexMatrix::zeros(2, 2);
+        for (k_index, k) in mesh.points().enumerate() {
+            hamiltonian.hamiltonian_at(k, &mut out).unwrap();
+            let difference = max_matrix_difference(&out, &expected[k_index]);
+            assert!(
+                difference < 1.0e-11,
+                "dims {dims:?}, k={k:?}: difference {difference}"
+            );
+        }
+    }
+}
+
+fn model_hopping(r: [i32; 3]) -> ComplexMatrix {
+    let r0 = r[0] as f64;
+    let r1 = r[1] as f64;
+    let r2 = r[2] as f64;
+    let scalar = complex(1.0 + 0.2 * (r0 * r0 + r1 * r1 + r2 * r2), 0.7 * r0);
+    let base = [
+        [complex(0.4, 0.0), complex(0.25, -0.15)],
+        [complex(0.25, 0.15), complex(-0.3, 0.0)],
+    ];
+    let mut matrix = ComplexMatrix::zeros(2, 2);
+    for (row, values) in base.iter().enumerate() {
+        for (col, value) in values.iter().enumerate() {
+            *matrix.get_mut(row, col) = *value * scalar;
+        }
+    }
+    matrix
+}
+
+fn model_bloch(images: &CellImages, k: [f64; 3]) -> ComplexMatrix {
+    let mut h = ComplexMatrix::zeros(2, 2);
+    for (index, r) in images.r_vectors().iter().enumerate() {
+        let inv_degeneracy = 1.0 / images.degeneracies()[index] as f64;
+        let angle =
+            std::f64::consts::TAU * (k[0] * r[0] as f64 + k[1] * r[1] as f64 + k[2] * r[2] as f64);
+        let (sin, cos) = angle.sin_cos();
+        let phase = complex(cos * inv_degeneracy, sin * inv_degeneracy);
+        let hopping = model_hopping(*r);
+        for (target, value) in h.data_mut().iter_mut().zip(hopping.data()) {
+            *target += *value * phase;
+        }
+    }
+    h
+}
+
+#[test]
+fn tight_binding_hoppings_keep_fourier_sign_and_undivided_ties() {
+    let lattice = cubic_lattice(2.0);
+    let dims = [3, 2, 2];
+    let options = ImageOptions::default();
+    let images = CellImages::wigner_seitz(lattice, dims, &options).unwrap();
+    assert_complete_images(&images, dims);
+    let mesh = UniformMesh::new(dims, [0.0, 0.0, 0.0]).unwrap();
+    let mut eigenvalues = Vec::new();
+    let mut gauge = Vec::new();
+    for k in mesh.points() {
+        let h = model_bloch(&images, k);
+        let (values, u) = hermitian_gauge_and_eigenvalues(&h);
+        eigenvalues.extend(values);
+        gauge.push(u);
+    }
+    let hamiltonian =
+        WannierHamiltonian::from_gauge(lattice, &mesh, &eigenvalues, &gauge, &options).unwrap();
+    let find = |r: [i32; 3]| {
+        images
+            .r_vectors()
+            .iter()
+            .position(|&vector| vector == r)
+            .unwrap()
+    };
+    for (index, r) in images.r_vectors().iter().enumerate() {
+        let expected = model_hopping(*r);
+        let difference = max_matrix_difference(&hamiltonian.hoppings()[index], &expected);
+        assert!(
+            difference < 1.0e-11,
+            "R={r:?}: hopping difference {difference}"
+        );
+    }
+    let positive = find([1, 0, 0]);
+    let negative = find([-1, 0, 0]);
+    let tied_positive = find([0, 1, 0]);
+    let tied_negative = find([0, -1, 0]);
+    assert!(
+        max_matrix_difference(
+            &hamiltonian.hoppings()[positive],
+            &hamiltonian.hoppings()[negative]
+        ) > 1.0e-3
+    );
+    assert_eq!(images.degeneracies()[tied_positive], 2);
+    assert!(
+        max_matrix_difference(
+            &hamiltonian.hoppings()[tied_positive],
+            &model_hopping([0, 1, 0])
+        ) < 1.0e-11
+    );
+    assert!(
+        max_matrix_difference(
+            &hamiltonian.hoppings()[tied_positive],
+            &hamiltonian.hoppings()[tied_negative]
+        ) < 1.0e-12
+    );
+
+    let k = [0.17, 0.23, 0.31];
+    let mut out = ComplexMatrix::zeros(2, 2);
+    hamiltonian.hamiltonian_at(k, &mut out).unwrap();
+    let expected_bloch = model_bloch(&images, k);
+    assert!(max_matrix_difference(&out, &expected_bloch) < 1.0e-11);
+
+    let data = hamiltonian.to_hr_dat("tight binding", 1.0).unwrap();
+    let hr_index = |r: [i32; 3]| {
+        data.r_vectors
+            .iter()
+            .position(|&vector| vector == r)
+            .unwrap()
+    };
+    let positive_value = model_hopping([1, 0, 0]).get(0, 1);
+    let negative_value = model_hopping([-1, 0, 0]).get(0, 1);
+    let tied_value = model_hopping([0, 1, 0]).get(0, 1);
+    assert!((data.hoppings[hr_index([1, 0, 0])].get(0, 1) - positive_value).norm() < 1.0e-11);
+    assert!((data.hoppings[hr_index([-1, 0, 0])].get(0, 1) - negative_value).norm() < 1.0e-11);
+    assert!((positive_value - negative_value).norm() > 1.0e-3);
+    assert_eq!(data.degeneracies[hr_index([0, 1, 0])], 2);
+    assert!((data.hoppings[hr_index([0, 1, 0])].get(0, 1) - tied_value).norm() < 1.0e-11);
+    assert!((tied_value * 0.5 - tied_value).norm() > 1.0e-3);
+
+    let mut bytes = Vec::new();
+    write_hr_dat(&mut bytes, &data).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let line = text
+        .lines()
+        .find(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.len() == 7
+                && fields[0] == "0"
+                && fields[1] == "1"
+                && fields[2] == "0"
+                && fields[3] == "1"
+                && fields[4] == "2"
+        })
+        .unwrap();
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let parsed = complex(
+        fields[5].parse::<f64>().unwrap(),
+        fields[6].parse::<f64>().unwrap(),
+    );
+    assert!((parsed - tied_value).norm() < 1.0e-11);
+}
+
+#[test]
+fn hexagonal_images_have_literal_vectors_and_degeneracies() {
+    let lattice = hexagonal_lattice(2.0, 5.0);
+    let dims = [3, 3, 1];
+    let images = CellImages::wigner_seitz(lattice, dims, &ImageOptions::default()).unwrap();
+    let expected_vectors = [
+        [-2, -1, 0],
+        [-1, -2, 0],
+        [-1, -1, 0],
+        [-1, 0, 0],
+        [-1, 1, 0],
+        [0, -1, 0],
+        [0, 0, 0],
+        [0, 1, 0],
+        [1, -1, 0],
+        [1, 0, 0],
+        [1, 1, 0],
+        [1, 2, 0],
+        [2, 1, 0],
+    ];
+    let expected_degeneracies = [3, 3, 1, 1, 3, 1, 1, 1, 3, 1, 1, 3, 3];
+    assert_eq!(images.r_vectors(), &expected_vectors);
+    assert_eq!(images.degeneracies(), &expected_degeneracies);
+    assert_complete_images(&images, dims);
+}
+
+#[test]
+fn velocities_match_cartesian_finite_difference_on_hexagonal_lattice() {
+    let lattice = hexagonal_lattice(2.0, 3.0);
+    let mesh = UniformMesh::new([2, 2, 2], [0.0, 0.0, 0.0]).unwrap();
+    let (eigenvalues, gauge, _) = sample_gauge(&mesh, 2, 0x0123_4567_u64);
+    let hamiltonian = WannierHamiltonian::from_gauge(
+        lattice,
+        &mesh,
+        &eigenvalues,
+        &gauge,
+        &ImageOptions::default(),
+    )
+    .unwrap();
+    let k = [0.17, 0.23, 0.31];
+    let mut energies = [0.0_f64; 2];
+    hamiltonian.bands_at(k, &mut energies).unwrap();
+    assert!((energies[1] - energies[0]).abs() > 1.0e-3);
+    let mut velocities = [[0.0_f64; 3]; 2];
+    hamiltonian.velocities_at(k, &mut velocities).unwrap();
+    let mut gradient = [
+        ComplexMatrix::zeros(2, 2),
+        ComplexMatrix::zeros(2, 2),
+        ComplexMatrix::zeros(2, 2),
+    ];
+    hamiltonian
+        .hamiltonian_gradient_at(k, &mut gradient)
+        .unwrap();
+
+    let step = 1.0e-6;
+    let mut plus = ComplexMatrix::zeros(2, 2);
+    let mut minus = ComplexMatrix::zeros(2, 2);
+    let mut plus_bands = [0.0_f64; 2];
+    let mut minus_bands = [0.0_f64; 2];
+    for alpha in 0..3 {
+        // k_cart = k_frac * B with B = 2 pi A^{-T}, so a Cartesian step
+        // along alpha changes k_frac by step/(2 pi) times column alpha of A.
+        let mut k_plus = k;
+        let mut k_minus = k;
+        for row in 0..3 {
+            let delta = step / std::f64::consts::TAU * lattice[row][alpha];
+            k_plus[row] += delta;
+            k_minus[row] -= delta;
+        }
+        hamiltonian.hamiltonian_at(k_plus, &mut plus).unwrap();
+        hamiltonian.hamiltonian_at(k_minus, &mut minus).unwrap();
+        for row in 0..2 {
+            for col in 0..2 {
+                let derivative = (plus.get(row, col) - minus.get(row, col)) / (2.0 * step);
+                assert!(
+                    (derivative - gradient[alpha].get(row, col)).norm() < 1.0e-6,
+                    "gradient alpha={alpha}, ({row},{col})"
+                );
+            }
+        }
+        hamiltonian.bands_at(k_plus, &mut plus_bands).unwrap();
+        hamiltonian.bands_at(k_minus, &mut minus_bands).unwrap();
+        for band in 0..2 {
+            let derivative = (plus_bands[band] - minus_bands[band]) / (2.0 * step);
+            assert!(
+                (derivative - velocities[band][alpha]).abs() < 1.0e-6,
+                "band {band}, alpha {alpha}: {derivative} vs {}",
+                velocities[band][alpha]
+            );
+        }
+    }
 }
