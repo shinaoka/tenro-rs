@@ -601,6 +601,15 @@ pub enum SpeciesError {
         /// Largest supported angular momentum.
         max: usize,
     },
+    /// A projector channel has a `j` that is not `l ± 1/2`.
+    InvalidChannelJ {
+        /// Channel index.
+        channel: usize,
+        /// Angular momentum `l` of the channel.
+        l: usize,
+        /// Supplied `j`.
+        j: f64,
+    },
     /// The dimension of `d_ion` does not match the projector channels.
     DionicDimensionMismatch {
         /// Number of projector channels.
@@ -609,6 +618,24 @@ pub enum SpeciesError {
         rows: usize,
         /// Columns of `d_ion`.
         columns: usize,
+    },
+    /// `d_ion` is not symmetric.
+    AsymmetricDionic {
+        /// Row of the offending entry.
+        row: usize,
+        /// Column of the offending entry.
+        column: usize,
+    },
+    /// `d_ion` couples channels of different angular momentum.
+    DionicAngularMismatch {
+        /// First channel.
+        channel_i: usize,
+        /// Second channel.
+        channel_j: usize,
+        /// Angular momentum of the first channel.
+        l_i: usize,
+        /// Angular momentum of the second channel.
+        l_j: usize,
     },
     /// A field required or forbidden by the dataset kind is present or absent.
     KindFieldMismatch {
@@ -758,6 +785,10 @@ impl fmt::Display for SpeciesError {
             Self::UnsupportedL { field, l, max } => {
                 write!(formatter, "{field} uses l = {l}, above the supported {max}")
             }
+            Self::InvalidChannelJ { channel, l, j } => write!(
+                formatter,
+                "projector {channel} has j = {j}, not l + 1/2 or l - 1/2 for l = {l}"
+            ),
             Self::DionicDimensionMismatch {
                 channels,
                 rows,
@@ -765,6 +796,19 @@ impl fmt::Display for SpeciesError {
             } => write!(
                 formatter,
                 "d_ion is {rows} x {columns}, expected {channels} x {channels}"
+            ),
+            Self::AsymmetricDionic { row, column } => write!(
+                formatter,
+                "d_ion({row}, {column}) differs from d_ion({column}, {row})"
+            ),
+            Self::DionicAngularMismatch {
+                channel_i,
+                channel_j,
+                l_i,
+                l_j,
+            } => write!(
+                formatter,
+                "d_ion({channel_i}, {channel_j}) couples l = {l_i} and l = {l_j}"
             ),
             Self::KindFieldMismatch {
                 kind,
@@ -989,13 +1033,21 @@ impl Species {
                     max: MAX_HARMONIC_L,
                 });
             }
-            if let Some(j) = projector.j
-                && !j.is_finite()
-            {
-                return Err(SpeciesError::NonFiniteValue {
-                    field: "projectors.j",
-                    index: channel,
-                });
+            if let Some(j) = projector.j {
+                if !j.is_finite() {
+                    return Err(SpeciesError::NonFiniteValue {
+                        field: "projectors.j",
+                        index: channel,
+                    });
+                }
+                let l = projector.l as f64;
+                if j != l + 0.5 && (projector.l == 0 || j != l - 0.5) {
+                    return Err(SpeciesError::InvalidChannelJ {
+                        channel,
+                        l: projector.l,
+                        j,
+                    });
+                }
             }
         }
         let channels = self.projectors.len();
@@ -1007,6 +1059,23 @@ impl Species {
             });
         }
         check_matrix("d_ion", &self.d_ion)?;
+        for row in 0..channels {
+            for column in row + 1..channels {
+                let upper = self.d_ion.get(row, column);
+                let lower = self.d_ion.get(column, row);
+                if upper != lower {
+                    return Err(SpeciesError::AsymmetricDionic { row, column });
+                }
+                if self.projectors[row].l != self.projectors[column].l && upper != 0.0 {
+                    return Err(SpeciesError::DionicAngularMismatch {
+                        channel_i: row,
+                        channel_j: column,
+                        l_i: self.projectors[row].l,
+                        l_j: self.projectors[column].l,
+                    });
+                }
+            }
+        }
         if let Some(core) = &self.core {
             check_radial("core.smooth", &core.smooth, grid_len)?;
             if let Some(all_electron) = &core.all_electron {
@@ -1129,11 +1198,11 @@ impl Species {
                     for values in g_l {
                         check_radial("augmentation.g_l", values, grid_len)?;
                     }
-                    for entry in delta_ijl {
+                    for (index, entry) in delta_ijl.iter().enumerate() {
                         if !entry.value.is_finite() {
                             return Err(SpeciesError::NonFiniteValue {
                                 field: "augmentation.delta_ijl.value",
-                                index: 0,
+                                index,
                             });
                         }
                         if entry.l >= g_l.len() {

@@ -69,7 +69,57 @@ fn synthetic_species_cover_all_kinds_and_conventions() {
 
     for species in [&nc, &us, &paw_aug, &paw_sep] {
         species.validate().unwrap();
+        let channels = species.projectors.len();
+        for i in 0..channels {
+            for j in 0..channels {
+                assert_eq!(species.d_ion.get(i, j), species.d_ion.get(j, i));
+                if species.projectors[i].l != species.projectors[j].l {
+                    assert_eq!(species.d_ion.get(i, j), 0.0);
+                }
+            }
+        }
+    }
+    for species in [&nc, &us] {
         assert_eq!(species.nuclear_charge, species.z_valence);
+    }
+    for species in [&paw_aug, &paw_sep] {
+        let all_electron = species
+            .core
+            .as_ref()
+            .unwrap()
+            .all_electron
+            .as_ref()
+            .unwrap();
+        let values: Vec<f64> = all_electron
+            .iter()
+            .zip(species.grid.r())
+            .map(|(&density, &r)| 4.0 * PI * r * r * density)
+            .collect();
+        let n_core = radial_integral(species, &values);
+        assert!(
+            (species.z_valence + n_core - species.nuclear_charge).abs() < 1e-11,
+            "Z_v {} + N_core {n_core} differs from Z {}",
+            species.z_valence,
+            species.nuclear_charge
+        );
+        assert!(species.z_valence < species.nuclear_charge);
+    }
+}
+
+#[test]
+fn synthetic_ultrasoft_pair_functions_vanish_at_origin_as_r_to_the_l() {
+    let species = synthetic::ultrasoft().unwrap();
+    let Some(Augmentation::Pairwise { q_ijl, .. }) = &species.augmentation else {
+        panic!("ultrasoft species must use pairwise augmentation");
+    };
+    for function in q_ijl {
+        if function.l > 0 {
+            assert_eq!(
+                function.values[0], 0.0,
+                "Q^{}(0) must vanish for l = {}",
+                function.l, function.l
+            );
+        }
     }
 }
 
@@ -558,5 +608,97 @@ fn validation_reports_typed_structural_errors() {
     assert!(matches!(
         species.validate(),
         Err(SpeciesError::NonZeroSeparateField { field: "d_ion" })
+    ));
+}
+
+#[test]
+fn validation_rejects_cross_l_and_asymmetric_d_ion() {
+    let mut species = synthetic::norm_conserving().unwrap();
+    species.d_ion = Matrix::from_fn(2, 2, |row, column| if row != column { 0.1 } else { 0.0 });
+    assert!(matches!(
+        species.validate(),
+        Err(SpeciesError::DionicAngularMismatch {
+            channel_i: 0,
+            channel_j: 1,
+            l_i: 0,
+            l_j: 1,
+        })
+    ));
+
+    let mut species = synthetic::paw_augmented().unwrap();
+    species.d_ion = Matrix::from_fn(3, 3, |row, column| {
+        if (row == 1 && column == 2) || (row == 2 && column == 1) {
+            0.05
+        } else {
+            0.0
+        }
+    });
+    assert!(matches!(
+        species.validate(),
+        Err(SpeciesError::DionicAngularMismatch {
+            channel_i: 1,
+            channel_j: 2,
+            l_i: 0,
+            l_j: 1,
+        })
+    ));
+
+    let mut species = synthetic::norm_conserving().unwrap();
+    species.d_ion = Matrix::from_fn(
+        2,
+        2,
+        |row, column| {
+            if row == 0 && column == 1 { 0.1 } else { 0.0 }
+        },
+    );
+    assert!(matches!(
+        species.validate(),
+        Err(SpeciesError::AsymmetricDionic { row: 0, column: 1 })
+    ));
+}
+
+#[test]
+fn validation_rejects_j_outside_l_plus_or_minus_one_half() {
+    let mut species = synthetic::norm_conserving().unwrap();
+    species.projectors[0].j = Some(0.5);
+    species.projectors[1].j = Some(1.5);
+    species.validate().unwrap();
+
+    let mut species = synthetic::norm_conserving().unwrap();
+    species.projectors[0].j = Some(7.25);
+    assert!(matches!(
+        species.validate(),
+        Err(SpeciesError::InvalidChannelJ {
+            channel: 0,
+            l: 0,
+            ..
+        })
+    ));
+
+    let mut species = synthetic::norm_conserving().unwrap();
+    species.projectors[1].j = Some(7.25);
+    assert!(matches!(
+        species.validate(),
+        Err(SpeciesError::InvalidChannelJ {
+            channel: 1,
+            l: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn validation_reports_the_nonfinite_delta_ijl_index() {
+    let mut species = synthetic::paw_separate().unwrap();
+    let Some(Augmentation::Shape { delta_ijl, .. }) = &mut species.augmentation else {
+        panic!("separate PAW species must use shape functions");
+    };
+    delta_ijl[3].value = f64::NAN;
+    assert!(matches!(
+        species.validate(),
+        Err(SpeciesError::NonFiniteValue {
+            field: "augmentation.delta_ijl.value",
+            index: 3,
+        })
     ));
 }

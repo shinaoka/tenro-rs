@@ -9,8 +9,8 @@
 //! radial densities. Projectors are the duals of the smooth partial waves, so
 //! the PAW duality relation holds by construction. The separate-convention
 //! kinetic-energy differences are computed from the partial waves inside the
-//! cutoff with Dirichlet boundary conditions (the toy waves of the script are
-//! not matched at the cutoff); the zero potential is a fixture.
+//! cutoff in the gradient form without the surface term (the toy waves of the
+//! script are not matched at the cutoff); the zero potential is a fixture.
 //!
 //! # Examples
 //!
@@ -148,7 +148,7 @@ pub fn norm_conserving() -> Result<Species, SyntheticError> {
             radial: gaussian_projector(&grid, 1, 1.0),
         },
     ];
-    let d = [[-0.5, 0.1], [0.1, -0.25]];
+    let d = [[-0.5, 0.0], [0.0, -0.25]];
     let d_ion = Matrix::from_fn(2, 2, |row, column| d[row][column]);
     let species = Species {
         kind: DatasetKind::NormConserving,
@@ -215,7 +215,7 @@ pub fn ultrasoft() -> Result<Species, SyntheticError> {
             channel_i,
             channel_j,
             l,
-            values: radial(&grid, |r| scale * (-alpha * r * r).exp()),
+            values: radial(&grid, |r| scale * r.powi(l as i32) * (-alpha * r * r).exp()),
         };
     let augmentation = Augmentation::Pairwise {
         cutoff_index: grid.len() - 1,
@@ -226,7 +226,7 @@ pub fn ultrasoft() -> Result<Species, SyntheticError> {
             pair(1, 1, 2, 1.2, 0.4),
         ],
     };
-    let d = [[-0.4, 0.08], [0.08, -0.2]];
+    let d = [[-0.4, 0.0], [0.0, -0.2]];
     let d_ion = Matrix::from_fn(2, 2, |row, column| d[row][column]);
     let species = Species {
         kind: DatasetKind::Ultrasoft,
@@ -439,9 +439,24 @@ fn kinetic_difference_matrix(model: &PawModel) -> Result<Matrix, SyntheticError>
     }))
 }
 
-fn paw_common(model: &PawModel, z: f64) -> Result<(AtomicGuess, PartialWaves), SyntheticError> {
+fn paw_common(
+    model: &PawModel,
+    z: f64,
+) -> Result<(f64, AtomicGuess, PartialWaves), SyntheticError> {
+    let all_electron = model
+        .core
+        .all_electron
+        .as_ref()
+        .expect("the PAW model has an all-electron core");
+    let core_charge: Vec<f64> = all_electron
+        .iter()
+        .zip(model.grid.r())
+        .map(|(&density, &r)| 4.0 * PI * r * r * density)
+        .collect();
+    let n_core = model.grid.integrate(&core_charge)?;
+    let z_valence = z - n_core;
     let atomic = AtomicGuess {
-        density: normalized_density(&model.grid, z, 3.0)?,
+        density: normalized_density(&model.grid, z_valence, 3.0)?,
         orbitals: Vec::new(),
     };
     let partial_waves = PartialWaves {
@@ -452,7 +467,7 @@ fn paw_common(model: &PawModel, z: f64) -> Result<(AtomicGuess, PartialWaves), S
         core_energy: Some(-1.5),
         reference_occupations: Some(vec![1.0, 0.5, 0.5]),
     };
-    Ok((atomic, partial_waves))
+    Ok((z_valence, atomic, partial_waves))
 }
 
 /// PAW species in the augmented (UPF) convention with pairwise augmentation
@@ -476,7 +491,7 @@ fn paw_common(model: &PawModel, z: f64) -> Result<(AtomicGuess, PartialWaves), S
 pub fn paw_augmented() -> Result<Species, SyntheticError> {
     let model = paw_model()?;
     let z = 5.0;
-    let (atomic, partial_waves) = paw_common(&model, z)?;
+    let (z_valence, atomic, partial_waves) = paw_common(&model, z)?;
     let g_l = shape_functions(&model.grid, &model.channel_l)?;
     let mut q_ijl = Vec::new();
     for channel_i in 0..model.channel_l.len() {
@@ -493,7 +508,7 @@ pub fn paw_augmented() -> Result<Species, SyntheticError> {
             }
         }
     }
-    let d = [[-0.5, 0.1, 0.0], [0.1, -0.3, 0.05], [0.0, 0.05, -0.2]];
+    let d = [[-0.5, 0.1, 0.0], [0.1, -0.3, 0.0], [0.0, 0.0, -0.2]];
     let d_ion = Matrix::from_fn(3, 3, |row, column| d[row][column]);
     let species = Species {
         kind: DatasetKind::Paw,
@@ -508,7 +523,7 @@ pub fn paw_augmented() -> Result<Species, SyntheticError> {
         paw: Some(partial_waves),
         convention: Convention::Augmented,
         d_ion,
-        z_valence: z,
+        z_valence,
         nuclear_charge: z,
         xc: XcLabel::Pbe,
         atomic,
@@ -543,7 +558,7 @@ pub fn paw_augmented() -> Result<Species, SyntheticError> {
 pub fn paw_separate() -> Result<Species, SyntheticError> {
     let model = paw_model()?;
     let z = 5.0;
-    let (atomic, mut partial_waves) = paw_common(&model, z)?;
+    let (z_valence, atomic, mut partial_waves) = paw_common(&model, z)?;
     let g_l = shape_functions(&model.grid, &model.channel_l)?;
     let mut delta_ijl = Vec::new();
     for channel_i in 0..model.channel_l.len() {
@@ -576,7 +591,7 @@ pub fn paw_separate() -> Result<Species, SyntheticError> {
         paw: Some(partial_waves),
         convention: Convention::Separate,
         d_ion: Matrix::zeros(3, 3),
-        z_valence: z,
+        z_valence,
         nuclear_charge: z,
         xc: XcLabel::Pbe,
         atomic,

@@ -80,10 +80,11 @@ pub struct Species {
     pub projectors: Vec<Channel>,            // l, optional j, radial function
     pub local: LocalPotential,
     pub core: Option<CoreDensity>,
-    pub augmentation: Option<Augmentation>,  // Pairwise { q_ijl } | Shape { g_l, delta_ijl }
+    pub augmentation: Option<Augmentation>,  // Pairwise { cutoff_index, q_ijl } | Shape { cutoff_index, g_l, delta_ijl }
     pub paw: Option<PartialWaves>,
     pub convention: Convention,              // Augmented | Separate
-    pub d_ion: Matrix, pub z_valence: f64, pub xc: XcLabel, pub atomic: AtomicGuess, pub provenance: Provenance,
+    pub d_ion: Matrix, pub z_valence: f64, pub nuclear_charge: f64,
+    pub xc: XcLabel, pub atomic: AtomicGuess, pub provenance: Provenance,
 }
 
 pub enum SpinMode { Unpolarized, Collinear, Spinor }
