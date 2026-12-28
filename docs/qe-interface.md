@@ -30,4 +30,4 @@ documentation (`INPUT_PW`), not from its source.
 - A restart file of our own (HDF5).
 - Open: the QE save directory (XML and HDF5), which would connect EPW and other post-processing programs.
 
-After a relaxation the output contains everything a new run needs: cell, positions and, if the k points were given as representatives, a `K_POINTS` card with the full mesh and its weights. Explicit FFT sizes are checked against the final cell and enlarged with a message where the new sphere does not fit.
+After a relaxation the output contains everything a new run needs: cell, positions and, if the k points were given as a list of any kind, the full mesh with its weights as `K_POINTS crystal`. Lists are converted to fractional coordinates when they are read: the same `tpiba` numbers mean other k points once the shape of the cell has changed. Explicit FFT sizes are checked against the final cell and enlarged with a message where the new sphere does not fit.

@@ -65,7 +65,7 @@ threads instead, and the block size is normally one.
 
 ## CPU
 
-- Thread the bands, not the inside of one FFT, as long as there are at least as many bands as threads. For fewer bands, thread the FFT.
+- Thread the bands, not the inside of one FFT, as long as there are at least as many transforms as threads: bands of the active block, or half as many (rounded up) with band pairs at Γ. For fewer, thread the FFT.
 - One rank per NUMA domain. Work arrays are first touched by the threads that use them.
 - FFTs work on small batches of bands that fit in the cache; the batch size is a tuning parameter.
 - One thread team for FFT, GEMM and pointwise loops. Libraries do not start their own threads.
@@ -173,7 +173,7 @@ over the real type.
 ## Gates
 
 Same dataset, cutoffs, k points, accuracy and hardware; the median of repeated runs is recorded. The programs use different convergence criteria, so equal thresholds are not equal accuracy: for each case a tightly
-converged run of each program gives its end point, and the loosest settings are used with which energy, forces and (for magnets) the moment are within a fixed distance of it. The end points of the programs must be the same state: total moment and the moments on the atoms agree within a stated tolerance (an antiferromagnetic and a nonmagnetic solution both have total moment zero). The forces for this test are computed outside the timing (for GPU runs on the CPU, from the same end point). tenro is qualified in the same way. Peak memory is the sum over all processes of the job of their maximum resident
+converged run of each program gives its end point, and the loosest settings are used with which energy, forces and (for magnets) the moment are within a fixed distance of it. The end points of the programs must be the same state: total moment and the moments on the atoms agree within a stated tolerance (an antiferromagnetic and a nonmagnetic solution both have total moment zero). The moments on the atoms of each timed run are also compared with the end point of the same program, outside the timing. The forces for this test are computed outside the timing (for GPU runs on the CPU, from the same end point). tenro is qualified in the same way. Peak memory is the sum over all processes of the job of their maximum resident
 size (on a GPU: the maximum device memory), measured in the same way for all programs.
 
 | Gate | CPU | One GPU |

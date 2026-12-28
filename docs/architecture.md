@@ -63,7 +63,7 @@ modules, so it can leave later.
 | SCF step | V_eff, D, wavefunctions, density | every step |
 
 During a run with a fixed basis and changing cell only operations are used that map every retained G list onto the list of the image k point. A strain can make the cell more symmetric than the basis.
-The first version uses the group of the start structure and never adds an operation. When a strain or a displacement removes one, stars of k points split: the run then continues on the full mesh, whose G lists
+The first version uses the group of the start structure and never adds an operation. An operation is also lost for the k mesh when its rotation in space no longer maps the angular grids of the on-site XC onto each other. When a strain or a displacement removes one, stars of k points split: the run then continues on the full mesh, whose G lists
 are derived from the start structure.
 
 SIRIUS keeps all of them in one `Simulation_context`. Here they are separate types, so the borrow checker prevents use of stale data.
