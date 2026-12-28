@@ -20,7 +20,7 @@ A part becomes a crate only if at least one of these holds. Everything else is a
 | `tenro-planewave` | everything that touches the plane-wave layout (below) | `atomdata`, `crystal` | yes / yes |
 | `tenro` | SCF driver, bands, relaxation, PAW overlaps for Wannier functions, input and output; binary `tenro-cli` | all | yes / yes |
 
-External: tenferro (tensors, GEMM, eigensolvers, FFT), pencil-rs (distributed FFT), dlinalg-rs (distributed eigensolver), threadteam,
+External: tenferro (tensors, GEMM, eigensolvers, FFT), tsci-specials (special functions), pencil-rs (distributed FFT), dlinalg-rs (distributed eigensolver), threadteam,
 rsmpi-rt, xcx (functionals), moyo.
 
 Modules of `tenro-planewave`, in dependency order:
