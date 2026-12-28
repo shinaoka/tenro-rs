@@ -20,9 +20,9 @@ repository = "https://github.com/shinaoka/tenro-rs"
 [workspace.dependencies]
 # tenferro has no facade crate; these are the current crates.io releases (0.19.0).
 tenferro-runtime = "0.19.0"
-tenferro-cpu = "0.19.0"
+tenferro-cpu = { version = "0.19.0", default-features = false }
 tenferro-tensor = "0.19.0"
-tenferro-linalg = "0.19.0"
+tenferro-linalg = { version = "0.19.0", default-features = false }
 tenferro-fft = "0.19.0"
 tenferro-mpi = "0.19.0"
 moyo = "0.23.0"

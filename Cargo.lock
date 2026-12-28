@@ -761,18 +761,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "strided-nn"
-version = "0.19.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7636492c3250c57abf6538cd5b1951e434c2db216437de791fa94cb7cefe7640"
-dependencies = [
- "elem-simd-math",
- "pulp",
- "strided-basic",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "strided-perm"
 version = "0.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1059,7 +1047,7 @@ dependencies = [
  "tenferro-internal-ops",
  "tenferro-runtime",
  "tenferro-tensor",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "tidu",
 ]
 
@@ -1086,17 +1074,15 @@ dependencies = [
  "lru",
  "num-complex",
  "num-traits",
- "pulp",
  "strided-basic",
  "strided-kernel",
- "strided-nn",
  "tenferro-core-ops",
  "tenferro-cpu-basic",
  "tenferro-cpu-fused",
  "tenferro-internal-cpu-kernels",
  "tenferro-runtime",
  "tenferro-tensor",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "threadteam",
  "tinyvec",
 ]
@@ -1112,7 +1098,7 @@ dependencies = [
  "num-traits",
  "strided-basic",
  "tenferro-tensor",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1127,7 +1113,7 @@ dependencies = [
  "strided-fused",
  "tenferro-cpu-basic",
  "tenferro-tensor",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1143,7 +1129,7 @@ dependencies = [
  "tenferro-cpu",
  "tenferro-runtime",
  "tenferro-tensor",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "tinyvec",
 ]
 
@@ -1159,7 +1145,7 @@ dependencies = [
  "tenferro-cpu-basic",
  "tenferro-tensor",
  "tenferro-tensor-core",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "tinyvec",
 ]
 
@@ -1185,7 +1171,7 @@ dependencies = [
  "tenferro-core-ops",
  "tenferro-internal-extension-macros",
  "tenferro-tensor",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1204,7 +1190,7 @@ dependencies = [
  "tenferro-gpu",
  "tenferro-runtime",
  "tenferro-tensor",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "tlinalg",
 ]
 
@@ -1222,7 +1208,7 @@ dependencies = [
  "tenferro-internal-extension-macros",
  "tenferro-internal-ops",
  "tenferro-tensor",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "tinyvec",
 ]
 
@@ -1237,7 +1223,7 @@ dependencies = [
  "num-traits",
  "tenferro-core-ops",
  "tenferro-tensor-core",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "tinyvec",
 ]
 
@@ -1249,7 +1235,7 @@ checksum = "16391ea5bbba51b8842b61a7b230b3c201e444070ba1d435422ef304e2c03908"
 dependencies = [
  "num-complex",
  "strided-view",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "tinyvec",
 ]
 
@@ -1291,6 +1277,11 @@ dependencies = [
 [[package]]
 name = "tenro-scf-tools"
 version = "0.1.0"
+dependencies = [
+ "tenferro-cpu",
+ "tenferro-linalg",
+ "tenferro-tensor",
+]
 
 [[package]]
 name = "tenro-wannier"
@@ -1313,11 +1304,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.26"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eed097e7ea265c0cc610729d5a2542355ca5767d9611d32047dd348bb81eb622"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.26",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -1333,13 +1324,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.26"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9123361536d497a5b4cf8fec9ff0206aeeb0279cf109811f238a64a956fa8e16"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1388,7 +1380,7 @@ dependencies = [
  "num-complex",
  "strided-view",
  "tcontract-exec",
- "thiserror 2.0.26",
+ "thiserror 2.0.27",
  "threadteam",
 ]
 
