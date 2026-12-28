@@ -813,46 +813,118 @@ fn wide_gap_mu_is_independent_of_empty_bands() {
 }
 
 #[test]
-fn steep_metal_accepts_collapsed_bracket_and_converges() {
-    // Semicore levels at -3.4 Ha and a 0.4 Ha wide d band, w = 0.005 Ha,
-    // large enough that slope * ulp(mu) exceeds 1e-12.
+fn steep_metal_with_dense_band_converges_to_tolerance() {
+    // Semicore states at -3.4 Ha or -20 Ha plus a dense 0.4 Ha wide band,
+    // w = 0.005 Ha. The chemical potential lies inside the dense band at a
+    // non-integer filling, so the origin must be near mu and the bracket
+    // collapses to adjacent floats with a slope * ulp(mu) above 1e-12.
     let width = 0.005;
-    let atoms = 128usize;
-    let mut eigenvalues = Vec::new();
-    for _ in 0..atoms {
-        eigenvalues.push(-3.4);
-        for j in 0..5 {
-            eigenvalues.push(-0.2 + 0.4 * j as f64 / 4.0);
+    let atoms = 512usize;
+    let target = atoms as f64 * 11.3;
+    for semicore in [-3.4, -20.0] {
+        let mut base = Vec::new();
+        for _ in 0..atoms {
+            for _ in 0..9 {
+                base.push(semicore);
+            }
         }
+        let band_levels = 5 * atoms;
+        for j in 0..band_levels {
+            base.push(-0.2 + 0.4 * j as f64 / (band_levels as f64 - 1.0));
+        }
+        base.sort_by(f64::total_cmp);
+        let mut max_error = 0.0_f64;
+        for k in 0..20 {
+            let shift = 0.001 * k as f64;
+            let shifted: Vec<f64> = base.iter().map(|x| x + shift).collect();
+            let result = run_single(&shifted, 1.0, 1.0, target, Smearing::Gaussian, width)
+                .unwrap_or_else(|error| panic!("semicore {semicore}, shift {shift}: {error:?}"));
+            let error = (result.electron_count - target).abs();
+            max_error = max_error.max(error);
+            assert!(
+                error <= 1e-12,
+                "semicore {semicore}, shift {shift}: error {error:e}"
+            );
+            assert!(
+                (result.chemical_potential - shift).abs() < 0.25,
+                "semicore {semicore}, shift {shift}: mu {}",
+                result.chemical_potential
+            );
+        }
+        assert!(max_error <= 1e-12, "max error {max_error:e}");
     }
-    eigenvalues.sort_by(f64::total_cmp);
-    let target = atoms as f64 * 3.0;
-    let mut max_error = 0.0_f64;
-    for k in 0..40 {
-        let shift = 0.001 * k as f64;
-        let shifted: Vec<f64> = eigenvalues.iter().map(|x| x + shift).collect();
-        let result = run_single(&shifted, 1.0, 1.0, target, Smearing::Gaussian, width).unwrap();
-        max_error = max_error.max((result.electron_count - target).abs());
-    }
-    assert!(
-        max_error <= 1e-12,
-        "max electron-number error {max_error:e}"
-    );
+}
 
-    // An even steeper spectrum also converges without an absolute residual
-    // rejection.
-    let steep_atoms = 512usize;
-    let mut steep = Vec::new();
-    for _ in 0..steep_atoms {
-        steep.push(-3.4);
-        for j in 0..5 {
-            steep.push(-0.2 + 0.4 * j as f64 / 4.0);
+#[test]
+fn marzari_vanderbilt_wide_gap_mu_and_free_energy() {
+    let w = 1.0;
+    for gap in [11.0, 12.0, 14.0, 20.0, 40.0, 100.0] {
+        let base = [0.0, gap * w];
+        let with_empty = [0.0, gap * w, 130.0];
+        let a = run_single(&base, 1.0, 1.0, 1.0, Smearing::MarzariVanderbilt, w).unwrap();
+        let b = run_single(&with_empty, 1.0, 1.0, 1.0, Smearing::MarzariVanderbilt, w).unwrap();
+        for result in [&a, &b] {
+            assert_close(result.electron_count, 1.0, 1e-12);
+            assert!(
+                result.chemical_potential > 0.0 && result.chemical_potential < gap * w,
+                "gap {gap}: mu {}",
+                result.chemical_potential
+            );
+            assert!(
+                result.free_energy.abs() <= 1e-12,
+                "gap {gap}: F {:.3e}",
+                result.free_energy
+            );
         }
+        assert_close(b.chemical_potential, a.chemical_potential, 1e-9);
+        assert_close(b.free_energy, a.free_energy, 1e-12);
     }
-    steep.sort_by(f64::total_cmp);
-    let steep_target = steep_atoms as f64 * 3.0;
-    let result = run_single(&steep, 1.0, 1.0, steep_target, Smearing::Gaussian, 1e-4).unwrap();
-    assert_close(result.electron_count, steep_target, 1e-12);
+}
+
+#[test]
+fn marzari_vanderbilt_low_filling_finds_root() {
+    let w = 1.0;
+    let e = [0.0, 60.0];
+    for target in [0.03, 0.0295, 0.029, 0.02, 0.01, 0.001] {
+        let result = run_single(&e, 1.0, 1.0, target, Smearing::MarzariVanderbilt, w)
+            .unwrap_or_else(|error| panic!("target {target}: {error:?}"));
+        assert_close(result.electron_count, target, 1e-12);
+        assert!(
+            result.chemical_potential < -0.9,
+            "target {target}: mu {}",
+            result.chemical_potential
+        );
+    }
+
+    // Many levels close to zero plus an empty level high above; the root lies
+    // below the lower level by more than one width.
+    let mut dense = Vec::new();
+    for j in 0..80 {
+        dense.push(-0.1 + 0.2 * j as f64 / 79.0);
+    }
+    dense.push(60.0);
+    let result = run_single(&dense, 1.0, 1.0, 1.0, Smearing::MarzariVanderbilt, w).unwrap();
+    assert_close(result.electron_count, 1.0, 1e-12);
+    assert!(
+        result.chemical_potential < -0.9,
+        "mu {}",
+        result.chemical_potential
+    );
+}
+
+#[test]
+fn missed_electron_number_tolerance_returns_not_converged() {
+    // With a very large degeneracy, one representable step in mu changes the
+    // electron number by more than 1e-12, so no returned mu can meet the
+    // tolerance. The failure must be reported, not returned as Ok.
+    let e = [0.0];
+    let degeneracy = 1.0e8;
+    let target = 0.3 * degeneracy + 0.123_456_789;
+    let error = run_single(&e, 1.0, degeneracy, target, Smearing::Gaussian, 1.0).unwrap_err();
+    assert!(
+        matches!(error, OccupationsError::NotConverged { electron_count } if electron_count == target),
+        "{error:?}"
+    );
 }
 
 #[test]

@@ -72,7 +72,7 @@ const TAIL_BOUND_FERMI_DIRAC: f64 = 32.0;
 const TAIL_BOUND_METHFESSEL_PAXTON: f64 = 8.0;
 const TAIL_BOUND_MARZARI_VANDERBILT: f64 = 8.0;
 
-/// Tolerance of the electron number in fixed occupations.
+/// Tolerance of the electron number and of the residual at a root.
 const N_TOLERANCE: f64 = 1e-12;
 
 /// Multiplier of `f64::EPSILON` used to recognise rounding noise in sums of
@@ -82,10 +82,6 @@ const ROUNDING_FACTOR: f64 = 16.0;
 /// A small residual relative to the largest term is re-evaluated in the log
 /// domain so that underflow does not turn it into a zero.
 const NORMAL_SUM_REL_TOL: f64 = 1e-12;
-
-/// Relative residual below which a stationary point is accepted as a tangent
-/// root (a root where two roots merge without a sign change).
-const TANGENT_REL_TOL: f64 = 1e-12;
 
 /// Dimensionless slope below which the selected root is reported as flat.
 /// The slope is `dN/du` with `u = mu/width`; the comparison is relative to
@@ -451,11 +447,32 @@ pub struct OccupationsInput<'a> {
 /// Occupations `f_nk` of individual levels, including the spin degeneracy.
 ///
 /// ```
-/// use tenro_scf_tools::Smearing;
+/// use tenro_scf_tools::{
+///     KsBands, LevelOccupations, OccupationsInput, Smearing, occupations,
+/// };
 ///
-/// // Values are produced by `occupations`; this shows the accessor shape.
-/// let scheme = Smearing::FermiDirac;
-/// assert!(scheme.occupation(0.0) > 0.0);
+/// let eigenvalues = [-0.5, 0.5];
+/// let slots = [KsBands {
+///     k: 0,
+///     spin: 0,
+///     weight: 1.0,
+///     eigenvalues: &eigenvalues,
+/// }];
+/// let result = occupations(&OccupationsInput {
+///     slots: &slots,
+///     spin_degeneracy: 2.0,
+///     electron_count: 1.0,
+///     smearing: Smearing::FermiDirac,
+///     width: 0.2,
+/// })
+/// .unwrap();
+/// let f: LevelOccupations = result.f;
+/// assert_eq!(f.as_slice().len(), 2);
+/// for (value, &eps) in f.iter().zip(&eigenvalues) {
+///     let expected = 2.0
+///         * Smearing::FermiDirac.occupation((eps - result.chemical_potential) / 0.2);
+///     assert!((value - expected).abs() < 1e-12);
+/// }
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelOccupations(Vec<f64>);
@@ -484,10 +501,28 @@ impl std::ops::Deref for LevelOccupations {
 /// density, band sum and derivatives.
 ///
 /// ```
-/// use tenro_scf_tools::Smearing;
+/// use tenro_scf_tools::{
+///     KsBands, OccupationsInput, Smearing, WeightedOccupations, occupations,
+/// };
 ///
-/// let scheme = Smearing::Gaussian;
-/// assert!((scheme.occupation(0.0) - 0.5).abs() < 1e-15);
+/// let eigenvalues = [-0.5, 0.5];
+/// let slots = [KsBands {
+///     k: 0,
+///     spin: 0,
+///     weight: 1.0,
+///     eigenvalues: &eigenvalues,
+/// }];
+/// let result = occupations(&OccupationsInput {
+///     slots: &slots,
+///     spin_degeneracy: 2.0,
+///     electron_count: 1.0,
+///     smearing: Smearing::Gaussian,
+///     width: 0.2,
+/// })
+/// .unwrap();
+/// let weighted: WeightedOccupations = result.weighted;
+/// assert_eq!(weighted.as_slice().len(), 2);
+/// assert!((weighted[0] - slots[0].weight * result.f[0]).abs() < 1e-15);
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct WeightedOccupations(Vec<f64>);
@@ -894,6 +929,12 @@ pub fn occupations(input: &OccupationsInput<'_>) -> Result<Occupations, Occupati
     let entropy_term = entropy_term.total();
     let free_energy = band_sum + entropy_term;
 
+    if (electron_count - input.electron_count).abs() > N_TOLERANCE {
+        return Err(OccupationsError::NotConverged {
+            electron_count: input.electron_count,
+        });
+    }
+
     if let Some(bound) = input.smearing.tail_bound() {
         for slot in input.slots {
             if let Some(&eps_top) = slot.eigenvalues.last() {
@@ -1287,8 +1328,6 @@ impl ResidualSign {
 struct Residual {
     /// Compensated residual with a baseline within rounding set to zero.
     value: f64,
-    /// Magnitude of the terms that entered `value`, for a relative tolerance.
-    scale: f64,
     /// Robust sign; uses the log-domain comparison when `value` underflows or
     /// cancels.
     sign: ResidualSign,
@@ -1306,43 +1345,30 @@ struct Spectrum<'a> {
 impl<'a> Spectrum<'a> {
     fn new(slots: &'a [KsBands<'a>], spin_degeneracy: f64, width: f64, target: f64) -> Self {
         let inv_width = 1.0 / width;
-        let mut weighted_energy = CompensatedSum::new();
-        let mut total_weight = CompensatedSum::new();
         let mut fallback_origin = f64::INFINITY;
+        let mut levels: Vec<(f64, f64)> = Vec::new();
         for slot in slots {
             if slot.weight == 0.0 {
                 continue;
             }
             let level_weight = slot.weight * spin_degeneracy;
             for &eps in slot.eigenvalues {
-                weighted_energy.add(level_weight * eps);
-                total_weight.add(level_weight);
                 fallback_origin = fallback_origin.min(eps);
+                levels.push((eps, level_weight));
             }
         }
-        let mean_energy = weighted_energy.total() / total_weight.total();
-        let mean_energy = if mean_energy.is_finite() {
-            mean_energy
-        } else if fallback_origin.is_finite() {
-            fallback_origin
-        } else {
-            0.0
-        };
-        // Use an actual level near the weighted mean as the origin so that
-        // reduced energies of the states near mu do not lose digits to a far
-        // semicore level.
+        // Use the level where the cumulative weight reaches the target as the
+        // origin. That level is near the chemical potential, so reduced
+        // energies near mu keep their digits even when far semicore states
+        // dominate the mean energy.
+        levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cumulative = CompensatedSum::new();
         let mut origin_energy = fallback_origin;
-        let mut best_distance = f64::INFINITY;
-        for slot in slots {
-            if slot.weight == 0.0 {
-                continue;
-            }
-            for &eps in slot.eigenvalues {
-                let distance = (eps - mean_energy).abs();
-                if distance < best_distance {
-                    best_distance = distance;
-                    origin_energy = eps;
-                }
+        for &(eps, level_weight) in &levels {
+            cumulative.add(level_weight);
+            if cumulative.total() >= target {
+                origin_energy = eps;
+                break;
             }
         }
         if !origin_energy.is_finite() {
@@ -1369,7 +1395,6 @@ impl<'a> Spectrum<'a> {
     fn residual(&self, smearing: Smearing, u: f64) -> Residual {
         let mut capacity_below = CompensatedSum::new();
         let mut terms = CompensatedSum::new();
-        let mut sum_abs = 0.0;
         let mut max_abs = 0.0;
         for slot in self.slots {
             let weight = slot.weight * self.spin_degeneracy;
@@ -1386,7 +1411,6 @@ impl<'a> Spectrum<'a> {
                 };
                 terms.add(term);
                 let abs = term.abs();
-                sum_abs += abs;
                 if abs > max_abs {
                     max_abs = abs;
                 }
@@ -1399,14 +1423,13 @@ impl<'a> Spectrum<'a> {
         let baseline_zeroed = baseline.abs() <= baseline_tolerance;
         let baseline_used = if baseline_zeroed { 0.0 } else { baseline };
         let value = baseline_used + terms.total();
-        let scale = baseline_used.abs() + sum_abs;
         let sign =
             if baseline_zeroed && (max_abs == 0.0 || value.abs() <= NORMAL_SUM_REL_TOL * max_abs) {
                 self.log_residual_sign(smearing, u)
             } else {
                 ResidualSign::from_value(value)
             };
-        Residual { value, scale, sign }
+        Residual { value, sign }
     }
 
     fn log_residual_sign(&self, smearing: Smearing, u: f64) -> ResidualSign {
@@ -1568,14 +1591,13 @@ fn find_nonmonotonic_root(
     total_weight: f64,
 ) -> Result<(f64, Vec<Warning>), OccupationsError> {
     let u_gaussian = find_monotonic_root(spectrum, Smearing::Gaussian, None)?;
-    let (min_e, max_e) = spectrum.reduced_range();
     let mut radius = 12.0;
     let mut roots = Vec::new();
     for _ in 0..16 {
-        let a = (u_gaussian - radius).max(min_e - 1.0);
-        let b = (u_gaussian + radius).min(max_e + 1.0);
+        let a = u_gaussian - radius;
+        let b = u_gaussian + radius;
         roots = collect_roots(spectrum, smearing, a, b);
-        if !roots.is_empty() || (a <= min_e - 1.0 && b >= max_e + 1.0) {
+        if !roots.is_empty() {
             break;
         }
         radius *= 2.0;
@@ -1658,6 +1680,14 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
         last_nonzero = Some((u, d));
     }
 
+    if last_nonzero.is_none() && a < b {
+        // The derivative underflowed to zero over the whole interval (for
+        // example deep inside a wide gap). Its midpoint is a stationary
+        // point to within the rounding of the search; accept it if N agrees
+        // with the target within the electron-number tolerance.
+        extrema.push(0.5 * (a + b));
+    }
+
     extrema.sort_by(f64::total_cmp);
     let mut breakpoints = Vec::with_capacity(extrema.len() + 2);
     breakpoints.push(a);
@@ -1698,14 +1728,14 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
             ));
         }
     }
-    // A tangent root (two roots merging without a sign change) sits at an
-    // extremum whose residual vanishes relative to its terms.
+    // A tangent root (two roots merging without a sign change, or the
+    // minimum of a positive residual in a wide gap) sits at an extremum
+    // whose electron number agrees with the target within the absolute
+    // electron-number tolerance. This also accepts an extremum whose terms
+    // underflowed to zero.
     for index in 1..breakpoints.len().saturating_sub(1) {
         let residual = residuals[index];
-        if residual.sign != ResidualSign::Zero
-            && residual.scale > 0.0
-            && residual.value.abs() <= TANGENT_REL_TOL * residual.scale
-        {
+        if residual.sign != ResidualSign::Zero && residual.value.abs() <= N_TOLERANCE {
             roots.push(breakpoints[index]);
         }
     }
