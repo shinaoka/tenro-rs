@@ -25,12 +25,14 @@
 //!
 //! Accuracy on the documented mesh is measured against closed-form Gaussian
 //! transforms `f(r) = r^l exp(-a r^2)`. The relative interpolation error is
-//! below `1e-9` for `l <= 3`; for `l = 0..=8` the interpolation error relative
-//! to the maximum of the transform is at most `5e-13`. The direct closed-form
-//! comparison (before interpolation) depends on the radial grid spacing: on
-//! the tests' `0.002` bohr linear grid it is below `1e-10`; a `0.01` bohr grid
-//! gives about `1e-10` for `l = 0` and `4e-10` for `l = 4`, and a 1200-point
-//! logarithmic grid about `1e-8`.
+//! below `1e-9` for `l <= 3`. On a 401-point linear grid for `l = 0..=8`, the
+//! interpolated table agrees with [`radial_bessel_transform`] evaluated on the
+//! same radial data to within `1e-12` (measured worst below `1e-14`), which
+//! isolates the quintic Hermite interpolation from the radial-spline error.
+//! The direct closed-form comparison (before interpolation) depends on the
+//! radial grid spacing: on the tests' `0.002` bohr linear grid it is below
+//! `1e-10`; a `0.01` bohr grid gives about `1e-10` for `l = 0` and `4e-10` for
+//! `l = 4`, and a 1200-point logarithmic grid about `1e-8`.
 //!
 //! Provenance: the table conventions and the strain margin follow SIRIUS
 //! `src/radial/radial_integrals.hpp`, `src/radial/radial_integrals.cpp`,
@@ -302,12 +304,16 @@ impl RadialQuadrature {
     }
 }
 
-fn q_intervals(q_max: f64, spacing: f64) -> usize {
-    ((q_max / spacing).ceil() as usize).max(3)
+fn q_intervals(q_max: f64, spacing: f64) -> Result<usize, BesselError> {
+    let intervals = (q_max / spacing).ceil();
+    if !intervals.is_finite() || intervals > (usize::MAX - 1) as f64 {
+        return Err(BesselError::InvalidSpacing { spacing });
+    }
+    Ok((intervals as usize).max(3))
 }
 
-pub(crate) fn effective_q_spacing(q_max: f64, spacing: f64) -> f64 {
-    q_max / q_intervals(q_max, spacing) as f64
+pub(crate) fn effective_q_spacing(q_max: f64, spacing: f64) -> Result<f64, BesselError> {
+    Ok(q_max / q_intervals(q_max, spacing)? as f64)
 }
 
 /// Tabulated radial Bessel transform of one function on a uniform `q` mesh.
@@ -367,7 +373,7 @@ impl BesselTransformTable {
             return Err(BesselError::InvalidSpacing { spacing });
         }
         let quadrature = RadialQuadrature::new(grid, values, q_max)?;
-        let intervals = q_intervals(q_max, spacing);
+        let intervals = q_intervals(q_max, spacing)?;
         let num_points = intervals + 1;
         let dq = q_max / intervals as f64;
         let mut nodal_values = Vec::with_capacity(num_points);
@@ -391,26 +397,86 @@ impl BesselTransformTable {
     }
 
     /// Angular momentum `l` of the transform.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::bessel::{BesselTransformTable, DEFAULT_Q_SPACING};
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(9, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let table = BesselTransformTable::new(&grid, &values, 0, 1.0, DEFAULT_Q_SPACING).unwrap();
+    /// assert_eq!(table.l(), 0);
+    /// ```
     pub fn l(&self) -> usize {
         self.l
     }
 
     /// Upper end of the `q` range covered by the table.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::bessel::{BesselTransformTable, DEFAULT_Q_SPACING};
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(9, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let table = BesselTransformTable::new(&grid, &values, 0, 1.0, DEFAULT_Q_SPACING).unwrap();
+    /// assert_eq!(table.q_max(), 1.0);
+    /// ```
     pub fn q_max(&self) -> f64 {
         self.q_max
     }
 
     /// Actual uniform spacing of the `q` knots.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::bessel::{BesselTransformTable, DEFAULT_Q_SPACING};
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(9, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let table = BesselTransformTable::new(&grid, &values, 0, 1.0, DEFAULT_Q_SPACING).unwrap();
+    /// assert!((table.q_spacing() - 0.01).abs() < 1e-15);
+    /// ```
     pub fn q_spacing(&self) -> f64 {
         self.spacing
     }
 
     /// Number of `q` knots.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::bessel::{BesselTransformTable, DEFAULT_Q_SPACING};
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(9, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let table = BesselTransformTable::new(&grid, &values, 0, 1.0, DEFAULT_Q_SPACING).unwrap();
+    /// assert_eq!(table.len(), 101);
+    /// ```
     pub fn len(&self) -> usize {
         self.nodal_values.len()
     }
 
     /// True if the table has no knots (never true for a constructed table).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::bessel::{BesselTransformTable, DEFAULT_Q_SPACING};
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(9, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let table = BesselTransformTable::new(&grid, &values, 0, 1.0, DEFAULT_Q_SPACING).unwrap();
+    /// assert!(!table.is_empty());
+    /// ```
     pub fn is_empty(&self) -> bool {
         self.nodal_values.is_empty()
     }
@@ -443,6 +509,18 @@ impl BesselTransformTable {
     /// # Errors
     ///
     /// Returns [`BesselError::OutOfRange`] if `q` is outside `[0, q_max]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::bessel::{BesselTransformTable, DEFAULT_Q_SPACING};
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(9, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let table = BesselTransformTable::new(&grid, &values, 0, 1.0, DEFAULT_Q_SPACING).unwrap();
+    /// assert!(table.value(0.5).unwrap() > 0.0);
+    /// ```
     pub fn value(&self, q: f64) -> Result<f64, BesselError> {
         self.check_q(q)?;
         let (segment, t) = self.hermite_basis(q);
@@ -477,6 +555,18 @@ impl BesselTransformTable {
     /// # Errors
     ///
     /// Returns [`BesselError::OutOfRange`] if `q` is outside `[0, q_max]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::bessel::{BesselTransformTable, DEFAULT_Q_SPACING};
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(9, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let table = BesselTransformTable::new(&grid, &values, 0, 1.0, DEFAULT_Q_SPACING).unwrap();
+    /// assert!(table.derivative(0.5).unwrap() < 0.0);
+    /// ```
     pub fn derivative(&self, q: f64) -> Result<f64, BesselError> {
         self.check_q(q)?;
         let (segment, t) = self.hermite_basis(q);
@@ -506,6 +596,20 @@ impl BesselTransformTable {
     /// # Errors
     ///
     /// Returns [`BesselError::OutOfRange`] if `q` is outside `[0, q_max]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::bessel::{BesselTransformTable, DEFAULT_Q_SPACING};
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(9, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let table = BesselTransformTable::new(&grid, &values, 0, 1.0, DEFAULT_Q_SPACING).unwrap();
+    /// let (value, derivative) = table.value_and_derivative(0.5).unwrap();
+    /// assert_eq!(value, table.value(0.5).unwrap());
+    /// assert_eq!(derivative, table.derivative(0.5).unwrap());
+    /// ```
     pub fn value_and_derivative(&self, q: f64) -> Result<(f64, f64), BesselError> {
         Ok((self.value(q)?, self.derivative(q)?))
     }

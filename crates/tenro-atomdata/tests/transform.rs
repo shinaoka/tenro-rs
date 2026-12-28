@@ -331,7 +331,7 @@ fn p_and_d_pair_kernels_match_direct_fourier_transform() {
                 channel_i: 0,
                 channel_j: 0,
                 l: 4,
-                values: f,
+                values: f.clone(),
             },
         ],
         1.0,
@@ -344,6 +344,68 @@ fn p_and_d_pair_kernels_match_direct_fourier_transform() {
             let got = dd.q_value(&gaunt_dd, 0, mu_i, 0, mu_j, q).unwrap();
             let expected = fourier_reference(&f_ref, 2, mu_i, 2, mu_j, q);
             let what = format!("d-d mu=({mu_i},{mu_j})");
+            assert_close(got.re, expected.re, 1e-9, &format!("{what} real"));
+            assert_close(got.im, expected.im, 1e-9, &format!("{what} imaginary"));
+        }
+    }
+
+    let pd = AugmentationTransform::from_pair_functions(
+        &grid,
+        &[1, 2],
+        &[
+            PairRadialFunction {
+                channel_i: 0,
+                channel_j: 0,
+                l: 0,
+                values: f.clone(),
+            },
+            PairRadialFunction {
+                channel_i: 0,
+                channel_j: 0,
+                l: 2,
+                values: f.clone(),
+            },
+            PairRadialFunction {
+                channel_i: 0,
+                channel_j: 1,
+                l: 1,
+                values: f.clone(),
+            },
+            PairRadialFunction {
+                channel_i: 0,
+                channel_j: 1,
+                l: 3,
+                values: f.clone(),
+            },
+            PairRadialFunction {
+                channel_i: 1,
+                channel_j: 1,
+                l: 0,
+                values: f.clone(),
+            },
+            PairRadialFunction {
+                channel_i: 1,
+                channel_j: 1,
+                l: 2,
+                values: f.clone(),
+            },
+            PairRadialFunction {
+                channel_i: 1,
+                channel_j: 1,
+                l: 4,
+                values: f,
+            },
+        ],
+        1.0,
+        DEFAULT_Q_SPACING,
+    )
+    .unwrap();
+    let gaunt_pd = GauntTable::new(1, 2).unwrap();
+    for mu_i in 0..3 {
+        for mu_j in 0..5 {
+            let got = pd.q_value(&gaunt_pd, 0, mu_i, 1, mu_j, q).unwrap();
+            let expected = fourier_reference(&f_ref, 1, mu_i, 2, mu_j, q);
+            let what = format!("p-d mu=({mu_i},{mu_j})");
             assert_close(got.re, expected.re, 1e-9, &format!("{what} real"));
             assert_close(got.im, expected.im, 1e-9, &format!("{what} imaginary"));
         }

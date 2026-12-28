@@ -325,7 +325,7 @@ impl PairTransformTable {
             channel_l: channel_l.to_vec(),
             l_max,
             q_max,
-            q_spacing: effective_q_spacing(q_max, spacing),
+            q_spacing: effective_q_spacing(q_max, spacing)?,
             transforms: vec![None; pairs * (l_max + 1)],
         })
     }

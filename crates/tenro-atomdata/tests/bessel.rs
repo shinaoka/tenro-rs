@@ -155,28 +155,49 @@ fn interpolated_diffuse_and_non_s_gaussians_are_accurate_on_documented_mesh() {
 }
 
 #[test]
-fn interpolated_max_norm_error_is_below_5e_13_for_l_0_to_8() {
-    let grid = gaussian_grid();
+fn interpolation_agrees_with_direct_transform_on_same_data() {
+    let grid = RadialGrid::linear(401, 0.0, 8.0).unwrap();
     let a = 1.0;
     let q_max = 4.0;
     for l in 0..=8 {
         let values = gaussian_values(&grid, l, a);
         let table = BesselTransformTable::new(&grid, &values, l, q_max, DEFAULT_Q_SPACING).unwrap();
         let dq = table.q_spacing();
-        let mut max_exact = 0.0_f64;
-        let mut max_error = 0.0_f64;
+        let mut worst = 0.0_f64;
         for k in 0..((q_max / dq) as usize) {
             let q = (k as f64 + 0.5) * dq;
-            let exact = gaussian_transform(l, a, q);
+            let direct = radial_bessel_transform(&grid, &values, l, q).unwrap();
             let got = table.value(q).unwrap();
-            max_exact = max_exact.max(exact.abs());
-            max_error = max_error.max((got - exact).abs());
+            worst = worst.max((got - direct).abs());
+            assert!(
+                (got - direct).abs() <= 1e-12,
+                "l={l} q={q}: table {got:.17e}, direct {direct:.17e}"
+            );
         }
-        let normalized = max_error / max_exact;
         assert!(
-            normalized <= 5e-13,
-            "l={l}: max_error {max_error:.3e}, max_exact {max_exact:.3e}, normalized {normalized:.3e}"
+            worst <= 1e-12,
+            "l={l}: worst interpolation error {worst:.3e}"
         );
+    }
+}
+
+/// The constant spline is exact, so this isolates the 8-point and subdivided
+/// quadrature rules on coarse radial grids.
+#[test]
+fn constant_function_quadrature_rules_match_closed_form() {
+    for n in [5usize, 21, 101] {
+        let grid = RadialGrid::linear(n, 0.0, 10.0).unwrap();
+        let values = vec![1.0; n];
+        for &q in &[3.1_f64, 11.7, 29.3] {
+            let x = 10.0 * q;
+            let exact = (x.sin() - x * x.cos()) / (q * q * q);
+            let got = radial_bessel_transform(&grid, &values, 0, q).unwrap();
+            let relative = (got - exact).abs() / exact.abs();
+            assert!(
+                relative < 1e-12,
+                "n={n} q={q}: got {got:.17e}, exact {exact:.17e}, relative {relative:.3e}"
+            );
+        }
     }
 }
 
@@ -224,6 +245,10 @@ fn table_range_and_mesh_validation_are_typed() {
     ));
     assert!(matches!(
         BesselTransformTable::new(&grid, &values, 0, 1.0, 0.0),
+        Err(BesselError::InvalidSpacing { .. })
+    ));
+    assert!(matches!(
+        BesselTransformTable::new(&grid, &values, 0, 1.0, 1e-300),
         Err(BesselError::InvalidSpacing { .. })
     ));
     assert!(matches!(
