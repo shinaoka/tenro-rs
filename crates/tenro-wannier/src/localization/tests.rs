@@ -3,7 +3,8 @@ use tenferro_linalg::LinalgOps;
 use tenferro_tensor::{Complex64, TypedTensor};
 
 use super::{
-    LocalizationOptions, adjoint, exp_anti_hermitian, localize, matmul, scale, transform_overlaps,
+    LocalizationOptions, LocalizationResult, adjoint, exp_anti_hermitian, localize, matmul, scale,
+    transform_overlaps,
 };
 use crate::shells::{Shell, Shells};
 use crate::spread::{gradient, spread};
@@ -118,6 +119,45 @@ fn symmetric_problem(
     (shells, overlaps, neighbors, taus)
 }
 
+fn tight_binding_diagonal_overlaps(shells: &Shells, taus: &[[f64; 3]; 2]) -> Vec<ComplexMatrix> {
+    let widths = [0.22_f64, 0.31_f64];
+    shells
+        .links()
+        .iter()
+        .map(|link| {
+            let mut diagonal = ComplexMatrix::zeros(2, 2);
+            let b_sq = link.b[0] * link.b[0] + link.b[1] * link.b[1] + link.b[2] * link.b[2];
+            for (band, tau) in taus.iter().enumerate() {
+                let dot = link.b[0] * tau[0] + link.b[1] * tau[1] + link.b[2] * tau[2];
+                let magnitude = (-0.5 * widths[band] * widths[band] * b_sq).exp();
+                *diagonal.get_mut(band, band) =
+                    complex(magnitude * (-dot).cos(), magnitude * (-dot).sin());
+            }
+            diagonal
+        })
+        .collect()
+}
+
+fn gauge_overlaps(
+    overlaps: &[ComplexMatrix],
+    neighbors: &[usize],
+    gauges: &[ComplexMatrix],
+    n_k: usize,
+    n_links: usize,
+) -> Vec<ComplexMatrix> {
+    let mut out = Vec::with_capacity(n_k * n_links);
+    for k in 0..n_k {
+        for link in 0..n_links {
+            let index = k * n_links + link;
+            let next = neighbors[index];
+            let left = adjoint(&gauges[k]);
+            let right = &gauges[next];
+            out.push(matmul(&matmul(&left, &overlaps[index]), right));
+        }
+    }
+    out
+}
+
 fn tight_binding_model() -> (Shells, Vec<ComplexMatrix>, Vec<usize>, [[f64; 3]; 2], f64) {
     const N: usize = 4;
     let b = std::f64::consts::TAU / N as f64;
@@ -146,6 +186,7 @@ fn tight_binding_model() -> (Shells, Vec<ComplexMatrix>, Vec<usize>, [[f64; 3]; 
 
     let taus = [[0.13, 0.21, 0.07], [0.37, -0.18, 0.29]];
     let widths = [0.22_f64, 0.31_f64];
+    let link_diagonals = tight_binding_diagonal_overlaps(&shells, &taus);
     let mut engine = CpuEngine::serial();
     let mut eigenvectors = Vec::with_capacity(n_k);
     for k in &kpoints {
@@ -176,19 +217,11 @@ fn tight_binding_model() -> (Shells, Vec<ComplexMatrix>, Vec<usize>, [[f64; 3]; 
 
     let mut overlaps = Vec::with_capacity(n_k * n_links);
     for k in 0..n_k {
-        for (link_index, link) in shells.links().iter().enumerate() {
+        for link_index in 0..n_links {
             let next = neighbors[k * n_links + link_index];
-            let mut diagonal = ComplexMatrix::zeros(2, 2);
-            let b_sq = link.b[0] * link.b[0] + link.b[1] * link.b[1] + link.b[2] * link.b[2];
-            for (band, tau) in taus.iter().enumerate() {
-                let dot = link.b[0] * tau[0] + link.b[1] * tau[1] + link.b[2] * tau[2];
-                let magnitude = (-0.5 * widths[band] * widths[band] * b_sq).exp();
-                *diagonal.get_mut(band, band) =
-                    complex(magnitude * (-dot).cos(), magnitude * (-dot).sin());
-            }
             let left = adjoint(&eigenvectors[k]);
             let right = &eigenvectors[next];
-            overlaps.push(matmul(&matmul(&left, &diagonal), right));
+            overlaps.push(matmul(&matmul(&left, &link_diagonals[link_index]), right));
         }
     }
 
@@ -222,16 +255,7 @@ fn tight_binding_model_localizes_to_known_centers_and_spreads() {
     let gauge: Vec<ComplexMatrix> = (0..n_k)
         .map(|_| random_unitary(&mut rng, 2, &mut engine))
         .collect();
-    let mut gauged = Vec::with_capacity(n_k * n_links);
-    for k in 0..n_k {
-        for link in 0..n_links {
-            let index = k * n_links + link;
-            let next = neighbors[index];
-            let left = adjoint(&gauge[k]);
-            let right = &gauge[next];
-            gauged.push(matmul(&matmul(&left, &base[index]), right));
-        }
-    }
+    let gauged = gauge_overlaps(&base, &neighbors, &gauge, n_k, n_links);
     let gauged_spread = spread(&shells, n_k, &gauged, 0, &mut centers).unwrap();
     assert!((gauged_spread.omega_i - base_spread.omega_i).abs() < 1e-11);
     let initial_gauge_part = gauged_spread.omega_d + gauged_spread.omega_od;
@@ -405,6 +429,183 @@ fn solver_retries_another_gauge_when_diagonal_overlap_vanishes() {
             assert!(value.abs() < 1e-10);
         }
     }
+    assert_unitaries_reproduce_overlaps(&overlaps, &neighbors, n_k, n_links, &result);
+}
+
+#[test]
+fn localize_converges_for_several_fixed_random_gauges() {
+    let (shells, base, neighbors, taus, _expected_omega_i) = tight_binding_model();
+    let n_k = 64usize;
+    let n_links = shells.n_links();
+    let options = LocalizationOptions::default();
+    for seed in [4u64, 10, 15] {
+        let mut rng = Lcg(0x9e37_79b9_u64 ^ seed);
+        let mut engine = CpuEngine::serial();
+        let gauge: Vec<ComplexMatrix> = (0..n_k)
+            .map(|_| random_unitary(&mut rng, 2, &mut engine))
+            .collect();
+        let gauged = gauge_overlaps(&base, &neighbors, &gauge, n_k, n_links);
+        let result = localize(&shells, n_k, &gauged, &neighbors, 0, &options).unwrap();
+        assert!(result.converged, "seed {seed}: {:?}", result);
+        assert!(result.gradient_norm <= options.gradient_tolerance);
+        assert!(result.spread.omega_d + result.spread.omega_od < 1e-8);
+        for tau in &taus {
+            let found = result.centers.iter().any(|center| {
+                (center[0] - tau[0]).abs() + (center[1] - tau[1]).abs() + (center[2] - tau[2]).abs()
+                    < 1e-5
+            });
+            assert!(found, "seed {seed}: centers {:?}", result.centers);
+        }
+    }
+}
+
+#[test]
+fn localize_converges_from_near_minimum_starts() {
+    let (shells, _base, neighbors, taus, _expected_omega_i) = tight_binding_model();
+    let n_k = 64usize;
+    let n_links = shells.n_links();
+    let link_diagonals = tight_binding_diagonal_overlaps(&shells, &taus);
+    let diagonal: Vec<ComplexMatrix> = (0..n_k)
+        .flat_map(|_| link_diagonals.iter().cloned())
+        .collect();
+    let options = LocalizationOptions::default();
+    let epsilon = 1.0e-7;
+    for seed in [0u64, 4, 7, 10] {
+        let mut rng = Lcg(0x1234_5678_u64 ^ seed);
+        let gauge: Vec<ComplexMatrix> = (0..n_k)
+            .map(|_| {
+                let h = random_anti_hermitian(&mut rng, 2);
+                exp_anti_hermitian(&scale(&h, epsilon))
+            })
+            .collect();
+        let gauged = gauge_overlaps(&diagonal, &neighbors, &gauge, n_k, n_links);
+        let result = localize(&shells, n_k, &gauged, &neighbors, 0, &options).unwrap();
+        assert!(result.converged, "seed {seed}: {:?}", result);
+        assert!(result.gradient_norm <= options.gradient_tolerance);
+        assert!(result.spread.omega_d + result.spread.omega_od < 1e-8);
+        for tau in &taus {
+            let found = result.centers.iter().any(|center| {
+                (center[0] - tau[0]).abs() + (center[1] - tau[1]).abs() + (center[2] - tau[2]).abs()
+                    < 1e-5
+            });
+            assert!(found, "seed {seed}: centers {:?}", result.centers);
+        }
+    }
+}
+
+#[test]
+fn localize_retries_alternate_gauges_per_k_point_on_4x4x4_mesh() {
+    const N: usize = 4;
+    let (shells, _base, neighbors, _taus, _expected_omega_i) = tight_binding_model();
+    let n_k = N * N * N;
+    let n_links = shells.n_links();
+    let identity = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(1.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let swap = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(0.0, 0.0),
+            complex(1.0, 0.0),
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let gauges: Vec<ComplexMatrix> = (0..n_k)
+        .map(|k| {
+            let ix = k / (N * N);
+            let iy = (k / N) % N;
+            let iz = k % N;
+            if (ix + iy + iz) % 2 == 1 {
+                swap.clone()
+            } else {
+                identity.clone()
+            }
+        })
+        .collect();
+    let mut overlaps = Vec::with_capacity(n_k * n_links);
+    for k in 0..n_k {
+        for link_index in 0..n_links {
+            let next = neighbors[k * n_links + link_index];
+            let left = adjoint(&gauges[k]);
+            let right = &gauges[next];
+            overlaps.push(matmul(&matmul(&left, &identity), right));
+        }
+    }
+    let result = localize(
+        &shells,
+        n_k,
+        &overlaps,
+        &neighbors,
+        0,
+        &LocalizationOptions::default(),
+    )
+    .unwrap();
+    assert!(result.converged, "{:?}", result);
+    assert!(result.gradient_norm <= LocalizationOptions::default().gradient_tolerance);
+    assert!(result.spread.total() < 1e-10);
+    for center in &result.centers {
+        for value in center {
+            assert!(value.abs() < 1e-10);
+        }
+    }
+    assert_unitaries_reproduce_overlaps(&overlaps, &neighbors, n_k, n_links, &result);
+}
+
+fn assert_unitaries_reproduce_overlaps(
+    overlaps: &[ComplexMatrix],
+    neighbors: &[usize],
+    n_k: usize,
+    n_links: usize,
+    result: &LocalizationResult,
+) {
+    let order = overlaps[0].nrows();
+    for unitary in &result.unitaries {
+        let product = matmul(&adjoint(unitary), unitary);
+        for row in 0..order {
+            for column in 0..order {
+                let expected = if row == column {
+                    complex(1.0, 0.0)
+                } else {
+                    complex(0.0, 0.0)
+                };
+                assert!((product.get(row, column) - expected).norm() < 1e-10);
+            }
+        }
+    }
+    let reproduced = gauge_overlaps(overlaps, neighbors, &result.unitaries, n_k, n_links);
+    for (actual, expected) in result.overlaps.iter().zip(reproduced.iter()) {
+        for (left, right) in actual.data().iter().zip(expected.data().iter()) {
+            assert!((*left - *right).norm() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn result_unitaries_are_unitary_and_reproduce_overlaps() {
+    let (shells, overlaps, neighbors, _taus) = symmetric_problem(3, 0x1234_5678_u64);
+    let n_k = 3usize;
+    let n_links = shells.n_links();
+    let result = localize(
+        &shells,
+        n_k,
+        &overlaps,
+        &neighbors,
+        0,
+        &LocalizationOptions::default(),
+    )
+    .unwrap();
+    assert_unitaries_reproduce_overlaps(&overlaps, &neighbors, n_k, n_links, &result);
 }
 
 #[test]

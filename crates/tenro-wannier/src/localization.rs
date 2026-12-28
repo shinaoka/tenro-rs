@@ -4,9 +4,11 @@
 //! 1.1 of the LCAO part of the book). The minimization follows section 1.7 of
 //! the same chapter: the gauge is updated by `U(k) <- U(k) exp(H(k))` with an
 //! anti-Hermitian step `H(k)`, and convergence is judged by the norm of the
-//! gradient. For isolated bands the overlap matrices already have the Wannier
-//! dimension, so this is the localization step of the Wannier solver without
-//! disentanglement.
+//! gradient. Unlike the continuous branch tracking of section 1.7, the spread
+//! and gradient use the principal branch of `Im ln M_nn`, the same convention
+//! as [`crate::spread`]. For isolated bands the overlap matrices already have
+//! the Wannier dimension, so this is the localization step of the Wannier
+//! solver without disentanglement.
 
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::LinalgOps;
@@ -272,7 +274,8 @@ fn transform_overlaps(
 /// minimum, so the objective stays identical to D1's spread.
 ///
 /// If the input has a vanishing diagonal overlap, a few deterministic
-/// alternative gauges at the reported k point are tried before the typed
+/// alternative gauges are tried at the reported k point, with a separate
+/// budget for each k point, before the typed
 /// [`WannierError::ZeroDiagonalOverlap`] is returned.
 ///
 /// # Errors
@@ -309,10 +312,11 @@ pub fn localize(
         }
     }
 
+    const MAX_ALTERNATE_GAUGES_PER_K: usize = 8;
     let mut unitaries = vec![identity(n_w); n_k];
     let mut current = overlaps.to_vec();
     let mut centers = vec![[0.0_f64; 3]; n_w];
-    let mut alternate_attempts = 0usize;
+    let mut alternate_attempts = vec![0usize; n_k];
     let mut current_spread = loop {
         match spread(shells, n_k, &current, spin, &mut centers) {
             Ok(value) => break value,
@@ -323,10 +327,10 @@ pub fn localize(
                 };
                 if let Some(k) = zero_k
                     && n_w > 1
-                    && alternate_attempts < 8
+                    && alternate_attempts[k] < MAX_ALTERNATE_GAUGES_PER_K
                 {
-                    let gauge = alternate_unitary(n_w, alternate_attempts)?;
-                    alternate_attempts += 1;
+                    let gauge = alternate_unitary(n_w, alternate_attempts[k])?;
+                    alternate_attempts[k] += 1;
                     let mut exponents = vec![identity(n_w); n_k];
                     exponents[k] = gauge;
                     current = transform_overlaps(&current, neighbors, &exponents, n_k, n_links);
@@ -394,6 +398,7 @@ pub fn localize(
         let mut trial_spread = current_spread;
         let mut exponents = vec![ComplexMatrix::zeros(n_w, n_w); n_k];
         for _ in 0..options.max_line_search_steps {
+            let mut expand = false;
             let mut finite_step = true;
             for k in 0..n_k {
                 let h = scale(&direction[k], alpha * step_scale);
@@ -424,7 +429,43 @@ pub fn localize(
             let evaluation = spread(shells, n_k, &trial_overlaps, spin, &mut trial_centers);
             match evaluation {
                 Ok(candidate) => {
-                    if candidate.total() <= current_spread.total() + 1.0e-4 * alpha * slope {
+                    let armijo =
+                        candidate.total() <= current_spread.total() + 1.0e-4 * alpha * slope;
+                    let predicted_decrease = -alpha * slope;
+                    let directional_accept =
+                        if predicted_decrease <= 1.0e-12 * current_spread.total().abs() {
+                            // Near the minimum the decrease is below the resolution
+                            // of the total spread. Check the approximate Wolfe
+                            // conditions on the directional derivative instead.
+                            let mut trial_gradient = vec![ComplexMatrix::zeros(n_w, n_w); n_k];
+                            gradient(
+                                shells,
+                                n_k,
+                                &trial_overlaps,
+                                spin,
+                                &trial_centers,
+                                &mut trial_gradient,
+                            )?;
+                            let mut transported_direction = Vec::with_capacity(n_k);
+                            for k in 0..n_k {
+                                let left = adjoint(&exponents[k]);
+                                transported_direction
+                                    .push(matmul(&matmul(&left, &direction[k]), &exponents[k]));
+                            }
+                            let trial_slope = -step_scale
+                                * inner_product(&trial_gradient, &transported_direction)
+                                / n_k as f64;
+                            let curvature = 0.9 * slope;
+                            if trial_slope < curvature {
+                                // The step is too short for the curvature
+                                // condition; enlarge it instead of backtracking.
+                                expand = true;
+                            }
+                            trial_slope >= curvature && trial_slope <= (2.0 * 1.0e-4 - 1.0) * slope
+                        } else {
+                            armijo
+                        };
+                    if directional_accept {
                         trial_spread = candidate;
                         accepted = true;
                         break;
@@ -437,9 +478,16 @@ pub fn localize(
                 Err(error) => return Err(error),
             }
             trials += 1;
-            alpha *= 0.5;
-            if alpha < 1.0e-14 {
-                break;
+            if expand {
+                alpha *= 2.0;
+                if alpha > 1.0e12 {
+                    break;
+                }
+            } else {
+                alpha *= 0.5;
+                if alpha < 1.0e-14 {
+                    break;
+                }
             }
         }
         if !accepted {
