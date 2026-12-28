@@ -38,7 +38,7 @@ OF THE POSSIBILITY OF SUCH DAMAGE.
 tenro-atomdata also contains code derived from shinaoka/sphaira-rs.
 
 Source: https://github.com/shinaoka/sphaira-rs
-Commit: e0bd310710257a041a76ebaf1779b70bde75a5c8
+Commit: 8daaddca4d00e7e6a52b92b50c5eb8bfc1011f4d
 Derived files:
   crates/tenro-atomdata/src/lebedev.rs <- crates/sphaira-grid/src/xc/lebedev.rs
 
