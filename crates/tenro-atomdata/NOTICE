@@ -5,6 +5,8 @@ Commit: 035af6f177f761aa2eb9fdb94b30921f9c0a6b2e
 Ported files:
   crates/tenro-atomdata/src/radial_grid.rs <- src/radial/radial_grid.hpp, src/radial/radial_grid.cpp
   crates/tenro-atomdata/src/spline.rs      <- src/radial/spline.hpp
+  crates/tenro-atomdata/src/harmonics.rs   <- src/core/sf/specfunc.hpp, src/core/sht/sht.cpp
+  crates/tenro-atomdata/src/gaunt.rs       <- src/core/sht/gaunt.hpp (sparse storage; coefficients from published 3j formula)
 
 Copyright (c), ETH Zurich. All rights reserved.
 
@@ -32,3 +34,13 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
 OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
 OF THE POSSIBILITY OF SUCH DAMAGE.
+
+tenro-atomdata also contains code derived from shinaoka/sphaira-rs.
+
+Source: https://github.com/shinaoka/sphaira-rs
+Commit: e0bd310710257a041a76ebaf1779b70bde75a5c8
+Derived files:
+  crates/tenro-atomdata/src/lebedev.rs <- crates/sphaira-grid/src/xc/lebedev.rs
+
+Copyright (c) 2026 Hiroshi Shinaoka and contributors.
+Licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
