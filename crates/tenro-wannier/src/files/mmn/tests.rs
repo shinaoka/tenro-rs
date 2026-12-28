@@ -90,3 +90,44 @@ fn mmn_rejects_bad_header_and_bad_index() {
         other => panic!("expected parse error, got {other:?}"),
     }
 }
+
+#[test]
+fn mmn_rejects_unverified_huge_counts() {
+    for header in [
+        "comment\n1 4000000000 4000000000\n",
+        "comment\n4000000000 1 1\n",
+        "comment\n1 18446744073709551615 2\n",
+    ] {
+        match read_mmn(Cursor::new(header)) {
+            Err(WannierError::Parse { file, .. }) => assert_eq!(file, "mmn"),
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn mmn_rejects_non_finite_values() {
+    for value in ["NaN 0.0", "inf 0.0", "0.0 -inf"] {
+        let text = format!("comment\n1 1 1\n1 1 0 0 0\n{value}\n");
+        match read_mmn(Cursor::new(text)) {
+            Err(WannierError::Parse { file, line, kind }) => {
+                assert_eq!(file, "mmn");
+                assert_eq!(line, 4);
+                assert_eq!(kind, ParseErrorKind::InvalidValue);
+            }
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn mmn_rejects_wrong_k_point_coverage() {
+    let text = "comment\n1 2 1\n1 1 0 0 0\n1.0 0.0\n1 1 0 0 0\n1.0 0.0\n";
+    match read_mmn(Cursor::new(text)) {
+        Err(WannierError::Parse { file, kind, .. }) => {
+            assert_eq!(file, "mmn");
+            assert_eq!(kind, ParseErrorKind::InvalidValue);
+        }
+        other => panic!("expected parse error, got {other:?}"),
+    }
+}

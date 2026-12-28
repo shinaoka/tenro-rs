@@ -304,15 +304,17 @@ fn gradient_matches_finite_difference() {
 #[test]
 fn vanishing_diagonal_overlap_names_k_spin_link_and_band() {
     let shells = Shells::new(vec![Shell {
-        vectors: vec![[1.0, 0.0, 0.0]],
+        vectors: vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
         weight: 1.0,
     }])
     .unwrap();
-    let mut overlaps = vec![ComplexMatrix::zeros(2, 2); 2];
-    *overlaps[0].get_mut(0, 0) = complex(1.0, 0.0);
-    *overlaps[0].get_mut(1, 1) = complex(1.0, 0.0);
-    *overlaps[1].get_mut(0, 0) = complex(1.0, 0.0);
-    *overlaps[1].get_mut(1, 1) = complex(0.0, 0.0);
+    let mut overlaps = vec![ComplexMatrix::zeros(2, 2); 4];
+    for matrix in &mut overlaps {
+        *matrix.get_mut(0, 0) = complex(1.0, 0.0);
+        *matrix.get_mut(1, 1) = complex(1.0, 0.0);
+    }
+    // k = 1, link = 0, band = 1
+    *overlaps[2].get_mut(1, 1) = complex(0.0, 0.0);
     let mut centers = [[0.0; 3]; 2];
     match spread(&shells, 2, &overlaps, 3, &mut centers) {
         Err(WannierError::ZeroDiagonalOverlap {
@@ -334,6 +336,105 @@ fn vanishing_diagonal_overlap_names_k_spin_link_and_band() {
             band,
         }) => {
             assert_eq!((k, spin, link, band), (1, 3, 0, 1));
+        }
+        other => panic!("expected ZeroDiagonalOverlap, got {other:?}"),
+    }
+}
+
+#[test]
+fn fixed_input_matches_hand_computed_spread_and_centers() {
+    let shells = cubic_shells();
+    let tau = [0.1, 0.2, 0.3];
+    let phi = 0.5_f64;
+    let mut overlaps = Vec::with_capacity(shells.n_links());
+    for link in shells.links() {
+        let dot = link.b[0] * tau[0] + link.b[1] * tau[1] + link.b[2] * tau[2];
+        let angle = -dot + phi;
+        let diagonal = complex(angle.cos(), angle.sin());
+        let mut matrix = ComplexMatrix::zeros(2, 2);
+        *matrix.get_mut(0, 0) = diagonal;
+        *matrix.get_mut(1, 1) = diagonal;
+        *matrix.get_mut(0, 1) = complex(0.5, 0.0);
+        *matrix.get_mut(1, 0) = complex(0.5, 0.0);
+        overlaps.push(matrix);
+    }
+    let mut centers = [[0.0; 3]; 2];
+    let result = spread(&shells, 1, &overlaps, 0, &mut centers).unwrap();
+    assert!((result.omega_i + 6.0).abs() < 1e-12);
+    assert!((result.omega_d - 6.0).abs() < 1e-12);
+    assert!((result.omega_od - 6.0).abs() < 1e-12);
+    assert!((result.total() - 6.0).abs() < 1e-12);
+    for center in centers {
+        for alpha in 0..3 {
+            assert!((center[alpha] - tau[alpha]).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn non_finite_off_diagonal_is_rejected_by_spread_and_gradient() {
+    let shells = cubic_shells();
+    let n_links = shells.n_links();
+    for (re, im) in [(f64::NAN, 0.0), (0.0, f64::INFINITY)] {
+        let mut overlaps = vec![ComplexMatrix::zeros(2, 2); n_links];
+        for matrix in &mut overlaps {
+            *matrix.get_mut(0, 0) = complex(1.0, 0.0);
+            *matrix.get_mut(1, 1) = complex(1.0, 0.0);
+        }
+        *overlaps[0].get_mut(0, 1) = complex(re, im);
+        let mut centers = [[0.0; 3]; 2];
+        match spread(&shells, 1, &overlaps, 0, &mut centers) {
+            Err(WannierError::NonFinite { .. }) => {}
+            other => panic!("expected NonFinite from spread, got {other:?}"),
+        }
+        let mut gradients = vec![ComplexMatrix::zeros(2, 2); 1];
+        match gradient(&shells, 1, &overlaps, 0, &[[0.0; 3]; 2], &mut gradients) {
+            Err(WannierError::NonFinite { .. }) => {}
+            other => panic!("expected NonFinite from gradient, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn gradient_rejects_unpaired_shells() {
+    let shells = Shells::new(vec![Shell {
+        vectors: vec![[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]],
+        weight: 4.0,
+    }])
+    .unwrap();
+    let overlaps = vec![
+        ComplexMatrix::from_col_major(1, 1, vec![complex(1.0, 0.0)]).unwrap(),
+        ComplexMatrix::from_col_major(1, 1, vec![complex(1.0, 0.0)]).unwrap(),
+        ComplexMatrix::from_col_major(1, 1, vec![complex(1.0, 0.0)]).unwrap(),
+    ];
+    let mut gradients = vec![ComplexMatrix::zeros(1, 1)];
+    match gradient(&shells, 1, &overlaps, 0, &[[0.0; 3]], &mut gradients) {
+        Err(WannierError::MissingOppositeVector { shell, b }) => {
+            assert_eq!(shell, 0);
+            assert_eq!(b, [0.5, 0.0, 0.0]);
+        }
+        other => panic!("expected MissingOppositeVector, got {other:?}"),
+    }
+}
+
+#[test]
+fn one_band_vanishing_overlap_is_reported() {
+    let shells = Shells::new(vec![Shell {
+        vectors: vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+        weight: 1.0,
+    }])
+    .unwrap();
+    let mut overlaps = vec![ComplexMatrix::zeros(1, 1); 2];
+    *overlaps[0].get_mut(0, 0) = complex(1.0, 0.0);
+    let mut centers = [[0.0; 3]];
+    match spread(&shells, 1, &overlaps, 0, &mut centers) {
+        Err(WannierError::ZeroDiagonalOverlap {
+            k,
+            spin,
+            link,
+            band,
+        }) => {
+            assert_eq!((k, spin, link, band), (0, 0, 1, 0));
         }
         other => panic!("expected ZeroDiagonalOverlap, got {other:?}"),
     }

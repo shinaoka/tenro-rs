@@ -116,3 +116,21 @@ fn rejects_zero_and_non_finite_vectors() {
         Err(WannierError::NonFinite { .. })
     ));
 }
+
+#[test]
+fn find_shells_rejects_unpaired_vectors() {
+    let candidates = vec![
+        [0.5, 0.0, 0.0],
+        [-0.5, 0.0, 0.0],
+        [0.0, 0.5, 0.0],
+        [0.0, -0.5, 0.0],
+        [0.0, 0.0, 0.5],
+    ];
+    match find_shells(&candidates, &ShellSearchOptions::default()) {
+        Err(WannierError::MissingOppositeVector { shell, b }) => {
+            assert_eq!(shell, 0);
+            assert_eq!(b, [0.0, 0.0, 0.5]);
+        }
+        other => panic!("expected MissingOppositeVector, got {other:?}"),
+    }
+}

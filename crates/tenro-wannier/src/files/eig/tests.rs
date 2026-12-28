@@ -33,3 +33,18 @@ fn eig_rejects_zero_index() {
         other => panic!("expected parse error, got {other:?}"),
     }
 }
+
+#[test]
+fn eig_rejects_non_finite_values() {
+    for value in ["NaN", "inf", "-inf"] {
+        let text = format!("1 1 {value}\n");
+        match read_eig(Cursor::new(text)) {
+            Err(WannierError::Parse { file, line, kind }) => {
+                assert_eq!(file, "eig");
+                assert_eq!(line, 1);
+                assert_eq!(kind, ParseErrorKind::InvalidValue);
+            }
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
+}

@@ -139,7 +139,10 @@ fn parse_kpoints(
         .ok_or_else(|| parse_error(file, block_line, ParseErrorKind::UnexpectedEof))?;
     let fields = tokens(file, *first_line, first_text, 1)?;
     let num_kpts = parse_usize(file, *first_line, fields[0])?;
-    if num_kpts == 0 || body.len() != num_kpts + 1 {
+    let expected_len = num_kpts
+        .checked_add(1)
+        .ok_or_else(|| parse_error(file, *first_line, ParseErrorKind::InvalidValue))?;
+    if num_kpts == 0 || body.len() != expected_len {
         return Err(parse_error(
             file,
             *first_line,
@@ -166,7 +169,11 @@ fn parse_projections(
     let fields = tokens(file, *first_line, first_text, 1)?;
     let count = parse_usize(file, *first_line, fields[0])?;
     let lines_per_projection = if spinor { 3 } else { 2 };
-    if body.len() != 1 + count * lines_per_projection {
+    let expected_len = count
+        .checked_mul(lines_per_projection)
+        .and_then(|lines| lines.checked_add(1))
+        .ok_or_else(|| parse_error(file, *first_line, ParseErrorKind::InvalidValue))?;
+    if body.len() != expected_len {
         return Err(parse_error(
             file,
             *first_line,
@@ -214,11 +221,17 @@ fn parse_projections(
     Ok((projections, spinor_projections))
 }
 
+struct ParsedNnkpts {
+    nntot: usize,
+    links: Vec<(usize, NnkptLink)>,
+    first_line: usize,
+}
+
 fn parse_nnkpts(
     file: &'static str,
     body: &[(usize, &str)],
     block_line: usize,
-) -> Result<(usize, Vec<NnkptLink>)> {
+) -> Result<ParsedNnkpts> {
     let (first_line, first_text) = body
         .first()
         .ok_or_else(|| parse_error(file, block_line, ParseErrorKind::UnexpectedEof))?;
@@ -233,13 +246,20 @@ fn parse_nnkpts(
             return Err(parse_error(file, *line, ParseErrorKind::InvalidIndex));
         }
         let g = parse_i32_array::<3>(file, *line, &fields[2..5])?;
-        links.push(NnkptLink {
-            k: k - 1,
-            neighbor: neighbor - 1,
-            g,
-        });
+        links.push((
+            *line,
+            NnkptLink {
+                k: k - 1,
+                neighbor: neighbor - 1,
+                g,
+            },
+        ));
     }
-    Ok((nntot, links))
+    Ok(ParsedNnkpts {
+        nntot,
+        links,
+        first_line: *first_line,
+    })
 }
 
 fn parse_exclude_bands(
@@ -252,7 +272,7 @@ fn parse_exclude_bands(
         .ok_or_else(|| parse_error(file, block_line, ParseErrorKind::UnexpectedEof))?;
     let fields = tokens(file, *first_line, first_text, 1)?;
     let count = parse_usize(file, *first_line, fields[0])?;
-    let mut bands = Vec::with_capacity(count);
+    let mut bands = Vec::new();
     for (line, text) in &body[1..] {
         for field in text.split_whitespace() {
             let band = parse_usize(file, *line, field)?;
@@ -322,7 +342,7 @@ pub fn read_nnkp<R: Read>(reader: R) -> Result<Nnkp> {
     let mut kpoints: Option<Vec<[f64; 3]>> = None;
     let mut projections: Option<Vec<Projection>> = None;
     let mut spinor_projections: Option<Vec<SpinorProjection>> = None;
-    let mut nnkpts: Option<(usize, Vec<NnkptLink>)> = None;
+    let mut nnkpts: Option<ParsedNnkpts> = None;
     let mut exclude_bands: Option<Vec<usize>> = None;
     let mut auto_projections: Option<AutoProjections> = None;
 
@@ -461,20 +481,43 @@ pub fn read_nnkp<R: Read>(reader: R) -> Result<Nnkp> {
     let kpoints =
         kpoints.ok_or_else(|| parse_error("nnkp", 1, ParseErrorKind::MissingBlock("kpoints")))?;
     let num_kpts = kpoints.len();
-    let (nntot, links) = if let Some((nntot, links)) = nnkpts {
-        let expected = nntot
+    let (nntot, links) = if let Some(parsed) = nnkpts {
+        let expected = parsed
+            .nntot
             .checked_mul(num_kpts)
-            .ok_or_else(|| parse_error("nnkp", 1, ParseErrorKind::InvalidValue))?;
-        if links.len() != expected {
-            return Err(parse_error("nnkp", 1, ParseErrorKind::UnexpectedTokenCount));
+            .ok_or_else(|| parse_error("nnkp", parsed.first_line, ParseErrorKind::InvalidValue))?;
+        if parsed.links.len() != expected {
+            return Err(parse_error(
+                "nnkp",
+                parsed.first_line,
+                ParseErrorKind::UnexpectedTokenCount,
+            ));
         }
-        for link in &links {
+        let mut counts = vec![0usize; num_kpts];
+        let mut links = Vec::with_capacity(parsed.links.len());
+        for (line, link) in parsed.links {
             if link.k >= num_kpts || link.neighbor >= num_kpts {
-                return Err(parse_error("nnkp", 1, ParseErrorKind::InvalidIndex));
+                return Err(parse_error("nnkp", line, ParseErrorKind::InvalidIndex));
             }
+            counts[link.k] += 1;
+            links.push(link);
         }
-        (nntot, links)
+        if counts.iter().any(|&count| count != parsed.nntot) {
+            return Err(parse_error(
+                "nnkp",
+                parsed.first_line,
+                ParseErrorKind::InvalidValue,
+            ));
+        }
+        (parsed.nntot, links)
     } else {
+        if !calc_only_a {
+            return Err(parse_error(
+                "nnkp",
+                1,
+                ParseErrorKind::MissingBlock("nnkpts"),
+            ));
+        }
         (0, Vec::new())
     };
 

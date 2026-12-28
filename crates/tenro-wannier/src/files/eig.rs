@@ -4,13 +4,15 @@ use super::parse::{next_content_line, parse_error, parse_f64, parse_usize, read_
 use crate::{ParseErrorKind, Result, WannierError};
 
 /// Contents of a `.eig` file.
+///
+/// Eigenvalues are in eV, following the Wannier90 `.eig` format.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Eig {
     /// Number of bands.
     pub num_bands: usize,
     /// Number of k points.
     pub num_kpts: usize,
-    /// Eigenvalues stored as `values[k * num_bands + band]`.
+    /// Eigenvalues in eV, stored as `values[k * num_bands + band]`.
     pub values: Vec<f64>,
 }
 

@@ -52,9 +52,13 @@ pub(crate) fn parse_i32(file: &'static str, line: usize, token: &str) -> Result<
 }
 
 pub(crate) fn parse_f64(file: &'static str, line: usize, token: &str) -> Result<f64> {
-    token
+    let value: f64 = token
         .parse()
-        .map_err(|_| parse_error(file, line, ParseErrorKind::ExpectedFloat))
+        .map_err(|_| parse_error(file, line, ParseErrorKind::ExpectedFloat))?;
+    if !value.is_finite() {
+        return Err(parse_error(file, line, ParseErrorKind::InvalidValue));
+    }
+    Ok(value)
 }
 
 pub(crate) fn parse_bool(file: &'static str, line: usize, token: &str) -> Result<bool> {

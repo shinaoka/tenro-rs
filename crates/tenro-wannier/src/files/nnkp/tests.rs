@@ -149,3 +149,124 @@ end nnkpts
         other => panic!("expected count error, got {other:?}"),
     }
 }
+
+fn minimal_nnkp_with(extra: &str) -> String {
+    format!(
+        "comment\nbegin real_lattice\n 1 0 0\n 0 1 0\n 0 0 1\nend real_lattice\n\
+         begin recip_lattice\n 1 0 0\n 0 1 0\n 0 0 1\nend recip_lattice\n\
+         begin kpoints\n1\n 0 0 0\nend kpoints\n{extra}"
+    )
+}
+
+#[test]
+fn nnkp_rejects_unverified_huge_counts() {
+    let projections =
+        minimal_nnkp_with("begin projections\n9223372036854775808\nend projections\n");
+    match read_nnkp(Cursor::new(projections)) {
+        Err(WannierError::Parse { file, kind, .. }) => {
+            assert_eq!(file, "nnkp");
+            assert_eq!(kind, ParseErrorKind::InvalidValue);
+        }
+        other => panic!("expected parse error, got {other:?}"),
+    }
+
+    let exclude =
+        minimal_nnkp_with("begin exclude_bands\n9223372036854775807\nend exclude_bands\n");
+    match read_nnkp(Cursor::new(exclude)) {
+        Err(WannierError::Parse { file, kind, .. }) => {
+            assert_eq!(file, "nnkp");
+            assert_eq!(kind, ParseErrorKind::UnexpectedTokenCount);
+        }
+        other => panic!("expected parse error, got {other:?}"),
+    }
+}
+
+#[test]
+fn nnkp_rejects_non_finite_values() {
+    let text = "comment\nbegin real_lattice\n NaN 0 0\n 0 1 0\n 0 0 1\nend real_lattice\n";
+    match read_nnkp(Cursor::new(text)) {
+        Err(WannierError::Parse { file, line, kind }) => {
+            assert_eq!(file, "nnkp");
+            assert_eq!(line, 3);
+            assert_eq!(kind, ParseErrorKind::InvalidValue);
+        }
+        other => panic!("expected parse error, got {other:?}"),
+    }
+}
+
+#[test]
+fn nnkp_rejects_wrong_k_point_coverage_and_reports_link_line() {
+    let text = "\
+comment
+begin real_lattice
+ 1 0 0
+ 0 1 0
+ 0 0 1
+end real_lattice
+begin recip_lattice
+ 1 0 0
+ 0 1 0
+ 0 0 1
+end recip_lattice
+begin kpoints
+2
+ 0 0 0
+ 0.5 0 0
+end kpoints
+begin nnkpts
+1
+1 1 0 0 0
+1 1 0 0 0
+end nnkpts
+";
+    match read_nnkp(Cursor::new(text)) {
+        Err(WannierError::Parse { file, line, kind }) => {
+            assert_eq!(file, "nnkp");
+            assert_eq!(line, 18);
+            assert_eq!(kind, ParseErrorKind::InvalidValue);
+        }
+        other => panic!("expected coverage error, got {other:?}"),
+    }
+
+    let bad_index = "\
+comment
+begin real_lattice
+ 1 0 0
+ 0 1 0
+ 0 0 1
+end real_lattice
+begin recip_lattice
+ 1 0 0
+ 0 1 0
+ 0 0 1
+end recip_lattice
+begin kpoints
+1
+ 0 0 0
+end kpoints
+begin nnkpts
+1
+2 1 0 0 0
+end nnkpts
+";
+    match read_nnkp(Cursor::new(bad_index)) {
+        Err(WannierError::Parse { file, line, kind }) => {
+            assert_eq!(file, "nnkp");
+            assert_eq!(line, 18);
+            assert_eq!(kind, ParseErrorKind::InvalidIndex);
+        }
+        other => panic!("expected index error, got {other:?}"),
+    }
+}
+
+#[test]
+fn nnkp_requires_nnkpts_when_calc_only_a_is_false() {
+    let text = minimal_nnkp_with("calc_only_A : F\n");
+    match read_nnkp(Cursor::new(text)) {
+        Err(WannierError::Parse { file, kind, .. }) => {
+            assert_eq!(file, "nnkp");
+            assert_eq!(kind, ParseErrorKind::MissingBlock("nnkpts"));
+        }
+        other => panic!("expected missing nnkpts, got {other:?}"),
+    }
+}

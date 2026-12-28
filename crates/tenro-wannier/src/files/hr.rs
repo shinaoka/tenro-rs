@@ -3,6 +3,8 @@ use std::io::Write;
 use crate::{ComplexMatrix, Result, WannierError};
 
 /// Data written to a Wannier90 `seedname_hr.dat` file.
+///
+/// Hopping matrices are in eV, the Wannier90 convention for `hr.dat`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HrDat {
     /// First comment line of the file (Wannier90 writes the creation date).
@@ -13,7 +15,7 @@ pub struct HrDat {
     pub r_vectors: Vec<[i32; 3]>,
     /// Degeneracy of each Wigner-Seitz grid point.
     pub degeneracies: Vec<u32>,
-    /// Hamiltonian matrices `H_mn(R)` in the order of `r_vectors`.
+    /// Hamiltonian matrices `H_mn(R)` in eV, in the order of `r_vectors`.
     pub hoppings: Vec<ComplexMatrix>,
 }
 

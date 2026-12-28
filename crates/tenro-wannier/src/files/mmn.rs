@@ -32,7 +32,8 @@ pub struct Mmn {
     pub num_kpts: usize,
     /// Number of nearest neighbours per k point.
     pub num_neighbors: usize,
-    /// Overlap blocks in file order (`k` outer, neighbor inner).
+    /// Overlap blocks in file order. Every k point must occur `num_neighbors`
+    /// times; the block order itself is not constrained.
     pub blocks: Vec<MmnBlock>,
 }
 
@@ -69,7 +70,7 @@ pub fn read_mmn<R: Read>(reader: R) -> Result<Mmn> {
     let matrix_entries = num_bands
         .checked_mul(num_bands)
         .ok_or_else(|| parse_error("mmn", header_line, ParseErrorKind::InvalidValue))?;
-    let mut blocks = Vec::with_capacity(total);
+    let mut blocks = Vec::new();
     for _ in 0..total {
         let (block_line, block_text) = next_content_line(&mut lines)
             .ok_or_else(|| parse_error("mmn", header_line, ParseErrorKind::UnexpectedEof))?;
@@ -84,7 +85,7 @@ pub fn read_mmn<R: Read>(reader: R) -> Result<Mmn> {
             parse_i32("mmn", block_line, fields[3])?,
             parse_i32("mmn", block_line, fields[4])?,
         ];
-        let mut data = Vec::with_capacity(matrix_entries);
+        let mut data = Vec::new();
         for _ in 0..matrix_entries {
             let (line, line_text) = next_content_line(&mut lines)
                 .ok_or_else(|| parse_error("mmn", block_line, ParseErrorKind::UnexpectedEof))?;
@@ -103,6 +104,19 @@ pub fn read_mmn<R: Read>(reader: R) -> Result<Mmn> {
     }
     if let Some((line, _)) = next_content_line(&mut lines) {
         return Err(parse_error("mmn", line, ParseErrorKind::UnexpectedContent));
+    }
+    // `num_kpts` is bounded by the number of blocks actually read, so this
+    // allocation cannot be driven by an unverified header count.
+    let mut coverage = vec![0usize; num_kpts];
+    for block in &blocks {
+        coverage[block.k] += 1;
+    }
+    if coverage.iter().any(|&count| count != num_neighbors) {
+        return Err(parse_error(
+            "mmn",
+            header_line,
+            ParseErrorKind::InvalidValue,
+        ));
     }
     Ok(Mmn {
         comment,

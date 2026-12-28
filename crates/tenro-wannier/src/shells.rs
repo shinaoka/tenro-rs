@@ -3,9 +3,9 @@
 //! This follows section 1.6 of the LCAO part of the book: shells are added in
 //! order of increasing length, their weights solve
 //! `sum_b w_b b_alpha b_beta = delta_{alpha beta}` by least squares, and a
-//! linearly dependent shell is discarded. The book leaves the concrete
-//! tolerances to the implementation; the defaults below use the values named
-//! in the book (singular value and residual tolerance `1e-5`).
+//! linearly dependent shell is discarded. The defaults below use the singular
+//! value and residual tolerances named in the book (`1e-5`); `max_shells` is a
+//! safety limit of the search rather than a book parameter.
 
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::LinalgOps;
@@ -34,7 +34,7 @@ pub struct Shell {
 /// Options of the automatic shell search.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellSearchOptions {
-    /// Maximum number of candidate shells examined.
+    /// Maximum number of candidate shells examined (safety limit of the search).
     pub max_shells: usize,
     /// Relative tolerance used to group vectors of equal length.
     pub length_tolerance: f64,
@@ -48,7 +48,7 @@ impl Default for ShellSearchOptions {
     fn default() -> Self {
         Self {
             max_shells: 36,
-            length_tolerance: 1e-8,
+            length_tolerance: 1e-6,
             singular_value_tolerance: 1e-5,
             completeness_tolerance: 1e-5,
         }
@@ -164,6 +164,27 @@ fn shell_column(vectors: &[[f64; 3]]) -> [f64; 6] {
     column
 }
 
+/// Relative tolerance used when checking that a shell contains both `b` and
+/// `-b` in the gradient entry points.
+pub(crate) const OPPOSITE_VECTOR_TOLERANCE: f64 = 1e-8;
+
+/// Returns the first vector whose opposite is absent from `vectors`.
+pub(crate) fn missing_opposite_vector(vectors: &[[f64; 3]], tolerance: f64) -> Option<[f64; 3]> {
+    for b in vectors {
+        let length = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt();
+        let threshold = tolerance * length;
+        let paired = vectors.iter().any(|other| {
+            (b[0] + other[0]).abs() <= threshold
+                && (b[1] + other[1]).abs() <= threshold
+                && (b[2] + other[2]).abs() <= threshold
+        });
+        if !paired {
+            return Some(*b);
+        }
+    }
+    None
+}
+
 /// Finds the shortest complete set of shells from a plain list of candidate b
 /// vectors.
 ///
@@ -175,9 +196,11 @@ fn shell_column(vectors: &[[f64; 3]]) -> [f64; 6] {
 ///
 /// # Errors
 ///
-/// Rejects non-finite or zero vectors, invalid options, a linear algebra
-/// failure from tenferro, and [`WannierError::ShellSearchFailed`] when no
-/// complete set is found within `max_shells`.
+/// Rejects non-finite or zero vectors, invalid options, a shell that does not
+/// contain both `b` and `-b` ([`WannierError::MissingOppositeVector`]), a
+/// linear algebra failure from tenferro, and
+/// [`WannierError::ShellSearchFailed`] when no complete set is found within
+/// `max_shells`.
 pub fn find_shells(candidate_b: &[[f64; 3]], options: &ShellSearchOptions) -> Result<Shells> {
     if options.max_shells == 0 {
         return Err(WannierError::InvalidInput {
@@ -222,12 +245,18 @@ pub fn find_shells(candidate_b: &[[f64; 3]], options: &ShellSearchOptions) -> Re
     let mut groups: Vec<(f64, Vec<[f64; 3]>)> = Vec::new();
     for (length, b) in lengths {
         if let Some((group_length, vectors)) = groups.last_mut()
-            && (length - *group_length).abs() <= options.length_tolerance * group_length.max(1.0)
+            && (length - *group_length).abs() <= options.length_tolerance * *group_length
         {
             vectors.push(b);
             continue;
         }
         groups.push((length, vec![b]));
+    }
+
+    for (index, (_, vectors)) in groups.iter().enumerate() {
+        if let Some(b) = missing_opposite_vector(vectors, options.length_tolerance) {
+            return Err(WannierError::MissingOppositeVector { shell: index, b });
+        }
     }
 
     let mut engine = CpuEngine::serial();

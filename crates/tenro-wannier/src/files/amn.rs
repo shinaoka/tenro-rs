@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{Read, Write};
 
 use tenferro_tensor::Complex64;
@@ -53,11 +54,8 @@ pub fn read_amn<R: Read>(reader: R) -> Result<Amn> {
         .checked_mul(per_k)
         .ok_or_else(|| parse_error("amn", header_line, ParseErrorKind::InvalidValue))?;
 
-    let mut values: Vec<ComplexMatrix> = (0..num_kpts)
-        .map(|_| ComplexMatrix::zeros(num_bands, num_wann))
-        .collect();
-    let mut seen = vec![false; total];
-    let mut count = 0usize;
+    let mut records: Vec<(usize, usize, usize, Complex64, usize)> = Vec::new();
+    let mut seen = HashSet::new();
     while let Some((line, line_text)) = next_content_line(&mut lines) {
         let fields = tokens("amn", line, line_text, 5)?;
         let band = parse_usize("amn", line, fields[0])?;
@@ -75,18 +73,23 @@ pub fn read_amn<R: Read>(reader: R) -> Result<Amn> {
         let band = band - 1;
         let projection = projection - 1;
         let k = k - 1;
-        let index = (k * num_wann + projection) * num_bands + band;
-        if seen[index] {
+        if !seen.insert((k, projection, band)) {
             return Err(parse_error("amn", line, ParseErrorKind::DuplicateEntry));
         }
-        seen[index] = true;
-        count += 1;
         let re = parse_f64("amn", line, fields[3])?;
         let im = parse_f64("amn", line, fields[4])?;
-        *values[k].get_mut(band, projection) = Complex64::new(re, im);
+        records.push((band, projection, k, Complex64::new(re, im), line));
     }
-    if count != total {
+    if records.len() != total {
         return Err(parse_error("amn", 1, ParseErrorKind::MissingEntry));
+    }
+    // The header counts now match the number of parsed records, so the
+    // allocations below are bounded by the input size.
+    let mut values: Vec<ComplexMatrix> = (0..num_kpts)
+        .map(|_| ComplexMatrix::zeros(num_bands, num_wann))
+        .collect();
+    for (band, projection, k, value, _line) in records {
+        *values[k].get_mut(band, projection) = value;
     }
     Ok(Amn {
         comment,

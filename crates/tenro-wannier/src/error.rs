@@ -4,6 +4,7 @@ use std::fmt;
 
 /// Kind of a malformed Wannier90 text file.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParseErrorKind {
     /// A line had a different number of fields than the format requires.
     UnexpectedTokenCount,
@@ -58,6 +59,7 @@ impl fmt::Display for ParseErrorKind {
 
 /// Error returned by the Wannier module.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WannierError {
     /// Reading or writing a file failed.
     Io(std::io::Error),
@@ -89,6 +91,13 @@ pub enum WannierError {
         link: usize,
         /// Zero-based band index.
         band: usize,
+    },
+    /// A shell contains a b vector but not its opposite `-b`.
+    MissingOppositeVector {
+        /// Zero-based shell index.
+        shell: usize,
+        /// The b vector whose opposite is absent.
+        b: [f64; 3],
     },
     /// The completeness relation of a set of shells is not satisfied.
     IncompleteShells {
@@ -137,6 +146,11 @@ impl fmt::Display for WannierError {
                 f,
                 "vanishing diagonal overlap M_{band},{band} at k={k}, spin={spin}, \
                  link={link}; try a finer mesh or another subspace"
+            ),
+            Self::MissingOppositeVector { shell, b } => write!(
+                f,
+                "shell {shell} contains b=[{}, {}, {}] without its opposite -b",
+                b[0], b[1], b[2]
             ),
             Self::IncompleteShells { max_residual } => write!(
                 f,

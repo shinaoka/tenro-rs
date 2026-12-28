@@ -14,10 +14,16 @@
 //! step (plain lists of points, no iteration) `Im ln M_nn` uses the principal
 //! branch returned by `atan2`; continuity across minimization iterations belongs
 //! to the localization step.
+//!
+//! The gradient formula requires symmetric link sets (for every `b` in a shell,
+//! `-b` is in the same shell) and overlaps satisfying
+//! `M(k,b)† = M(k+b,-b)`. `spread` itself does not require these conditions,
+//! while `gradient` rejects an unpaired shell with
+//! [`WannierError::MissingOppositeVector`].
 
 use tenferro_tensor::Complex64;
 
-use crate::shells::Shells;
+use crate::shells::{OPPOSITE_VECTOR_TOLERANCE, Shells, missing_opposite_vector};
 use crate::{ComplexMatrix, Result, WannierError};
 
 /// A diagonal overlap magnitude below this value is treated as vanishing.
@@ -86,6 +92,13 @@ fn validate_overlaps(shells: &Shells, n_k: usize, overlaps: &[ComplexMatrix]) ->
                 expected: n_w,
                 actual: matrix.nrows(),
             });
+        }
+        for value in matrix.data() {
+            if !value.re.is_finite() || !value.im.is_finite() {
+                return Err(WannierError::NonFinite {
+                    context: "overlap matrix",
+                });
+            }
         }
     }
     Ok(n_w)
@@ -207,13 +220,16 @@ pub fn spread(
 /// overlap order and is overwritten with `G(k)`. The gradient is anti-Hermitian
 /// and satisfies
 /// `d Omega(U exp(eps H)) / d eps = 1/N_k sum_k Tr(G(k) H(k))` for
-/// anti-Hermitian `H(k)`. No allocation is done in the loop over k points,
+/// anti-Hermitian `H(k)`. The formula requires every shell to contain `-b`
+/// whenever it contains `b`, and the overlaps to satisfy
+/// `M(k,b)† = M(k+b,-b)`. No allocation is done in the loop over k points,
 /// links and bands.
 ///
 /// # Errors
 ///
 /// Returns the same shape, input and vanishing-diagonal-overlap errors as
-/// [`spread`].
+/// [`spread`], plus [`WannierError::MissingOppositeVector`] when a shell does
+/// not contain both `b` and `-b`.
 pub fn gradient(
     shells: &Shells,
     n_k: usize,
@@ -223,6 +239,11 @@ pub fn gradient(
     gradient: &mut [ComplexMatrix],
 ) -> Result<()> {
     let n_w = validate_overlaps(shells, n_k, overlaps)?;
+    for (index, shell) in shells.shells().iter().enumerate() {
+        if let Some(b) = missing_opposite_vector(&shell.vectors, OPPOSITE_VECTOR_TOLERANCE) {
+            return Err(WannierError::MissingOppositeVector { shell: index, b });
+        }
+    }
     if centers.len() != n_w {
         return Err(WannierError::DimensionMismatch {
             context: "centers",

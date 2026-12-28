@@ -64,3 +64,31 @@ fn amn_rejects_duplicate_and_missing_entries() {
         other => panic!("expected missing error, got {other:?}"),
     }
 }
+
+#[test]
+fn amn_rejects_unverified_huge_counts() {
+    for header in [
+        "comment\n1 4000000000 4000000000\n",
+        "comment\n4000000000 4000000000 4000000000\n",
+    ] {
+        match read_amn(Cursor::new(header)) {
+            Err(WannierError::Parse { file, .. }) => assert_eq!(file, "amn"),
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn amn_rejects_non_finite_values() {
+    for value in ["NaN 0.0", "0.0 inf", "-inf 0.0"] {
+        let text = format!("comment\n1 1 1\n1 1 1 {value}\n");
+        match read_amn(Cursor::new(text)) {
+            Err(WannierError::Parse { file, line, kind }) => {
+                assert_eq!(file, "amn");
+                assert_eq!(line, 3);
+                assert_eq!(kind, ParseErrorKind::InvalidValue);
+            }
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
+}
