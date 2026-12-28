@@ -301,8 +301,9 @@ fn wannier90_isolated_reference_matches_tenro() {
             );
         }
     }
-    let off_mesh = [[0.13, 0.27, 0.41], [0.5, 0.5, 0.5], [0.125, 0.375, 0.625]];
-    for k in off_mesh {
+    // [0.5, 0.5, 0.5] is a point of the 4x4x4 mesh; the other two are off-mesh.
+    let probe_points = [[0.13, 0.27, 0.41], [0.5, 0.5, 0.5], [0.125, 0.375, 0.625]];
+    for k in probe_points {
         let mut a = vec![0.0; 2];
         let mut b = vec![0.0; 2];
         tenro_hamiltonian.bands_at(k, &mut a).unwrap();
@@ -321,7 +322,7 @@ fn wannier90_isolated_reference_matches_tenro() {
         let diff = (0..3)
             .map(|axis| (expected[axis] - found[axis]).abs())
             .fold(0.0_f64, f64::max);
-        assert!(diff < 1.0e-5, "center {expected:?} vs {found:?}");
+        assert!(diff < 1.0e-6, "center {expected:?} vs {found:?}");
     }
     // Wannier90 writes hr.dat with six decimal places; the 125 cell images
     // accumulate at most ~1e-5 eV of rounding in the interpolated bands. The
@@ -388,7 +389,7 @@ fn wannier90_entangled_reference_matches_tenro() {
     let w90_hamiltonian = WannierHamiltonian::from_hr_dat(&reference.hr, lattice()).unwrap();
     let kpoints: Vec<[f64; 3]> = mesh.points().collect();
     let mut max_band_diff = 0.0_f64;
-    for k in &kpoints {
+    for (k_index, k) in kpoints.iter().enumerate() {
         let mut a = vec![0.0; 2];
         let mut b = vec![0.0; 2];
         tenro_hamiltonian.bands_at(*k, &mut a).unwrap();
@@ -396,9 +397,25 @@ fn wannier90_entangled_reference_matches_tenro() {
         for band in 0..2 {
             max_band_diff = max_band_diff.max((a[band] - b[band]).abs());
         }
+        let mut direct = [
+            reference.eig.values[k_index * n_band],
+            reference.eig.values[k_index * n_band + 1],
+            reference.eig.values[k_index * n_band + 2],
+        ];
+        direct.sort_by(f64::total_cmp);
+        // Only the frozen band is pinned to an input eigenvalue. The upper
+        // Wannier band is a mixture of the two free bands and may differ from
+        // them by up to 0.157 eV at mesh points.
+        assert!(
+            (a[0] - direct[0]).abs() < 1.0e-10,
+            "entangled mesh frozen band {k:?}: {} vs {}",
+            a[0],
+            direct[0]
+        );
     }
-    let off_mesh = [[0.13, 0.27, 0.41], [0.5, 0.5, 0.5], [0.125, 0.375, 0.625]];
-    for k in off_mesh {
+    // [0.5, 0.5, 0.5] is a point of the 4x4x4 mesh; the other two are off-mesh.
+    let probe_points = [[0.13, 0.27, 0.41], [0.5, 0.5, 0.5], [0.125, 0.375, 0.625]];
+    for k in probe_points {
         let mut a = vec![0.0; 2];
         let mut b = vec![0.0; 2];
         tenro_hamiltonian.bands_at(k, &mut a).unwrap();
@@ -417,10 +434,16 @@ fn wannier90_entangled_reference_matches_tenro() {
         let diff = (0..3)
             .map(|axis| (expected[axis] - found[axis]).abs())
             .fold(0.0_f64, f64::max);
-        assert!(diff < 1.0e-5, "center {expected:?} vs {found:?}");
+        assert!(diff < 1.0e-6, "center {expected:?} vs {found:?}");
     }
-    // Wannier90 writes hr.dat with six decimal places; the 125 cell images
-    // accumulate at most ~1e-5 eV of rounding in the interpolated bands. The
-    // stored bands are compared against tenro's full-precision Hamiltonian.
+    // Two effects contribute to the stored-band difference:
+    // - Both programs stop disentanglement at 1e-10 (Wannier90 dis_conv_tol,
+    //   tenro omega_i_tolerance), leaving the stored H(R) up to 5.0e-6 eV per
+    //   element away from tenro's.
+    // - Wannier90 prints hr.dat to six decimal places; with both runs tight
+    //   (1e-14 on Wannier90, 1e-13 on tenro) the H(R) difference falls to
+    //   4.98e-7 eV per element and the band difference to 6.64e-6 eV, i.e. the
+    //   6-decimal rounding of the 125 cell images.
+    // The stored bands are compared against tenro's full-precision Hamiltonian.
     assert!(max_band_diff < 5.0e-5, "max band diff {max_band_diff}");
 }

@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 
+EXPECTED_VERSION = "Wannier90: 3.1.0"
 A = 5.0  # lattice constant in Angstrom
 N = 4  # 4x4x4 Gamma-centred mesh
 TAU = 2.0 * math.pi
@@ -335,6 +336,26 @@ def run_case(case, case_dir, wannier90):
     }
 
 
+def conda_package(binary):
+    prefix = os.path.dirname(os.path.dirname(binary))
+    meta_dir = os.path.join(prefix, "conda-meta")
+    if not os.path.isdir(meta_dir):
+        return None
+    for name in sorted(os.listdir(meta_dir)):
+        if name.startswith("wannier90-") and name.endswith(".json"):
+            with open(os.path.join(meta_dir, name), encoding="utf-8") as handle:
+                record = json.load(handle)
+            channel = record.get("channel", "").rstrip("/")
+            channel_name = channel.split("/")[-2] if "/" in channel else channel
+            return (
+                f"{channel_name} binary package "
+                f"{record['name']}-{record['version']}-{record['build']} "
+                f"(micromamba create -p <slot>/w90-3.1.0 -c {channel_name} "
+                f"wannier90={record['version']})"
+            )
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -352,17 +373,19 @@ def main():
     version = subprocess.run(
         [binary, "-v"], capture_output=True, text=True, check=True
     ).stdout.strip()
+    if version != EXPECTED_VERSION:
+        raise SystemExit(f"expected {EXPECTED_VERSION!r}, got {version!r}")
+    package = conda_package(binary)
+    if package is None:
+        package = "binary from an unrecorded package"
+    obtained = f"{package}; no Wannier90 source was downloaded or read"
     cases = {}
     for case in ("isolated", "entangled"):
         cases[case] = run_case(case, os.path.join(args.output_dir, case), binary)
     manifest = {
         "program": "Wannier90",
         "version": version,
-        "obtained": (
-            "conda-forge binary package wannier90-3.1.0-h0652cae_4 "
-            "(micromamba create -p <slot>/w90-3.1.0 -c conda-forge wannier90=3.1.0); "
-            "no Wannier90 source was downloaded or read"
-        ),
+        "obtained": obtained,
         "binary_sha256": sha256(binary),
         "host": {
             "hostname": platform.node(),
