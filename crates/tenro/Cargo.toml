@@ -1,0 +1,28 @@
+[package]
+name = "tenro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SCF driver, bands, relaxation, and input/output for tenro-rs."
+
+[features]
+default = []
+mpi = ["tenro-planewave/mpi"]
+cuda = ["tenro-onsite/cuda", "tenro-planewave/cuda"]
+
+[dependencies]
+tenro-atomdata = { path = "../tenro-atomdata" }
+tenro-crystal = { path = "../tenro-crystal" }
+tenro-scf-tools = { path = "../tenro-scf-tools" }
+tenro-wannier = { path = "../tenro-wannier" }
+tenro-onsite = { path = "../tenro-onsite" }
+tenro-planewave = { path = "../tenro-planewave" }
+
+[[bin]]
+name = "tenro-cli"
+path = "src/bin/tenro-cli.rs"
+
+[lints]
+workspace = true

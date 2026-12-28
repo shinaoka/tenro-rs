@@ -1,0 +1,53 @@
+[workspace]
+members = [
+    "crates/tenro-atomdata",
+    "crates/tenro-crystal",
+    "crates/tenro-scf-tools",
+    "crates/tenro-wannier",
+    "crates/tenro-onsite",
+    "crates/tenro-planewave",
+    "crates/tenro",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shinaoka/tenro-rs"
+
+[workspace.dependencies]
+# tenferro has no facade crate; these are the current crates.io releases (0.19.0).
+tenferro-runtime = "0.19.0"
+tenferro-cpu = "0.19.0"
+tenferro-tensor = "0.19.0"
+tenferro-linalg = "0.19.0"
+tenferro-fft = "0.19.0"
+tenferro-mpi = "0.19.0"
+moyo = "0.23.0"
+xcx = "0.3.1"
+pencil-array = { git = "https://github.com/tensor4all/pencil-rs", rev = "be9dd36df29a22c35e19bc916a1289044abe0457" }
+pencil-fft = { git = "https://github.com/tensor4all/pencil-rs", rev = "be9dd36df29a22c35e19bc916a1289044abe0457" }
+
+[workspace.lints.rust]
+# A crate that needs unsafe relaxes this in its own manifest with a comment giving the reason.
+unsafe_code = "deny"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[profile.bench]
+debug = 0
+
+[profile.ci]
+inherits = "test"
+debug = 0
+incremental = false
+strip = "symbols"
