@@ -228,7 +228,6 @@ pub fn rotation_matrices(
     rotation: [[f64; 3]; 3],
 ) -> Result<Vec<Vec<f64>>, RotationError> {
     validate_l(lmax)?;
-    validate_rotation(&rotation)?;
     let rule = LebedevRule::new(ROTATION_QUADRATURE_POINTS)?;
     let mut matrices = Vec::with_capacity(lmax + 1);
     for l in 0..=lmax {

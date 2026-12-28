@@ -337,6 +337,28 @@ fn extreme_directions_normalize_without_overflow() {
             .all(|g| g.iter().all(|v| v.is_finite()))
     );
     assert!(huge_gradients[0][0].abs() > 0.0);
+    let subnormal = [4.0e-309, 0.0, 0.0];
+    let (subnormal_values, subnormal_gradients) =
+        real_harmonics_with_gradients(1, subnormal).unwrap();
+    assert!(subnormal_values.iter().all(|v| v.is_finite()));
+    assert!(
+        subnormal_gradients
+            .iter()
+            .all(|g| g.iter().all(|v| v.is_finite()))
+    );
+    let expected = (3.0 / (4.0 * PI)).sqrt() / 4.0e-309;
+    assert_close(
+        subnormal_gradients[1][1],
+        expected,
+        1e-12 * expected,
+        "subnormal gradient",
+    );
+    let (_, zero_gradients) = real_harmonics_with_gradients(0, subnormal).unwrap();
+    assert_eq!(zero_gradients, vec![[0.0; 3]]);
+    let mut solid = [0.0; 5];
+    solid_harmonics_into(2, [1.0e155, 1.0, 0.0], &mut solid).unwrap();
+    let xy_expected = (15.0 / (4.0 * PI)).sqrt() * 1.0e155;
+    assert_close(solid[2], xy_expected, 1e-12 * xy_expected, "solid xy");
     assert!(matches!(
         real_harmonics(usize::MAX, [1.0, 0.0, 0.0]),
         Err(HarmonicError::UnsupportedL { .. })

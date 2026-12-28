@@ -318,7 +318,7 @@ fn validate_position(position: [f64; 3]) -> Result<(), HarmonicError> {
     Ok(())
 }
 
-fn normalize_position(position: [f64; 3]) -> Result<([f64; 3], f64), HarmonicError> {
+fn normalize_position(position: [f64; 3]) -> Result<([f64; 3], f64, f64), HarmonicError> {
     validate_position(position)?;
     let max_abs = position[0]
         .abs()
@@ -338,8 +338,7 @@ fn normalize_position(position: [f64; 3]) -> Result<([f64; 3], f64), HarmonicErr
         scaled[1] / scaled_radius,
         scaled[2] / scaled_radius,
     ];
-    let inverse_radius = (1.0 / max_abs) / scaled_radius;
-    Ok((unit, inverse_radius))
+    Ok((unit, scaled_radius, max_abs))
 }
 
 /// Writes `S_{l,mu}(direction)` for `mu = 0..2l+1` into `out`.
@@ -378,7 +377,7 @@ pub fn real_harmonics_into(
             actual: out.len(),
         });
     }
-    let (u, _) = normalize_position(direction)?;
+    let (u, _, _) = normalize_position(direction)?;
     core_into(l, u, out, None);
     Ok(())
 }
@@ -450,14 +449,14 @@ pub fn real_harmonics_with_gradients_into(
             actual: gradients.len(),
         });
     }
-    let (u, inverse_radius) = normalize_position(position)?;
+    let (u, scaled_radius, max_abs) = normalize_position(position)?;
     core_into(l, u, values, Some(gradients));
     for g in gradients.iter_mut() {
         let radial = g[0] * u[0] + g[1] * u[1] + g[2] * u[2];
         *g = [
-            (g[0] - radial * u[0]) * inverse_radius,
-            (g[1] - radial * u[1]) * inverse_radius,
-            (g[2] - radial * u[2]) * inverse_radius,
+            (g[0] - radial * u[0]) / scaled_radius / max_abs,
+            (g[1] - radial * u[1]) / scaled_radius / max_abs,
+            (g[2] - radial * u[2]) / scaled_radius / max_abs,
         ];
     }
     Ok(())
@@ -553,13 +552,15 @@ pub fn solid_harmonics_into(
         scaled[2] / scaled_radius,
     ];
     core_into(l, unit, out, None);
-    if l > 0 {
-        let direction_scale = scaled_radius.powi(l as i32);
-        let radial_scale = max_abs.powi(l as i32);
-        for value in out.iter_mut() {
-            if *value != 0.0 {
-                *value = (*value * direction_scale) * radial_scale;
-            }
+    for value in out.iter_mut() {
+        if *value == 0.0 {
+            continue;
+        }
+        for _ in 0..l {
+            *value *= scaled_radius;
+        }
+        for _ in 0..l {
+            *value *= max_abs;
         }
     }
     Ok(())
