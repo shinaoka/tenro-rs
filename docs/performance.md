@@ -110,7 +110,7 @@ stored. This is a different rule from that of the Γ mode of wavefunctions. Test
 | Mixing | inner products | one global sum over the owners |
 | Potential | Hartree, XC, gradients | distributed FFTs of the grid ranks |
 | | augmentation part of D (adjoint of the augmentation charge) | the owners of the dense G vectors contract $V_Q$ with $Q_{ij}(\mathbf G)$ over **all** dense G vectors they own; the parts are summed to the owner of the atom |
-| | on-site part of D | none; done by the owner of the atom, which then sends D out |
+| | on-site part of D | owner of the atom; then average over equivalent atoms and rotations (exchange between their owners), then D is sent out |
 | | $V_{\mathrm{eff}}$ for the wavefunctions | components inside the wavefunction box to every group: the adjoint of the step of the smooth density |
 | Energy, forces, stress | replicated scalars: $F_{nk}\varepsilon_{nk}$, entropy, Ewald | added once, by the global occupation calculation or one named rank |
 | | sums over G vectors: kinetic energy and its strain derivative, terms of the dense grid | each owner adds its G vectors |
@@ -184,7 +184,8 @@ size (on a GPU: the maximum device memory), measured in the same way and with th
 | Allocations inside the Davidson loop after warm-up | none | none |
 
 QE is compared only by complete SCF runs: its printed kernel timers cover a different amount of work. SIRIUS and QE are run as unmodified programs, each with
-its best thread and rank settings for the time; memory is measured in separate runs with a fixed number of ranks.
+its best thread and rank settings for the time; memory is measured with the settings of the timed runs and, to see the cost of replication, with a fixed number of ranks.
+For each case at least one configuration of tenro must pass the time and the memory gate **together**.
 
 The CPU gates are judged separately for one node and for several nodes (at least one fixed allocation of two nodes or more with G vectors distributed, all programs on the same nodes). Without such hardware the gate
 for several nodes stays open.
@@ -201,6 +202,7 @@ Checked on 2026-12-28 (tenferro-rs fdb685c1d, tenferro-sci-rs 9f8f3f9, pencil-rs
 |---|---|---|
 | Batched FFT, GEMM, Cholesky, eigh on CUDA (c64, f64) | available | tenferro, tenferro-fft |
 | Writing into caller buffers | GEMM yes; other operations in progress ([tenferro-rs#3349](https://github.com/tensor4all/tenferro-rs/issues/3349)) | tenferro |
+| Orthonormalization and eigh without allocation at changing sizes | not checked; T0.4 (CPU) and T5.0 (GPU) test the loop Gram, orthonormalize, eigh, rotate, including loss of rank | tenferro, or an adapter in `tenro-planewave` |
 | Local batched FFT that skips zero columns | missing | tenferro-fft or `tenro-planewave` |
 | Distributed sphere FFT | missing; needed only if T0.3 says so | pencil-rs |
 | MPI collectives on tensors | host point-to-point only ([tenferro-rs#2655](https://github.com/tensor4all/tenferro-rs/issues/2655)) | tenferro-mpi |
