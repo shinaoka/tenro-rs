@@ -718,3 +718,374 @@ fn top_band_warning_reports_each_slot() {
         .collect();
     assert_eq!(warnings, vec![(1, 1)]);
 }
+
+#[test]
+fn wide_gap_mu_is_independent_of_weight_rounding() {
+    let w = 1.0;
+    let e = [0.0, 40.0 * w];
+    let weight_sets = [
+        vec![0.7, 0.3],
+        vec![0.7, 0.2, 0.1],
+        vec![1.0 / 49.0; 49],
+        vec![1.0 / 300.0; 300],
+    ];
+    for smearing in smeared_schemes() {
+        let mut reference = None;
+        for weights in &weight_sets {
+            let slots: Vec<KsBands> = weights
+                .iter()
+                .enumerate()
+                .map(|(k, &weight)| KsBands {
+                    k,
+                    spin: 0,
+                    weight,
+                    eigenvalues: &e,
+                })
+                .collect();
+            let result = occupations(&OccupationsInput {
+                slots: &slots,
+                spin_degeneracy: 1.0,
+                electron_count: 1.0,
+                smearing,
+                width: w,
+            })
+            .unwrap();
+            assert_close(result.electron_count, 1.0, 1e-12);
+            if smearing == Smearing::Gaussian || smearing == Smearing::MethfesselPaxton {
+                assert_close(result.chemical_potential, 20.0 * w, 1e-9);
+            }
+            if smearing == Smearing::MethfesselPaxton {
+                assert_close(result.free_energy, 0.0, 1e-12);
+            }
+            match reference {
+                None => reference = Some(result.chemical_potential),
+                Some(mu) => assert_close(result.chemical_potential, mu, 1e-9),
+            }
+        }
+    }
+
+    // Uniform meshes 1..=300: the rounding of sum(1/nk) must not move mu.
+    for nk in 1..=300usize {
+        let weights = vec![1.0 / nk as f64; nk];
+        let slots: Vec<KsBands> = weights
+            .iter()
+            .enumerate()
+            .map(|(k, &weight)| KsBands {
+                k,
+                spin: 0,
+                weight,
+                eigenvalues: &e,
+            })
+            .collect();
+        let result = occupations(&OccupationsInput {
+            slots: &slots,
+            spin_degeneracy: 1.0,
+            electron_count: 1.0,
+            smearing: Smearing::Gaussian,
+            width: w,
+        })
+        .unwrap();
+        assert_close(result.chemical_potential, 20.0 * w, 1e-9);
+        assert_close(result.electron_count, 1.0, 1e-12);
+    }
+}
+
+#[test]
+fn wide_gap_mu_is_independent_of_empty_bands() {
+    let width = 1.0;
+    let base = [0.0, 100.0];
+    let with_130 = [0.0, 100.0, 130.0];
+    let with_170 = [0.0, 100.0, 170.0];
+    for smearing in smeared_schemes() {
+        let a = run_single(&base, 1.0, 1.0, 1.0, smearing, width).unwrap();
+        let b = run_single(&with_130, 1.0, 1.0, 1.0, smearing, width).unwrap();
+        let c = run_single(&with_170, 1.0, 1.0, 1.0, smearing, width).unwrap();
+        assert_close(b.chemical_potential, a.chemical_potential, 1e-9);
+        assert_close(c.chemical_potential, a.chemical_potential, 1e-9);
+        assert_close(b.free_energy, a.free_energy, 1e-9);
+        assert_close(c.free_energy, a.free_energy, 1e-9);
+        assert_close(b.electron_count, 1.0, 1e-12);
+        assert_close(c.electron_count, 1.0, 1e-12);
+        if smearing != Smearing::MarzariVanderbilt {
+            assert_close(a.chemical_potential, 50.0, 1e-9);
+        }
+    }
+}
+
+#[test]
+fn steep_metal_accepts_collapsed_bracket_and_converges() {
+    // Semicore levels at -3.4 Ha and a 0.4 Ha wide d band, w = 0.005 Ha,
+    // large enough that slope * ulp(mu) exceeds 1e-12.
+    let width = 0.005;
+    let atoms = 128usize;
+    let mut eigenvalues = Vec::new();
+    for _ in 0..atoms {
+        eigenvalues.push(-3.4);
+        for j in 0..5 {
+            eigenvalues.push(-0.2 + 0.4 * j as f64 / 4.0);
+        }
+    }
+    eigenvalues.sort_by(f64::total_cmp);
+    let target = atoms as f64 * 3.0;
+    let mut max_error = 0.0_f64;
+    for k in 0..40 {
+        let shift = 0.001 * k as f64;
+        let shifted: Vec<f64> = eigenvalues.iter().map(|x| x + shift).collect();
+        let result = run_single(&shifted, 1.0, 1.0, target, Smearing::Gaussian, width).unwrap();
+        max_error = max_error.max((result.electron_count - target).abs());
+    }
+    assert!(
+        max_error <= 1e-12,
+        "max electron-number error {max_error:e}"
+    );
+
+    // An even steeper spectrum also converges without an absolute residual
+    // rejection.
+    let steep_atoms = 512usize;
+    let mut steep = Vec::new();
+    for _ in 0..steep_atoms {
+        steep.push(-3.4);
+        for j in 0..5 {
+            steep.push(-0.2 + 0.4 * j as f64 / 4.0);
+        }
+    }
+    steep.sort_by(f64::total_cmp);
+    let steep_target = steep_atoms as f64 * 3.0;
+    let result = run_single(&steep, 1.0, 1.0, steep_target, Smearing::Gaussian, 1e-4).unwrap();
+    assert_close(result.electron_count, steep_target, 1e-12);
+}
+
+#[test]
+fn nonmonotonic_search_keeps_the_nearest_bracketed_root() {
+    let smearing = Smearing::MethfesselPaxton;
+    let target = 301.9;
+    let s = 0.1265;
+    let mut e = vec![-700.0];
+    for _ in 0..300 {
+        e.push(s - 2.0);
+    }
+    for _ in 0..300 {
+        e.push(s + 2.0);
+    }
+    e.sort_by(f64::total_cmp);
+    let gaussian = run_single(&e, 1.0, 1.0, target, Smearing::Gaussian, 1.0).unwrap();
+    let result = run_single(&e, 1.0, 1.0, target, smearing, 1.0).unwrap();
+    assert_close(result.electron_count, target, 1e-12);
+    // The nearest root is close to s, not the far root near -1.017.
+    assert!((result.chemical_potential - s).abs() < 0.1);
+    assert!((result.chemical_potential + 1.017).abs() > 0.5);
+    assert!((result.chemical_potential - gaussian.chemical_potential).abs() < 0.3);
+}
+
+#[test]
+fn too_few_bands_tolerates_weight_rounding() {
+    let e = [0.0, 0.01, 0.02, 0.03];
+    for nk in 1..=300usize {
+        let weights = vec![1.0 / nk as f64; nk];
+        let slots: Vec<KsBands> = weights
+            .iter()
+            .enumerate()
+            .map(|(k, &weight)| KsBands {
+                k,
+                spin: 0,
+                weight,
+                eigenvalues: &e,
+            })
+            .collect();
+        let error = occupations(&OccupationsInput {
+            slots: &slots,
+            spin_degeneracy: 2.0,
+            electron_count: 8.0,
+            smearing: Smearing::Gaussian,
+            width: 0.5,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, OccupationsError::TooFewBands { .. }),
+            "nk = {nk}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn invalid_inputs_are_typed_errors() {
+    // Non-finite eigenvalues, for fixed and smeared schemes.
+    for smearing in [Smearing::Fixed, Smearing::Gaussian, Smearing::FermiDirac] {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let e = [0.0, 1.0, bad];
+            let slots = [KsBands {
+                k: 0,
+                spin: 0,
+                weight: 1.0,
+                eigenvalues: &e,
+            }];
+            let error = occupations(&OccupationsInput {
+                slots: &slots,
+                spin_degeneracy: 2.0,
+                electron_count: 2.0,
+                smearing,
+                width: 0.5,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(error, OccupationsError::InvalidEigenvalue { .. }),
+                "{smearing:?}, {bad}: {error:?}"
+            );
+        }
+    }
+
+    // Descending eigenvalues are rejected; degenerate levels are allowed.
+    let descending = [1.0, 0.0];
+    let slots = [KsBands {
+        k: 0,
+        spin: 0,
+        weight: 1.0,
+        eigenvalues: &descending,
+    }];
+    let error = occupations(&OccupationsInput {
+        slots: &slots,
+        spin_degeneracy: 1.0,
+        electron_count: 1.0,
+        smearing: Smearing::Gaussian,
+        width: 0.5,
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        OccupationsError::UnsortedEigenvalues { .. }
+    ));
+
+    let degenerate = [0.0, 0.0];
+    let slots = [KsBands {
+        k: 0,
+        spin: 0,
+        weight: 1.0,
+        eigenvalues: &degenerate,
+    }];
+    occupations(&OccupationsInput {
+        slots: &slots,
+        spin_degeneracy: 1.0,
+        electron_count: 1.0,
+        smearing: Smearing::Gaussian,
+        width: 0.5,
+    })
+    .unwrap();
+
+    // A positive-weight slot with no bands is an error; a zero-weight empty
+    // slot is allowed.
+    let empty: [f64; 0] = [];
+    let occupied = [0.0, 1.0];
+    let slots = [KsBands {
+        k: 0,
+        spin: 0,
+        weight: 1.0,
+        eigenvalues: &empty,
+    }];
+    let error = occupations(&OccupationsInput {
+        slots: &slots,
+        spin_degeneracy: 1.0,
+        electron_count: 1.0,
+        smearing: Smearing::Gaussian,
+        width: 0.5,
+    })
+    .unwrap_err();
+    assert!(matches!(error, OccupationsError::EmptySlot { index: 0 }));
+
+    let slots = [
+        KsBands {
+            k: 0,
+            spin: 0,
+            weight: 1.0,
+            eigenvalues: &occupied,
+        },
+        KsBands {
+            k: 1,
+            spin: 0,
+            weight: 0.0,
+            eigenvalues: &empty,
+        },
+    ];
+    occupations(&OccupationsInput {
+        slots: &slots,
+        spin_degeneracy: 1.0,
+        electron_count: 1.0,
+        smearing: Smearing::Gaussian,
+        width: 0.5,
+    })
+    .unwrap();
+}
+
+#[test]
+fn fixed_occupations_warn_on_different_filled_band_counts() {
+    let e0 = [0.0, 0.5, 0.9];
+    let e1 = [0.1, 0.2, 0.25];
+    let slots = [
+        KsBands {
+            k: 0,
+            spin: 0,
+            weight: 0.5,
+            eigenvalues: &e0,
+        },
+        KsBands {
+            k: 1,
+            spin: 0,
+            weight: 0.5,
+            eigenvalues: &e1,
+        },
+    ];
+    let result = occupations(&OccupationsInput {
+        slots: &slots,
+        spin_degeneracy: 2.0,
+        electron_count: 4.0,
+        smearing: Smearing::Fixed,
+        width: 0.0,
+    })
+    .unwrap();
+    assert_eq!(result.f.as_slice(), &[2.0, 0.0, 0.0, 2.0, 2.0, 2.0]);
+    assert!(result.warnings.iter().any(|warning| matches!(
+        warning,
+        Warning::FixedFilledBandsDiffer {
+            spin: 0,
+            k: 1,
+            filled: 3,
+            reference_k: 0,
+            reference_filled: 1,
+        }
+    )));
+}
+
+#[test]
+fn adding_an_empty_band_does_not_change_small_slope_warning() {
+    let smearing = Smearing::MethfesselPaxton;
+    let e = [-2.0, 1.0];
+    // Find a target near the local maximum of N(u), where the slope is small.
+    let n_value = |u: f64| smearing.occupation(-2.0 - u) + smearing.occupation(1.0 - u);
+    let n_derivative = |u: f64| {
+        -(smearing.occupation_derivative(-2.0 - u) + smearing.occupation_derivative(1.0 - u))
+    };
+    let mut lo = -1.0;
+    let mut hi = -0.7;
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if n_derivative(mid) > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let target = n_value(0.5 * (lo + hi));
+    let base = run_single(&e, 1.0, 1.0, target, smearing, 1.0).unwrap();
+    let extended_e = [-2.0, 1.0, 40.0];
+    let extended = run_single(&extended_e, 1.0, 1.0, target, smearing, 1.0).unwrap();
+    assert!(
+        base.warnings
+            .iter()
+            .any(|w| matches!(w, Warning::SmallOrNegativeSlope { .. }))
+    );
+    assert!(
+        extended
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::SmallOrNegativeSlope { .. }))
+    );
+}

@@ -24,10 +24,24 @@
 //!
 //! The factor of the width is included in the high-level entropy term; the
 //! scaling test in the unit tests checks it.
+//!
+//! Provenance: the conventions for Gaussian, Fermi-Dirac and Marzari-Vanderbilt
+//! smearing were checked against SIRIUS `dft/smearing` at commit 035af6f; no
+//! file is copied or ported from SIRIUS. The Methfessel-Paxton pair is from the
+//! published paper (Methfessel & Paxton, PRB 40, 3616 (1989)) and the relation
+//! `g'(x) = -x f'(x)`. No GPL source was read or used.
 
 use std::fmt;
 
 /// Smearing scheme.
+///
+/// ```
+/// use tenro_scf_tools::Smearing;
+///
+/// let scheme = Smearing::Gaussian;
+/// assert!((scheme.occupation(0.0) - 0.5).abs() < 1e-15);
+/// assert!(scheme.entropy(0.0) < 0.0);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Smearing {
     /// Fixed occupations (insulator): occupied levels get the full spin
@@ -58,12 +72,25 @@ const TAIL_BOUND_FERMI_DIRAC: f64 = 32.0;
 const TAIL_BOUND_METHFESSEL_PAXTON: f64 = 8.0;
 const TAIL_BOUND_MARZARI_VANDERBILT: f64 = 8.0;
 
-/// Tolerance of the electron number and of the residual at a root.
+/// Tolerance of the electron number in fixed occupations.
 const N_TOLERANCE: f64 = 1e-12;
+
+/// Multiplier of `f64::EPSILON` used to recognise rounding noise in sums of
+/// k-point weights and band capacities.
+const ROUNDING_FACTOR: f64 = 16.0;
+
+/// A small residual relative to the largest term is re-evaluated in the log
+/// domain so that underflow does not turn it into a zero.
+const NORMAL_SUM_REL_TOL: f64 = 1e-12;
+
+/// Relative residual below which a stationary point is accepted as a tangent
+/// root (a root where two roots merge without a sign change).
+const TANGENT_REL_TOL: f64 = 1e-12;
 
 /// Dimensionless slope below which the selected root is reported as flat.
 /// The slope is `dN/du` with `u = mu/width`; the comparison is relative to
-/// the nominal capacity of the bands.
+/// the total k-point weight times the spin degeneracy (one band's capacity),
+/// so adding empty bands does not change the warning.
 const SMALL_SLOPE_RATIO: f64 = 1e-3;
 
 /// Relative distance to the Gaussian reference below which two roots are
@@ -167,7 +194,7 @@ fn erf_series(x: f64) -> f64 {
     2.0 / SQRT_PI * sum
 }
 
-fn erfc_continued_fraction(x: f64) -> f64 {
+fn erfc_cf_factor(x: f64) -> f64 {
     // Continued fraction for erfc(x), x >= 2:
     // erfc(x) = exp(-x^2)/sqrt(pi) * 1/(x + (1/2)/(x + (1)/(x + (3/2)/(x+...))))
     // Evaluate with modified Lentz.
@@ -192,7 +219,34 @@ fn erfc_continued_fraction(x: f64) -> f64 {
             break;
         }
     }
-    (-x * x).exp() / (SQRT_PI * f)
+    f
+}
+
+fn erfc_continued_fraction(x: f64) -> f64 {
+    (-x * x).exp() / (SQRT_PI * erfc_cf_factor(x))
+}
+
+/// Natural logarithm of `erfc(x)` for `x >= 0`, including the range where
+/// `erfc` itself underflows.
+fn log_erfc_nonneg(x: f64) -> f64 {
+    if x < 2.0 {
+        erfc(x).ln()
+    } else if x > 1e150 {
+        f64::NEG_INFINITY
+    } else {
+        let f = erfc_cf_factor(x);
+        -x * x - (SQRT_PI * f).ln()
+    }
+}
+
+/// Natural logarithm of `erfc(x)` for any finite `x`.
+fn log_erfc_real(x: f64) -> f64 {
+    if x >= 0.0 {
+        log_erfc_nonneg(x)
+    } else {
+        let erfc_pos = erfc(-x);
+        std::f64::consts::LN_2 + (-0.5 * erfc_pos).ln_1p()
+    }
 }
 
 fn fermi_dirac_occupation(x: f64) -> f64 {
@@ -331,6 +385,19 @@ fn occupation_complement(smearing: Smearing, x: f64) -> f64 {
 }
 
 /// Eigenvalues of one k point and one spin channel.
+///
+/// ```
+/// use tenro_scf_tools::KsBands;
+///
+/// let eigenvalues = [-0.5, 0.5];
+/// let slot = KsBands {
+///     k: 0,
+///     spin: 0,
+///     weight: 1.0,
+///     eigenvalues: &eigenvalues,
+/// };
+/// assert_eq!(slot.eigenvalues.len(), 2);
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct KsBands<'a> {
     /// k-point index (reported in warnings).
@@ -344,6 +411,26 @@ pub struct KsBands<'a> {
 }
 
 /// Input of [`occupations`].
+///
+/// ```
+/// use tenro_scf_tools::{KsBands, OccupationsInput, Smearing};
+///
+/// let eigenvalues = [-0.5, 0.5];
+/// let slots = [KsBands {
+///     k: 0,
+///     spin: 0,
+///     weight: 1.0,
+///     eigenvalues: &eigenvalues,
+/// }];
+/// let input = OccupationsInput {
+///     slots: &slots,
+///     spin_degeneracy: 2.0,
+///     electron_count: 1.0,
+///     smearing: Smearing::Gaussian,
+///     width: 0.2,
+/// };
+/// assert_eq!(input.slots.len(), 1);
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct OccupationsInput<'a> {
     /// All `(k, spin)` slots. A spin-polarized calculation passes both spin
@@ -362,6 +449,14 @@ pub struct OccupationsInput<'a> {
 }
 
 /// Occupations `f_nk` of individual levels, including the spin degeneracy.
+///
+/// ```
+/// use tenro_scf_tools::Smearing;
+///
+/// // Values are produced by `occupations`; this shows the accessor shape.
+/// let scheme = Smearing::FermiDirac;
+/// assert!(scheme.occupation(0.0) > 0.0);
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelOccupations(Vec<f64>);
 
@@ -387,6 +482,13 @@ impl std::ops::Deref for LevelOccupations {
 
 /// Integration weights `F_nk = w_k f_nk`, the only occupation array used in
 /// density, band sum and derivatives.
+///
+/// ```
+/// use tenro_scf_tools::Smearing;
+///
+/// let scheme = Smearing::Gaussian;
+/// assert!((scheme.occupation(0.0) - 0.5).abs() < 1e-15);
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct WeightedOccupations(Vec<f64>);
 
@@ -438,6 +540,20 @@ pub enum Warning {
         /// Other chemical potential.
         other: f64,
     },
+    /// With fixed occupations, two k points of the same spin channel have a
+    /// different number of filled bands.
+    FixedFilledBandsDiffer {
+        /// Spin-channel index.
+        spin: usize,
+        /// k-point index of this slot.
+        k: usize,
+        /// Number of filled bands at this k point.
+        filled: usize,
+        /// k-point index of the reference slot of the same spin.
+        reference_k: usize,
+        /// Number of filled bands at the reference k point.
+        reference_filled: usize,
+    },
 }
 
 /// Typed errors of the occupation calculation.
@@ -465,6 +581,35 @@ pub enum OccupationsError {
         index: usize,
         /// Supplied weight.
         weight: f64,
+    },
+    /// A slot with positive weight has no eigenvalues.
+    EmptySlot {
+        /// Index of the offending slot.
+        index: usize,
+    },
+    /// An eigenvalue is NaN or infinite.
+    InvalidEigenvalue {
+        /// k-point index of the slot.
+        k: usize,
+        /// Spin-channel index of the slot.
+        spin: usize,
+        /// Band index inside the slot.
+        band: usize,
+        /// Supplied eigenvalue.
+        value: f64,
+    },
+    /// The eigenvalues of a slot are not in ascending order.
+    UnsortedEigenvalues {
+        /// k-point index of the slot.
+        k: usize,
+        /// Spin-channel index of the slot.
+        spin: usize,
+        /// Band index inside the slot at which the order breaks.
+        band: usize,
+        /// Previous eigenvalue.
+        previous: f64,
+        /// Supplied eigenvalue smaller than `previous`.
+        value: f64,
     },
     /// The electron number equals or exceeds the nominal capacity of the
     /// bands (equals is also an error for smeared schemes because the tail
@@ -518,6 +663,28 @@ impl fmt::Display for OccupationsError {
                 f,
                 "k-point weight of slot {index} must be non-negative and finite, got {weight}"
             ),
+            OccupationsError::EmptySlot { index } => {
+                write!(f, "slot {index} has positive weight but no bands")
+            }
+            OccupationsError::InvalidEigenvalue {
+                k,
+                spin,
+                band,
+                value,
+            } => write!(
+                f,
+                "eigenvalue of band {band} at k {k}, spin {spin} must be finite, got {value}"
+            ),
+            OccupationsError::UnsortedEigenvalues {
+                k,
+                spin,
+                band,
+                previous,
+                value,
+            } => write!(
+                f,
+                "eigenvalues at k {k}, spin {spin} are not ascending: band {band} is {value}, after {previous}"
+            ),
             OccupationsError::TooFewBands {
                 electron_count,
                 capacity,
@@ -550,6 +717,27 @@ impl fmt::Display for OccupationsError {
 impl std::error::Error for OccupationsError {}
 
 /// Result of [`occupations`].
+///
+/// ```
+/// use tenro_scf_tools::{KsBands, OccupationsInput, Smearing, occupations};
+///
+/// let eigenvalues = [-1.0, 1.0];
+/// let slots = [KsBands {
+///     k: 0,
+///     spin: 0,
+///     weight: 1.0,
+///     eigenvalues: &eigenvalues,
+/// }];
+/// let result = occupations(&OccupationsInput {
+///     slots: &slots,
+///     spin_degeneracy: 1.0,
+///     electron_count: 1.0,
+///     smearing: Smearing::Gaussian,
+///     width: 0.5,
+/// })
+/// .unwrap();
+/// assert!((result.electron_count - 1.0).abs() < 1e-12);
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct Occupations {
     /// Chemical potential. For [`Smearing::Fixed`] this is the highest
@@ -578,14 +766,56 @@ pub struct Occupations {
 /// The input eigenvalues are in ascending order. The returned arrays follow
 /// the order of `input.slots` and, inside each slot, the order of the
 /// eigenvalues.
+///
+/// For nonmonotonic smearing (Methfessel-Paxton and Marzari-Vanderbilt) the
+/// root nearest the Gaussian chemical potential is selected. Local extrema of
+/// the derivative that split the branches are searched on a uniform grid of
+/// step `0.05` in `u = mu / width`; extrema narrower than this step can be
+/// missed.
+///
+/// # Errors
+///
+/// Returns a typed [`OccupationsError`] if:
+/// * the spin degeneracy, electron count, width or a k-point weight is invalid;
+/// * a slot with positive weight has no bands, an eigenvalue is not finite, or
+///   the eigenvalues of a slot are not ascending;
+/// * the electron count reaches or exceeds the band capacity (with a rounding
+///   tolerance), or fixed occupations cannot represent it as a weighted sum of
+///   filled levels;
+/// * no chemical potential root exists, two roots are equally near the
+///   Gaussian reference, or the bisection cannot bracket a root.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_scf_tools::{KsBands, OccupationsInput, Smearing, occupations};
+///
+/// let eigenvalues = [-1.0, 1.0];
+/// let slots = [KsBands {
+///     k: 0,
+///     spin: 0,
+///     weight: 1.0,
+///     eigenvalues: &eigenvalues,
+/// }];
+/// let result = occupations(&OccupationsInput {
+///     slots: &slots,
+///     spin_degeneracy: 2.0,
+///     electron_count: 1.0,
+///     smearing: Smearing::FermiDirac,
+///     width: 0.2,
+/// })
+/// .unwrap();
+/// assert!((result.electron_count - 1.0).abs() < 1e-12);
+/// assert!(result.free_energy.is_finite());
+/// ```
 pub fn occupations(input: &OccupationsInput<'_>) -> Result<Occupations, OccupationsError> {
     validate(input)?;
 
-    let total_weight = input
-        .slots
-        .iter()
-        .map(|slot| slot.weight * input.spin_degeneracy)
-        .sum::<f64>();
+    let mut total_weight_sum = CompensatedSum::new();
+    for slot in input.slots {
+        total_weight_sum.add(slot.weight * input.spin_degeneracy);
+    }
+    let total_weight = total_weight_sum.total();
     if total_weight <= 0.0 {
         return Err(OccupationsError::InvalidWeight {
             index: 0,
@@ -597,12 +827,14 @@ pub fn occupations(input: &OccupationsInput<'_>) -> Result<Occupations, Occupati
         return fixed_occupations(input);
     }
 
-    let capacity = input
-        .slots
-        .iter()
-        .map(|slot| slot.weight * input.spin_degeneracy * slot.eigenvalues.len() as f64)
-        .sum::<f64>();
-    if input.electron_count >= capacity {
+    let mut capacity_sum = CompensatedSum::new();
+    for slot in input.slots {
+        capacity_sum.add(slot.weight * input.spin_degeneracy * slot.eigenvalues.len() as f64);
+    }
+    let capacity = capacity_sum.total();
+    let capacity_tolerance =
+        ROUNDING_FACTOR * f64::EPSILON * (capacity.abs() + input.electron_count.abs());
+    if input.electron_count >= capacity - capacity_tolerance {
         return Err(OccupationsError::TooFewBands {
             electron_count: input.electron_count,
             capacity,
@@ -621,14 +853,14 @@ pub fn occupations(input: &OccupationsInput<'_>) -> Result<Occupations, Occupati
         Smearing::Gaussian | Smearing::FermiDirac => {
             let u = find_monotonic_root(&spectrum, input.smearing, None)?;
             let slope = spectrum.derivative_u(input.smearing, u);
-            if slope <= SMALL_SLOPE_RATIO * capacity {
+            if slope <= SMALL_SLOPE_RATIO * total_weight {
                 warnings.push(Warning::SmallOrNegativeSlope { slope });
             }
             u
         }
         Smearing::MethfesselPaxton | Smearing::MarzariVanderbilt => {
             let (u, selection_warnings) =
-                find_nonmonotonic_root(&spectrum, input.smearing, capacity)?;
+                find_nonmonotonic_root(&spectrum, input.smearing, total_weight)?;
             warnings.extend(selection_warnings);
             u
         }
@@ -638,9 +870,9 @@ pub fn occupations(input: &OccupationsInput<'_>) -> Result<Occupations, Occupati
     let mu = spectrum.root_to_mu(u);
     let mut f = Vec::with_capacity(total_levels(input.slots));
     let mut weighted = Vec::with_capacity(total_levels(input.slots));
-    let mut electron_count = 0.0;
-    let mut band_sum = 0.0;
-    let mut entropy_term = 0.0;
+    let mut electron_count = CompensatedSum::new();
+    let mut band_sum = CompensatedSum::new();
+    let mut entropy_term = CompensatedSum::new();
 
     for slot in input.slots {
         for &eps in slot.eigenvalues {
@@ -650,13 +882,16 @@ pub fn occupations(input: &OccupationsInput<'_>) -> Result<Occupations, Occupati
             let f_weighted = slot.weight * f_level;
             f.push(f_level);
             weighted.push(f_weighted);
-            electron_count += f_weighted;
-            band_sum += f_weighted * eps;
-            entropy_term +=
-                slot.weight * input.spin_degeneracy * input.width * input.smearing.entropy(x);
+            electron_count.add(f_weighted);
+            band_sum.add(f_weighted * eps);
+            entropy_term
+                .add(slot.weight * input.spin_degeneracy * input.width * input.smearing.entropy(x));
         }
     }
 
+    let electron_count = electron_count.total();
+    let band_sum = band_sum.total();
+    let entropy_term = entropy_term.total();
     let free_energy = band_sum + entropy_term;
 
     if let Some(bound) = input.smearing.tail_bound() {
@@ -711,6 +946,32 @@ fn validate(input: &OccupationsInput<'_>) -> Result<(), OccupationsError> {
                 index,
                 weight: slot.weight,
             });
+        }
+        if slot.weight > 0.0 && slot.eigenvalues.is_empty() {
+            return Err(OccupationsError::EmptySlot { index });
+        }
+        let mut previous = None;
+        for (band, &value) in slot.eigenvalues.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(OccupationsError::InvalidEigenvalue {
+                    k: slot.k,
+                    spin: slot.spin,
+                    band,
+                    value,
+                });
+            }
+            if let Some(previous) = previous
+                && value < previous
+            {
+                return Err(OccupationsError::UnsortedEigenvalues {
+                    k: slot.k,
+                    spin: slot.spin,
+                    band,
+                    previous,
+                    value,
+                });
+            }
+            previous = Some(value);
         }
     }
     Ok(())
@@ -769,22 +1030,28 @@ fn fixed_occupations(input: &OccupationsInput<'_>) -> Result<Occupations, Occupa
 
     let mut f = Vec::with_capacity(total);
     let mut weighted = Vec::with_capacity(total);
-    let mut electron_count = 0.0;
-    let mut band_sum = 0.0;
+    let mut electron_count = CompensatedSum::new();
+    let mut band_sum = CompensatedSum::new();
     let mut highest_occupied = f64::NEG_INFINITY;
     let mut lowest_unoccupied = f64::INFINITY;
     let mut flat_index = 0;
+    let mut filled_per_spin: Vec<(usize, usize, usize)> = Vec::new();
+    let mut warnings = Vec::new();
 
     for slot in input.slots {
         let has_weight = slot.weight > 0.0;
+        let mut filled = 0usize;
         for &eps in slot.eigenvalues {
             let occupied = selected[flat_index];
+            if has_weight && occupied {
+                filled += 1;
+            }
             let f_level = if occupied { input.spin_degeneracy } else { 0.0 };
             let f_weighted = slot.weight * f_level;
             f.push(f_level);
             weighted.push(f_weighted);
-            electron_count += f_weighted;
-            band_sum += f_weighted * eps;
+            electron_count.add(f_weighted);
+            band_sum.add(f_weighted * eps);
             if has_weight {
                 if occupied {
                     highest_occupied = highest_occupied.max(eps);
@@ -794,8 +1061,28 @@ fn fixed_occupations(input: &OccupationsInput<'_>) -> Result<Occupations, Occupa
             }
             flat_index += 1;
         }
+        if has_weight {
+            if let Some(&(_, reference_k, reference_filled)) = filled_per_spin
+                .iter()
+                .find(|&&(spin, _, _)| spin == slot.spin)
+            {
+                if reference_filled != filled {
+                    warnings.push(Warning::FixedFilledBandsDiffer {
+                        spin: slot.spin,
+                        k: slot.k,
+                        filled,
+                        reference_k,
+                        reference_filled,
+                    });
+                }
+            } else {
+                filled_per_spin.push((slot.spin, slot.k, filled));
+            }
+        }
     }
 
+    let electron_count = electron_count.total();
+    let band_sum = band_sum.total();
     if (electron_count - input.electron_count).abs() > N_TOLERANCE {
         return Err(OccupationsError::FixedOccupationsIncompatible {
             electron_count: input.electron_count,
@@ -822,8 +1109,189 @@ fn fixed_occupations(input: &OccupationsInput<'_>) -> Result<Occupations, Occupa
         entropy_term: 0.0,
         free_energy: band_sum,
         gap,
-        warnings: Vec::new(),
+        warnings,
     })
+}
+
+#[derive(Clone, Copy)]
+struct CompensatedSum {
+    sum: f64,
+    compensation: f64,
+}
+
+impl CompensatedSum {
+    fn new() -> Self {
+        Self {
+            sum: 0.0,
+            compensation: 0.0,
+        }
+    }
+
+    fn add(&mut self, value: f64) {
+        let t = self.sum + value;
+        if self.sum.abs() >= value.abs() {
+            self.compensation += (self.sum - t) + value;
+        } else {
+            self.compensation += (value - t) + self.sum;
+        }
+        self.sum = t;
+    }
+
+    fn total(&self) -> f64 {
+        self.sum + self.compensation
+    }
+}
+
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    if a >= b {
+        a + (b - a).exp().ln_1p()
+    } else {
+        b + (a - b).exp().ln_1p()
+    }
+}
+
+/// `log(exp(a) - exp(b))` for `a > b`, or `None` if `a == b`.
+fn log_sub_exp(a: f64, b: f64) -> Option<f64> {
+    if a < b {
+        return log_sub_exp(b, a);
+    }
+    if a == b {
+        return None;
+    }
+    let d = b - a;
+    if d < -745.0 {
+        return Some(a);
+    }
+    let m = d.exp_m1();
+    if m == 0.0 || m == -1.0 {
+        return None;
+    }
+    Some(a + (-m).ln())
+}
+
+fn signed_log_sub(log_a: f64, log_b: f64) -> Option<(i8, f64)> {
+    if log_a == log_b {
+        return None;
+    }
+    if log_a > log_b {
+        log_sub_exp(log_a, log_b).map(|log_mag| (1, log_mag))
+    } else {
+        log_sub_exp(log_b, log_a).map(|log_mag| (-1, log_mag))
+    }
+}
+
+/// Logarithm of the Methfessel-Paxton tail for `a >= 26`, where `erfc(a)`
+/// itself underflows.
+fn mp_log_tail_asymptotic(a: f64) -> f64 {
+    if a > 1e150 {
+        return f64::NEG_INFINITY;
+    }
+    let a2 = a * a;
+    let inv_2a2 = 0.5 / a2;
+    let mut term = 1.0;
+    let mut series = 1.0;
+    for k in 1..=12 {
+        term *= -(2.0 * k as f64 - 1.0) * inv_2a2;
+        series += term;
+        if term.abs() <= 1e-18 {
+            break;
+        }
+    }
+    let factor = a - series / a;
+    -a2 - (2.0 * SQRT_PI).ln() + factor.ln()
+}
+
+/// Signed logarithm of one level's contribution to `N - capacity_below`:
+/// `-w (1 - f)` for a level below `mu` (`x < 0`) and `+w f` for a level
+/// above `mu`. The weight is added by the caller.
+fn tail_log_magnitude(smearing: Smearing, x: f64) -> Option<(i8, f64)> {
+    let a = x.abs();
+    match smearing {
+        Smearing::Fixed => None,
+        Smearing::Gaussian => {
+            let sign = if x < 0.0 { -1 } else { 1 };
+            let log_mag = 0.5_f64.ln() + log_erfc_nonneg(a);
+            Some((sign, log_mag))
+        }
+        Smearing::FermiDirac => {
+            let sign = if x < 0.0 { -1 } else { 1 };
+            let log_mag = -(a + (-a).exp().ln_1p());
+            Some((sign, log_mag))
+        }
+        Smearing::MethfesselPaxton => {
+            let (tail_sign, log_mag) = if a >= 26.0 {
+                (-1, mp_log_tail_asymptotic(a))
+            } else {
+                let x2 = a * a;
+                let tail = 0.5 * erfc(a) - a * (-x2).exp() / (2.0 * SQRT_PI);
+                if tail == 0.0 {
+                    return None;
+                }
+                (if tail > 0.0 { 1 } else { -1 }, tail.abs().ln())
+            };
+            let sign = if x < 0.0 { -tail_sign } else { tail_sign };
+            Some((sign, log_mag))
+        }
+        Smearing::MarzariVanderbilt => {
+            if x >= 0.0 {
+                let u = x + INV_SQRT_2;
+                let log_first = 0.5_f64.ln() + log_erfc_nonneg(u);
+                let log_second = if u > 1e150 {
+                    f64::NEG_INFINITY
+                } else {
+                    -u * u - SQRT_2PI.ln()
+                };
+                Some((1, log_add_exp(log_first, log_second)))
+            } else {
+                let a = -x;
+                let y = a - INV_SQRT_2;
+                let log_first = 0.5_f64.ln() + log_erfc_real(y);
+                let log_second = if y.abs() > 1e150 {
+                    f64::NEG_INFINITY
+                } else {
+                    -y * y - SQRT_2PI.ln()
+                };
+                let (comp_sign, log_mag) = signed_log_sub(log_first, log_second)?;
+                Some((-comp_sign, log_mag))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResidualSign {
+    Negative,
+    Zero,
+    Positive,
+}
+
+impl ResidualSign {
+    fn from_value(value: f64) -> Self {
+        if value > 0.0 {
+            Self::Positive
+        } else if value < 0.0 {
+            Self::Negative
+        } else {
+            Self::Zero
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Residual {
+    /// Compensated residual with a baseline within rounding set to zero.
+    value: f64,
+    /// Magnitude of the terms that entered `value`, for a relative tolerance.
+    scale: f64,
+    /// Robust sign; uses the log-domain comparison when `value` underflows or
+    /// cancels.
+    sign: ResidualSign,
 }
 
 struct Spectrum<'a> {
@@ -832,23 +1300,53 @@ struct Spectrum<'a> {
     width: f64,
     inv_width: f64,
     target: f64,
-    origin: f64,
+    origin_energy: f64,
 }
 
 impl<'a> Spectrum<'a> {
     fn new(slots: &'a [KsBands<'a>], spin_degeneracy: f64, width: f64, target: f64) -> Self {
         let inv_width = 1.0 / width;
-        let mut origin = f64::INFINITY;
+        let mut weighted_energy = CompensatedSum::new();
+        let mut total_weight = CompensatedSum::new();
+        let mut fallback_origin = f64::INFINITY;
         for slot in slots {
             if slot.weight == 0.0 {
                 continue;
             }
-            if let Some(&first) = slot.eigenvalues.first() {
-                origin = origin.min(first * inv_width);
+            let level_weight = slot.weight * spin_degeneracy;
+            for &eps in slot.eigenvalues {
+                weighted_energy.add(level_weight * eps);
+                total_weight.add(level_weight);
+                fallback_origin = fallback_origin.min(eps);
             }
         }
-        if !origin.is_finite() {
-            origin = 0.0;
+        let mean_energy = weighted_energy.total() / total_weight.total();
+        let mean_energy = if mean_energy.is_finite() {
+            mean_energy
+        } else if fallback_origin.is_finite() {
+            fallback_origin
+        } else {
+            0.0
+        };
+        // Use an actual level near the weighted mean as the origin so that
+        // reduced energies of the states near mu do not lose digits to a far
+        // semicore level.
+        let mut origin_energy = fallback_origin;
+        let mut best_distance = f64::INFINITY;
+        for slot in slots {
+            if slot.weight == 0.0 {
+                continue;
+            }
+            for &eps in slot.eigenvalues {
+                let distance = (eps - mean_energy).abs();
+                if distance < best_distance {
+                    best_distance = distance;
+                    origin_energy = eps;
+                }
+            }
+        }
+        if !origin_energy.is_finite() {
+            origin_energy = 0.0;
         }
         Self {
             slots,
@@ -856,21 +1354,23 @@ impl<'a> Spectrum<'a> {
             width,
             inv_width,
             target,
-            origin,
+            origin_energy,
         }
     }
 
     fn reduced_energy(&self, eps: f64) -> f64 {
-        eps * self.inv_width - self.origin
+        (eps - self.origin_energy) * self.inv_width
     }
 
     fn root_to_mu(&self, u: f64) -> f64 {
-        (self.origin + u) * self.width
+        self.origin_energy + u * self.width
     }
 
-    fn residual_u(&self, smearing: Smearing, u: f64) -> f64 {
-        let mut sum = 0.0;
-        let mut capacity_below = 0.0;
+    fn residual(&self, smearing: Smearing, u: f64) -> Residual {
+        let mut capacity_below = CompensatedSum::new();
+        let mut terms = CompensatedSum::new();
+        let mut sum_abs = 0.0;
+        let mut max_abs = 0.0;
         for slot in self.slots {
             let weight = slot.weight * self.spin_degeneracy;
             if weight == 0.0 {
@@ -878,19 +1378,74 @@ impl<'a> Spectrum<'a> {
             }
             for &eps in slot.eigenvalues {
                 let x = self.reduced_energy(eps) - u;
-                if x < 0.0 {
-                    capacity_below += weight;
-                    sum -= weight * occupation_complement(smearing, x);
+                let term = if x < 0.0 {
+                    capacity_below.add(weight);
+                    -weight * occupation_complement(smearing, x)
                 } else {
-                    sum += weight * smearing.occupation(x);
+                    weight * smearing.occupation(x)
+                };
+                terms.add(term);
+                let abs = term.abs();
+                sum_abs += abs;
+                if abs > max_abs {
+                    max_abs = abs;
                 }
             }
         }
-        (capacity_below - self.target) + sum
+        let capacity_below = capacity_below.total();
+        let baseline = capacity_below - self.target;
+        let baseline_tolerance =
+            ROUNDING_FACTOR * f64::EPSILON * (capacity_below.abs() + self.target.abs());
+        let baseline_zeroed = baseline.abs() <= baseline_tolerance;
+        let baseline_used = if baseline_zeroed { 0.0 } else { baseline };
+        let value = baseline_used + terms.total();
+        let scale = baseline_used.abs() + sum_abs;
+        let sign =
+            if baseline_zeroed && (max_abs == 0.0 || value.abs() <= NORMAL_SUM_REL_TOL * max_abs) {
+                self.log_residual_sign(smearing, u)
+            } else {
+                ResidualSign::from_value(value)
+            };
+        Residual { value, scale, sign }
+    }
+
+    fn log_residual_sign(&self, smearing: Smearing, u: f64) -> ResidualSign {
+        let mut log_positive = f64::NEG_INFINITY;
+        let mut log_negative = f64::NEG_INFINITY;
+        for slot in self.slots {
+            let weight = slot.weight * self.spin_degeneracy;
+            if weight == 0.0 {
+                continue;
+            }
+            let log_weight = weight.ln();
+            for &eps in slot.eigenvalues {
+                let x = self.reduced_energy(eps) - u;
+                let Some((sign, log_mag)) = tail_log_magnitude(smearing, x) else {
+                    continue;
+                };
+                let term_log = log_weight + log_mag;
+                if sign > 0 {
+                    log_positive = log_add_exp(log_positive, term_log);
+                } else {
+                    log_negative = log_add_exp(log_negative, term_log);
+                }
+            }
+        }
+        if log_positive > log_negative {
+            ResidualSign::Positive
+        } else if log_negative > log_positive {
+            ResidualSign::Negative
+        } else {
+            ResidualSign::Zero
+        }
+    }
+
+    fn residual_sign(&self, smearing: Smearing, u: f64) -> ResidualSign {
+        self.residual(smearing, u).sign
     }
 
     fn derivative_u(&self, smearing: Smearing, u: f64) -> f64 {
-        let mut sum = 0.0;
+        let mut sum = CompensatedSum::new();
         for slot in self.slots {
             let weight = slot.weight * self.spin_degeneracy;
             if weight == 0.0 {
@@ -898,10 +1453,10 @@ impl<'a> Spectrum<'a> {
             }
             for &eps in slot.eigenvalues {
                 let x = self.reduced_energy(eps) - u;
-                sum -= weight * smearing.occupation_derivative(x);
+                sum.add(-weight * smearing.occupation_derivative(x));
             }
         }
-        sum
+        sum.total()
     }
 
     fn reduced_range(&self) -> (f64, f64) {
@@ -941,22 +1496,22 @@ fn find_monotonic_root(
             electron_count: spectrum.target,
         });
     }
-    let mut flo = spectrum.residual_u(smearing, lo);
-    let mut fhi = spectrum.residual_u(smearing, hi);
+    let mut slo = spectrum.residual_sign(smearing, lo);
+    let mut shi = spectrum.residual_sign(smearing, hi);
     let mut span = (hi - lo).abs().max(1.0);
     let mut ok = false;
     for _ in 0..100 {
-        if flo <= 0.0 && fhi >= 0.0 {
+        if slo != ResidualSign::Positive && shi != ResidualSign::Negative {
             ok = true;
             break;
         }
-        if flo > 0.0 {
+        if slo == ResidualSign::Positive {
             lo -= span;
-            flo = spectrum.residual_u(smearing, lo);
+            slo = spectrum.residual_sign(smearing, lo);
         }
-        if fhi < 0.0 {
+        if shi == ResidualSign::Negative {
             hi += span;
-            fhi = spectrum.residual_u(smearing, hi);
+            shi = spectrum.residual_sign(smearing, hi);
         }
         span *= 2.0;
         if !lo.is_finite() || !hi.is_finite() {
@@ -968,7 +1523,7 @@ fn find_monotonic_root(
             electron_count: spectrum.target,
         });
     }
-    bisect_residual(spectrum, smearing, lo, hi, flo, fhi)
+    Ok(bisect_residual(spectrum, smearing, lo, hi, slo, shi))
 }
 
 fn bisect_residual(
@@ -976,52 +1531,51 @@ fn bisect_residual(
     smearing: Smearing,
     mut lo: f64,
     mut hi: f64,
-    mut flo: f64,
-    fhi: f64,
-) -> Result<f64, OccupationsError> {
-    if flo == 0.0 {
-        return Ok(lo);
+    mut slo: ResidualSign,
+    shi: ResidualSign,
+) -> f64 {
+    if slo == ResidualSign::Zero {
+        return lo;
     }
-    if fhi == 0.0 {
-        return Ok(hi);
+    if shi == ResidualSign::Zero {
+        return hi;
     }
-    let mut mid = 0.5 * (lo + hi);
     for _ in 0..200 {
-        mid = 0.5 * (lo + hi);
+        let mid = 0.5 * (lo + hi);
         if mid == lo || mid == hi {
-            break;
+            // The bracket has collapsed to adjacent floats; this is the best
+            // representable root. Do not reject it with an absolute residual
+            // test (a steep metal cannot reach 1e-12 in floating point).
+            return mid;
         }
-        let fm = spectrum.residual_u(smearing, mid);
-        if fm == 0.0 {
-            return Ok(mid);
+        let sm = spectrum.residual_sign(smearing, mid);
+        if sm == ResidualSign::Zero {
+            return mid;
         }
-        if (flo < 0.0) == (fm < 0.0) {
+        if sm == slo {
             lo = mid;
-            flo = fm;
+            slo = sm;
         } else {
             hi = mid;
         }
     }
-    if spectrum.residual_u(smearing, mid).abs() <= N_TOLERANCE {
-        Ok(mid)
-    } else {
-        Err(OccupationsError::NotConverged {
-            electron_count: spectrum.target,
-        })
-    }
+    0.5 * (lo + hi)
 }
 
 fn find_nonmonotonic_root(
     spectrum: &Spectrum<'_>,
     smearing: Smearing,
-    capacity: f64,
+    total_weight: f64,
 ) -> Result<(f64, Vec<Warning>), OccupationsError> {
     let u_gaussian = find_monotonic_root(spectrum, Smearing::Gaussian, None)?;
+    let (min_e, max_e) = spectrum.reduced_range();
     let mut radius = 12.0;
     let mut roots = Vec::new();
-    for _ in 0..3 {
-        roots = collect_roots(spectrum, smearing, u_gaussian - radius, u_gaussian + radius);
-        if !roots.is_empty() {
+    for _ in 0..16 {
+        let a = (u_gaussian - radius).max(min_e - 1.0);
+        let b = (u_gaussian + radius).min(max_e + 1.0);
+        roots = collect_roots(spectrum, smearing, a, b);
+        if !roots.is_empty() || (a <= min_e - 1.0 && b >= max_e + 1.0) {
             break;
         }
         radius *= 2.0;
@@ -1058,20 +1612,32 @@ fn find_nonmonotonic_root(
     }
 
     let slope = spectrum.derivative_u(smearing, best_root);
-    if slope <= SMALL_SLOPE_RATIO * capacity {
+    if slope <= SMALL_SLOPE_RATIO * total_weight {
         warnings.push(Warning::SmallOrNegativeSlope { slope });
     }
 
     Ok((best_root, warnings))
 }
 
+/// Collect the roots of `N(u) = target` in `[a, b]`.
+///
+/// The derivative extrema that split the nonmonotonic branches are located on
+/// a uniform grid with step `0.05` in `u = mu / width`; a sign change of the
+/// derivative between grid points is refined by bisection. Very narrow
+/// extrema (less than the grid step) can therefore be missed; this is the
+/// documented limitation of the nonmonotonic root selection.
 fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) -> Vec<f64> {
     const GRID_STEP: f64 = 0.05;
     let steps = (((b - a) / GRID_STEP).ceil() as usize).max(1);
     let mut extrema = Vec::new();
 
-    let mut prev_u = a;
-    let mut prev_d = spectrum.derivative_u(smearing, prev_u);
+    let first_u = a;
+    let first_d = spectrum.derivative_u(smearing, first_u);
+    let mut last_nonzero = if first_d != 0.0 {
+        Some((first_u, first_d))
+    } else {
+        None
+    };
     for i in 1..=steps {
         let u = if i == steps {
             b
@@ -1079,15 +1645,17 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
             a + (b - a) * (i as f64) / (steps as f64)
         };
         let d = spectrum.derivative_u(smearing, u);
-        if prev_d == 0.0 {
-            extrema.push(prev_u);
-        } else if (prev_d < 0.0) != (d < 0.0) && d != 0.0 {
-            extrema.push(bisect_derivative(spectrum, smearing, prev_u, u, prev_d, d));
-        } else if d == 0.0 {
-            extrema.push(u);
+        if d == 0.0 {
+            continue;
         }
-        prev_u = u;
-        prev_d = d;
+        if let Some((previous_u, previous_d)) = last_nonzero
+            && (previous_d < 0.0) != (d < 0.0)
+        {
+            extrema.push(bisect_derivative(
+                spectrum, smearing, previous_u, u, previous_d, d,
+            ));
+        }
+        last_nonzero = Some((u, d));
     }
 
     extrema.sort_by(f64::total_cmp);
@@ -1105,28 +1673,40 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
     }
     breakpoints.push(b);
 
-    let values: Vec<f64> = breakpoints
+    let residuals: Vec<Residual> = breakpoints
         .iter()
-        .map(|&u| spectrum.residual_u(smearing, u))
+        .map(|&u| spectrum.residual(smearing, u))
         .collect();
 
     let mut roots = Vec::new();
     for (index, &u) in breakpoints.iter().enumerate() {
-        if values[index].abs() <= N_TOLERANCE {
+        if residuals[index].sign == ResidualSign::Zero {
             roots.push(u);
         }
     }
     for i in 0..breakpoints.len().saturating_sub(1) {
-        let u0 = breakpoints[i];
-        let u1 = breakpoints[i + 1];
-        let f0 = values[i];
-        let f1 = values[i + 1];
-        if f0 != 0.0
-            && f1 != 0.0
-            && (f0 < 0.0) != (f1 < 0.0)
-            && let Ok(root) = bisect_residual(spectrum, smearing, u0, u1, f0, f1)
+        let s0 = residuals[i].sign;
+        let s1 = residuals[i + 1].sign;
+        if s0 != ResidualSign::Zero && s1 != ResidualSign::Zero && s0 != s1 {
+            roots.push(bisect_residual(
+                spectrum,
+                smearing,
+                breakpoints[i],
+                breakpoints[i + 1],
+                s0,
+                s1,
+            ));
+        }
+    }
+    // A tangent root (two roots merging without a sign change) sits at an
+    // extremum whose residual vanishes relative to its terms.
+    for index in 1..breakpoints.len().saturating_sub(1) {
+        let residual = residuals[index];
+        if residual.sign != ResidualSign::Zero
+            && residual.scale > 0.0
+            && residual.value.abs() <= TANGENT_REL_TOL * residual.scale
         {
-            roots.push(root);
+            roots.push(breakpoints[index]);
         }
     }
 
@@ -1177,74 +1757,4 @@ fn bisect_derivative(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gaussian_root_independent_of_bracket() {
-        let eigenvalues = [0.0, 40.0];
-        let slots = [KsBands {
-            k: 0,
-            spin: 0,
-            weight: 1.0,
-            eigenvalues: &eigenvalues,
-        }];
-        let spectrum = Spectrum::new(&slots, 1.0, 1.0, 1.0);
-        let from_none = find_monotonic_root(&spectrum, Smearing::Gaussian, None).unwrap();
-        let from_left =
-            find_monotonic_root(&spectrum, Smearing::Gaussian, Some((-100.0, 0.0))).unwrap();
-        let from_right =
-            find_monotonic_root(&spectrum, Smearing::Gaussian, Some((0.0, 100.0))).unwrap();
-        for root in [from_none, from_left, from_right] {
-            assert!((root - 20.0).abs() <= 1e-9, "root {root}");
-        }
-    }
-
-    #[test]
-    fn gaussian_root_independent_of_energy_origin() {
-        let eigenvalues = [0.0, 40.0];
-        let shifted = [1.0e6, 1.0e6 + 40.0];
-        let slots = [KsBands {
-            k: 0,
-            spin: 0,
-            weight: 1.0,
-            eigenvalues: &eigenvalues,
-        }];
-        let shifted_slots = [KsBands {
-            k: 0,
-            spin: 0,
-            weight: 1.0,
-            eigenvalues: &shifted,
-        }];
-        let base = Spectrum::new(&slots, 1.0, 1.0, 1.0);
-        let shifted = Spectrum::new(&shifted_slots, 1.0, 1.0, 1.0);
-        let root = find_monotonic_root(&base, Smearing::Gaussian, None).unwrap();
-        let shifted_root = find_monotonic_root(&shifted, Smearing::Gaussian, None).unwrap();
-        assert!((base.root_to_mu(root) - 20.0).abs() <= 1e-9);
-        assert!((shifted.root_to_mu(shifted_root) - (1.0e6 + 20.0)).abs() <= 1e-6);
-    }
-
-    #[test]
-    fn erfc_accuracy() {
-        let cases = [
-            (-2.0, 1.995_322_265_018_952_8),
-            (-1.0, 1.842_700_792_949_715),
-            (-0.5, 1.520_499_877_813_046_5),
-            (0.0, 1.0),
-            (0.5, 0.479_500_122_186_953_5),
-            (1.0, 0.157_299_207_050_285_13),
-            (1.5, 0.033_894_853_524_689_274),
-            (2.0, 0.004_677_734_981_047_265),
-            (3.0, 2.209_049_699_858_543_8e-5),
-            (5.0, 1.537_459_794_428_035_1e-12),
-            (10.0, 2.088_487_583_762_545e-45),
-        ];
-        for (x, expected) in cases {
-            let actual = erfc(x);
-            assert!(
-                (actual - expected).abs() <= 1e-13 * expected.abs().max(1e-300),
-                "erfc({x}) = {actual:e}, expected {expected:e}"
-            );
-        }
-    }
-}
+mod tests;

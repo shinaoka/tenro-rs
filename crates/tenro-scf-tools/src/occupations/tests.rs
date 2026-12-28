@@ -1,0 +1,69 @@
+use super::*;
+
+#[test]
+fn gaussian_root_independent_of_bracket() {
+    let eigenvalues = [0.0, 40.0];
+    let slots = [KsBands {
+        k: 0,
+        spin: 0,
+        weight: 1.0,
+        eigenvalues: &eigenvalues,
+    }];
+    let spectrum = Spectrum::new(&slots, 1.0, 1.0, 1.0);
+    let from_none = find_monotonic_root(&spectrum, Smearing::Gaussian, None).unwrap();
+    let from_left =
+        find_monotonic_root(&spectrum, Smearing::Gaussian, Some((-100.0, 0.0))).unwrap();
+    let from_right =
+        find_monotonic_root(&spectrum, Smearing::Gaussian, Some((0.0, 100.0))).unwrap();
+    for root in [from_none, from_left, from_right] {
+        assert!((root - 20.0).abs() <= 1e-9, "root {root}");
+    }
+}
+
+#[test]
+fn gaussian_root_independent_of_energy_origin() {
+    let eigenvalues = [0.0, 40.0];
+    let shifted = [1.0e6, 1.0e6 + 40.0];
+    let slots = [KsBands {
+        k: 0,
+        spin: 0,
+        weight: 1.0,
+        eigenvalues: &eigenvalues,
+    }];
+    let shifted_slots = [KsBands {
+        k: 0,
+        spin: 0,
+        weight: 1.0,
+        eigenvalues: &shifted,
+    }];
+    let base = Spectrum::new(&slots, 1.0, 1.0, 1.0);
+    let shifted = Spectrum::new(&shifted_slots, 1.0, 1.0, 1.0);
+    let root = find_monotonic_root(&base, Smearing::Gaussian, None).unwrap();
+    let shifted_root = find_monotonic_root(&shifted, Smearing::Gaussian, None).unwrap();
+    assert!((base.root_to_mu(root) - 20.0).abs() <= 1e-9);
+    assert!((shifted.root_to_mu(shifted_root) - (1.0e6 + 20.0)).abs() <= 1e-6);
+}
+
+#[test]
+fn erfc_accuracy() {
+    let cases = [
+        (-2.0, 1.995_322_265_018_952_8),
+        (-1.0, 1.842_700_792_949_715),
+        (-0.5, 1.520_499_877_813_046_5),
+        (0.0, 1.0),
+        (0.5, 0.479_500_122_186_953_5),
+        (1.0, 0.157_299_207_050_285_13),
+        (1.5, 0.033_894_853_524_689_274),
+        (2.0, 0.004_677_734_981_047_265),
+        (3.0, 2.209_049_699_858_543_8e-5),
+        (5.0, 1.537_459_794_428_035_1e-12),
+        (10.0, 2.088_487_583_762_545e-45),
+    ];
+    for (x, expected) in cases {
+        let actual = erfc(x);
+        assert!(
+            (actual - expected).abs() <= 1e-13 * expected.abs().max(1e-300),
+            "erfc({x}) = {actual:e}, expected {expected:e}"
+        );
+    }
+}
