@@ -1,5 +1,6 @@
 //! Dataset readers, radial grids and integrals, harmonics, and transforms.
 
+pub mod dataset;
 pub mod gaunt;
 pub mod harmonics;
 pub mod lebedev;

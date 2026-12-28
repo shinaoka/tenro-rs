@@ -1,0 +1,25 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  datasets:
+    runs-on: ubuntu-latest
+    env:
+      TENRO_DATASET_CACHE: ${{ github.workspace }}/../tenro-datasets
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 scripts/fetch-datasets.py --check
+      - run: python3 scripts/fetch-datasets.py
+      - run: cargo test --workspace --all-targets --profile ci --locked
+      - run: cargo test --workspace --doc --profile ci --locked

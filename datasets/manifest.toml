@@ -1,0 +1,462 @@
+# Dataset manifest for tests and reference calculations.
+# Files are fetched by scripts/fetch-datasets.py; none are committed.
+version = 1
+
+[[dataset]]
+id = "si-paw-pbe"
+element = "Si"
+kind = "paw"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "Si.pbe-n-kjpaw_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pbe-n-kjpaw_psl.1.0.0.UPF"
+sha256 = "8f630aadb55097e3b456a4a7c49b0aabafb5c4b8ef586ff15fe247f98361d39e"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "si-us-pbe"
+element = "Si"
+kind = "ultrasoft"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "Si.pbe-n-rrkjus_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pbe-n-rrkjus_psl.1.0.0.UPF"
+sha256 = "669fb75395a9d26973b0ea1ce8223bbcb30d3396c5d48bf5e794d1243c52375a"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "si-nc-pbe"
+element = "Si"
+kind = "norm-conserving"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "Si_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Si_ONCV_PBE-1.2.upf"
+sha256 = "73d21061e1050ef8134ba50a20e61b9d0bcef98d0a9e0a110bbd076e47282eee"
+license = "CC BY-SA 4.0"
+source = "SG15 ONCV 1.2"
+
+[[dataset]]
+id = "o-paw-pbe"
+element = "O"
+kind = "paw"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "O.pbe-n-kjpaw_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/O.pbe-n-kjpaw_psl.1.0.0.UPF"
+sha256 = "6d4f573d1f5d8fab1d334ed76fefbac21fdbb2c406af7f85ab8c6aab0e84ccc0"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "o-us-pbe"
+element = "O"
+kind = "ultrasoft"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "O.pbe-n-rrkjus_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/O.pbe-n-rrkjus_psl.1.0.0.UPF"
+sha256 = "39cf0077e3ee34edce47746270394a8265ed70d92d73bc97cc1e20401657f8f6"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "o-nc-pbe"
+element = "O"
+kind = "norm-conserving"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "O_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/O_ONCV_PBE-1.2.upf"
+sha256 = "bf397a93a4ffafcf86a08fe73d38b2e0c15e83716fdd5e74ede5439dd7328d1f"
+license = "CC BY-SA 4.0"
+source = "SG15 ONCV 1.2"
+
+[[dataset]]
+id = "al-paw-pbe"
+element = "Al"
+kind = "paw"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "Al.pbe-n-kjpaw_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Al.pbe-n-kjpaw_psl.1.0.0.UPF"
+sha256 = "450c947cbbf30c33a5a77685bbe9a270947816f8a93837c02c749d0ee4e3ab4a"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "al-us-pbe"
+element = "Al"
+kind = "ultrasoft"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "Al.pbe-n-rrkjus_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Al.pbe-n-rrkjus_psl.1.0.0.UPF"
+sha256 = "cc4f5dc6afe09c8f482dc7645e6e7cca546a55f8d907c71c825c62bf85a38d3e"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "al-nc-pbe"
+element = "Al"
+kind = "norm-conserving"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "Al_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Al_ONCV_PBE-1.2.upf"
+sha256 = "910b34816f7b34c3be772ab3c61b03aa569b45cbff9f73ef21269e70a19fa3bc"
+license = "CC BY-SA 4.0"
+source = "SG15 ONCV 1.2"
+
+[[dataset]]
+id = "fe-paw-pbe"
+element = "Fe"
+kind = "paw"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "Fe.pbe-spn-kjpaw_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Fe.pbe-spn-kjpaw_psl.1.0.0.UPF"
+sha256 = "a8c4ca198bc91c217b6b05670605b6d0c7865e8d36eb0d2154e9c33ba58e279a"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "fe-us-pbe"
+element = "Fe"
+kind = "ultrasoft"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "Fe.pbe-spn-rrkjus_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Fe.pbe-spn-rrkjus_psl.1.0.0.UPF"
+sha256 = "32627f8c99bc4b2884f289ac6fba4a539e7672fa3514787ef52dd9b93bfa6cb4"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "fe-nc-pbe"
+element = "Fe"
+kind = "norm-conserving"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "Fe_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Fe_ONCV_PBE-1.2.upf"
+sha256 = "0f83c0be7f24a0b09323c0f0329438f2b824dd15d48dd4a8201cad405cf9e886"
+license = "CC BY-SA 4.0"
+source = "SG15 ONCV 1.2"
+
+[[dataset]]
+id = "ti-paw-pbe"
+element = "Ti"
+kind = "paw"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "Ti.pbe-spn-kjpaw_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Ti.pbe-spn-kjpaw_psl.1.0.0.UPF"
+sha256 = "6f97c81d27b063715dac8214c3d983608c1cc1a2d7f9a4b00eea25c67d1ffd7e"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "ti-us-pbe"
+element = "Ti"
+kind = "ultrasoft"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "Ti.pbe-spn-rrkjus_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Ti.pbe-spn-rrkjus_psl.1.0.0.UPF"
+sha256 = "1f721f8a2a3b14bf0dd089d9b3e0a6db8cd3b1bb8c1b64c032456edf06826890"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "ti-nc-pbe"
+element = "Ti"
+kind = "norm-conserving"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "Ti_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Ti_ONCV_PBE-1.2.upf"
+sha256 = "302e665985d3dcd5765282f2c15d787a02c9a8e6c58eb3376d795175573e6e60"
+license = "CC BY-SA 4.0"
+source = "SG15 ONCV 1.2"
+
+[[dataset]]
+id = "cu-paw-pbe"
+element = "Cu"
+kind = "paw"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "Cu.pbe-dn-kjpaw_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Cu.pbe-dn-kjpaw_psl.1.0.0.UPF"
+sha256 = "d5c3e400eec67b06b8ed9e96952798903d6b1ca4feaad2acaf36bd1d830f4e48"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "cu-us-pbe"
+element = "Cu"
+kind = "ultrasoft"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "Cu.pbe-dn-rrkjus_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Cu.pbe-dn-rrkjus_psl.1.0.0.UPF"
+sha256 = "ced7a7020b8bc4565d599466918a99e7b4183300cb1882086c642fa4e138178a"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "cu-nc-pbe"
+element = "Cu"
+kind = "norm-conserving"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "Cu_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Cu_ONCV_PBE-1.2.upf"
+sha256 = "ef9b82afdafc6a3bf4fedaa26d61d1444543f262ae187200dbf433bf5db09203"
+license = "CC BY-SA 4.0"
+source = "SG15 ONCV 1.2"
+
+[[dataset]]
+id = "sr-paw-pbe"
+element = "Sr"
+kind = "paw"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "Sr.pbe-spn-kjpaw_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Sr.pbe-spn-kjpaw_psl.1.0.0.UPF"
+sha256 = "4f88aae73996983d9df8f5e61d8935fce7b0e570a26b89723ac4878fdc7b7a02"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "sr-us-pbe"
+element = "Sr"
+kind = "ultrasoft"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "Sr.pbe-spn-rrkjus_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Sr.pbe-spn-rrkjus_psl.1.0.0.UPF"
+sha256 = "ca4166cc397760afba07fb2748015ec48dfa14be0b742b8f7a988d3d670ab99d"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "sr-nc-pbe"
+element = "Sr"
+kind = "norm-conserving"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "Sr_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Sr_ONCV_PBE-1.2.upf"
+sha256 = "e5e969e3df6aa1252b8009925d8bc9d00283b26c10454b3de541dfdb37847bec"
+license = "CC BY-SA 4.0"
+source = "SG15 ONCV 1.2"
+
+[[dataset]]
+id = "v-paw-pbe"
+element = "V"
+kind = "paw"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "V.pbe-spnl-kjpaw_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/V.pbe-spnl-kjpaw_psl.1.0.0.UPF"
+sha256 = "0a0b4f7104d7e842b85453cedca0ffb22c392228d0beb098c190a1940db147f1"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "v-us-pbe"
+element = "V"
+kind = "ultrasoft"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "V.pbe-spnl-rrkjus_psl.1.0.0.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/V.pbe-spnl-rrkjus_psl.1.0.0.UPF"
+sha256 = "066544bb16f0a4a6742f42c7e5c71db4a59c4256111f15bb62d85c42c064d2f3"
+license = "GPL-2.0"
+source = "pslibrary 1.0.0"
+
+[[dataset]]
+id = "v-nc-pbe"
+element = "V"
+kind = "norm-conserving"
+functional = "PBE"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "V_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/V_ONCV_PBE-1.2.upf"
+sha256 = "464dbd069327a68eb23f142f1876fead908d5175eacde3d9cd3d507fd25d5048"
+license = "CC BY-SA 4.0"
+source = "SG15 ONCV 1.2"
+
+[[dataset]]
+id = "si-nc-lda"
+element = "Si"
+kind = "norm-conserving"
+functional = "LDA-PW"
+role = "reference"
+relativistic = "scalar"
+core_correction = false
+augmented = false
+has_qijl = false
+has_partial_waves = false
+filename = "Si.pw-mt_fhi.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pw-mt_fhi.UPF"
+sha256 = "6af85a098ae3dbc4b76c3995bda941d2b67950df43d4a4c3dc7db41bae27e35c"
+license = "not stated by source"
+source = "FHI98PP via Abinit web site, QE legacy pseudopotential table"
+
+[[dataset]]
+id = "si-paw-lda"
+element = "Si"
+kind = "paw"
+functional = "LDA-PZ"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = true
+filename = "Si.pz-n-kjpaw_psl.0.1.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pz-n-kjpaw_psl.0.1.UPF"
+sha256 = "8a366663a1325295beeba7fbbfb258f1c807de85f066fb2ce6e8333a92427659"
+license = "GPL-2.0"
+source = "pslibrary 0.1"
+
+[[dataset]]
+id = "si-us-lda"
+element = "Si"
+kind = "ultrasoft"
+functional = "LDA-PZ"
+role = "reference"
+relativistic = "scalar"
+core_correction = true
+augmented = true
+has_qijl = true
+has_partial_waves = false
+filename = "Si.pz-n-rrkjus_psl.0.1.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pz-n-rrkjus_psl.0.1.UPF"
+sha256 = "ff5d3894d569ba12efa654010087cd3ffbfda0a28ad86aa76df90e57f74846bf"
+license = "GPL-2.0"
+source = "pslibrary 0.1"
