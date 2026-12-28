@@ -107,6 +107,26 @@ fn synthetic_species_cover_all_kinds_and_conventions() {
 }
 
 #[test]
+fn synthetic_local_potentials_have_the_valence_charge_tail() {
+    // V_loc(r) = -Z_v / sqrt(r^2 + 0.5^2), so the tail is -Z_v / r with the
+    // valence charge, not the nuclear charge.
+    for species in [
+        synthetic::norm_conserving().unwrap(),
+        synthetic::ultrasoft().unwrap(),
+        synthetic::paw_augmented().unwrap(),
+    ] {
+        for (&value, &r) in species.local.radial.iter().zip(species.grid.r()) {
+            let charge = -value * (r * r + 0.25).sqrt();
+            assert!(
+                (charge - species.z_valence).abs() < 1e-12,
+                "V_loc at r = {r} has charge {charge}, expected Z_v {}",
+                species.z_valence
+            );
+        }
+    }
+}
+
+#[test]
 fn synthetic_ultrasoft_pair_functions_vanish_at_origin_as_r_to_the_l() {
     let species = synthetic::ultrasoft().unwrap();
     let Some(Augmentation::Pairwise { q_ijl, .. }) = &species.augmentation else {

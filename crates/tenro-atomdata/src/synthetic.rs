@@ -108,8 +108,10 @@ fn normalized_density(grid: &RadialGrid, z: f64, alpha: f64) -> Result<Vec<f64>,
 }
 
 /// A finite local potential with the tail `-Z_v / r`.
-fn local_potential(grid: &RadialGrid, z: f64, softening: f64) -> Vec<f64> {
-    radial(grid, |r| -z / (r * r + softening * softening).sqrt())
+fn local_potential(grid: &RadialGrid, z_valence: f64, softening: f64) -> Vec<f64> {
+    radial(grid, |r| {
+        -z_valence / (r * r + softening * softening).sqrt()
+    })
 }
 
 fn gaussian_projector(grid: &RadialGrid, l: usize, alpha: f64) -> Vec<f64> {
@@ -513,7 +515,7 @@ pub fn paw_augmented() -> Result<Species, SyntheticError> {
     let species = Species {
         kind: DatasetKind::Paw,
         local: LocalPotential {
-            radial: local_potential(&model.grid, z, 0.5),
+            radial: local_potential(&model.grid, z_valence, 0.5),
         },
         core: Some(model.core.clone()),
         augmentation: Some(Augmentation::Pairwise {
