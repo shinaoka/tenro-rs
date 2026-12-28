@@ -37,22 +37,22 @@ parallel, and what must be shown before the next stage starts. If the two differ
 | 0.1 | T0.1 | workspace, lints, profiles, CI per crate |
 | 0.2 | T0.1 | script for the dependency table and licences, with its failing examples; MPI job |
 | 0.3 | T0.6 | manifest, download script, helper that finds the cache |
-| 0.4 | T0.6 | table from calculations to datasets |
-| 0.5 | T0.2 | build scripts for SIRIUS and QE at pinned versions; one silicon run in both |
-| 0.6 | T0.2 | driver that writes the component values of SIRIUS; storage format with a small reader in Rust |
+| 0.4 | T0.6 | table from calculations to datasets, including an LDA norm-conserving silicon file **without** core correction for part 2a |
+| 0.5 | T0.2 | build scripts for SIRIUS and QE at pinned versions; every combination of the table is started once in both |
+| 0.6 | T0.2 | driver that writes the component values of SIRIUS; storage format with a small reader in Rust; for the gate of stage 2 a record of **one SCF step**: input density and occupation matrices of the same iteration, settings, D, eigenvalues, occupations, output density and matrices |
 | 0.7 | T0.2 | remaining inputs, isolated atoms, timings and memory on the reference machine |
 | 0.8 | T0.3 | `bench/fft`: common start and end layout, variant (a), exact count of lines |
 | 0.9 | T0.3 | variants (b) and (c), half spheres at Γ |
 | 0.10 | T0.3 | measurements on the reference machine, recommendation |
 | 0.11 | T0.4 | `bench/hpsi`: local part, projectors, comparison with a dense matrix |
-| 0.12 | T0.4 | subspace loop with a count of allocations; timing against SIRIUS |
+| 0.12 | T0.4 | subspace loop with a count of allocations; the two best variants of 0.10 in H and S for the small cell, the slab and the large Γ cell; timing against SIRIUS |
 | 0.13 | T0.5 | decision, final signatures, task issues of stage 2 |
 
-Order: 0.1 → 0.2; 0.1 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.1 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; all → 0.13.
+Order: 0.1 → 0.2; 0.1 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.1 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; 0.6 and 0.10 → 0.12; all → 0.13.
 Steps 0.7, 0.10 and the timing of 0.12 wait for the reference machine; everything else can be written and tested on any machine.
 
-**Gate.** Decision 14 closed with numbers for at least one node; the time of H and S meets the target of `performance.md`, or the reason and the
-remedy are written down. The maintainer decides whether to go on.
+**Gate.** Decision 14 closed with numbers for at least one node; the time of H and S meets the target of `performance.md`. If it does
+not, the gate is not passed; the maintainer can go on with a recorded exception that names the reason and the remedy. The maintainer decides whether to go on.
 
 ## Stage 1: independent libraries
 
@@ -97,7 +97,7 @@ blocks and k slots from the start, so that nothing has to be rewritten for 2b.
 | 2a.5 | T2.4 | Davidson, developed against dense test operators; does not wait for 2a.4 |
 | 2a.6 | T2.5 | valence density |
 | 2a.7 | T2.6 | Hartree and LDA |
-| 2a.8 | T3.1 | smallest SCF loop with energy terms: silicon |
+| 2a.8 | T3.1 | smallest SCF loop as a serial test driver, without input file: random start vectors plus atomic density, fixed occupations, simple mixing, Ewald energy, energy terms; silicon |
 
 Order: 2a.1 → 2a.2 → 2a.3 → 2a.4 → 2a.8; 2a.2 → 2a.6 and 2a.7 → 2a.8; 2a.5 → 2a.8.
 **Checkpoint.** Silicon agrees with QE within the tolerance of `testing.md`. The signatures are looked at once more; a change is cheap here.
@@ -112,16 +112,22 @@ Part 2b widens the kernels. The lanes are independent after 2a.
 | 2b.4 | T2.5 | symmetrization of density and occupation matrices |
 | 2b.5 | T2.6 | GGA, collinear spin, core correction, cut of negative densities |
 | 2b.6 | T2.4 | S-metric, soft locking, loss of rank, warm start after a level crossing |
-| 2b.7 | T2.1–T2.5 | MPI: G vectors split over ranks, first with simulated ranks, then with real ones |
-| 2b.8 | T2.4 | distributed subspace problem |
-| 2b.9 | T2.7 | `onsite`: Coulomb tensors, against stored values |
-| 2b.10 | T2.7 | `onsite`: LDA, then GGA on the angular grid; symmetric grids |
+| 2b.7 | T2.1 | MPI: layouts and collectives, spheres, FFT and box map |
+| 2b.8 | T2.2, T2.3 | MPI: projector blocks, H and S |
+| 2b.9 | T2.4 | MPI: Davidson with replicated subspace matrices |
+| 2b.10 | T2.5, T2.6 | MPI: density, augmentation, potentials |
+| 2b.11 | T2.4 | distributed subspace problem |
+| 2b.12 | T2.7 | `onsite`: Coulomb tensors, against stored values |
+| 2b.13 | T2.7 | `onsite`: LDA, then GGA on the angular grid |
+| 2b.14 | T2.7 | `onsite`: grids symmetric under the group; covariance of D |
+| 2b.15 | all | replay of the stored SCF step (gate) |
 
-Order: 2b.1 → 2b.2, 2b.3; 2b.3 → 2b.4; 2b.2, 2b.3 and 2b.6 → 2b.7 → 2b.8; 2b.9 → 2b.10. Steps 2b.9 and 2b.10 need only stage 1 and can start
-together with 2a.
+Order: 2b.1 → 2b.2, 2b.3; 2b.3 → 2b.4; 2b.7 → 2b.8 → 2b.9 → 2b.11; 2b.2 → 2b.8; 2b.6 → 2b.9; 2b.3 to 2b.5 and 2b.7 → 2b.10; 2b.12 → 2b.13 → 2b.14;
+serial steps and 2b.14 → 2b.15. Each MPI step is tested first with simulated ranks, then with real ones. Steps 2b.12 to 2b.14 need only stage 1
+and can start together with 2a.
 
-**Gate.** With the stored density of SIRIUS as input, D, the eigenvalues and the new density agree for one norm-conserving, one ultrasoft and one
-PAW (LDA) case. The speed gate of H and S holds on the CPU.
+**Gate.** The replay of one stored SCF step of SIRIUS (0.6), with density **and** occupation matrices as input, gives the same D, eigenvalues and
+output density for one norm-conserving, one ultrasoft and one PAW (LDA) case, within the component tolerances of `testing.md`. The speed gate of H and S holds on the CPU.
 
 ## Stage 3: total energy and derivatives
 
@@ -133,9 +139,9 @@ PAW (LDA) case. The speed gate of H and S holds on the CPU.
 | 3.4 | T3.3 | PAW without spin; energy zero from isolated atoms |
 | 3.5 | T3.3 | collinear spin; Fe; antiferromagnetic cell |
 | 3.6 | T3.8 | first timing of whole SCF runs against SIRIUS and QE; list of what is slow |
-| 3.7 | T3.4 | forces: NC, then ultrasoft, then PAW |
+| 3.7a, b, c | T3.4 | forces for NC; for ultrasoft; for PAW. Each with frozen, reconverged and rank tests |
 | 3.8 | T3.5 | stress formulas and numerical check in the **book** |
-| 3.9 | T3.5 | stress: the same order as for forces |
+| 3.9a, b, c | T3.5 | stress for NC; for ultrasoft; for PAW. The same tests |
 | 3.10 | T3.6 | input for `relax` and `vc-relax` |
 | 3.11 | T3.7 | relaxation of atoms |
 | 3.12 | T3.7 | relaxation of the cell |
@@ -161,9 +167,11 @@ The nightly set of difficult metals and magnets starts with 3.5.
 | 4.6 | T4.3 | control file and complete run: Si, Cu |
 | 4.7 | T4.3 | SrVO₃, and Fe with two spins |
 
-Order: 4.1 → 4.2 → 4.3; 4.1 → 4.4; 4.1 → 4.5; 4.2 and 4.4 → 4.6 → 4.7.
+Order: 4.1 → 4.2 → 4.3; 4.1 → 4.4; 4.1 → 4.5; 4.2 and 4.4 → 4.6 → 4.7; 4.3 and 4.5 → 4.7.
 
-**Gate.** Interpolated bands agree with direct ones; the same M, A and eigenvalues give the same spread in Wannier90.
+**Gate.** For each case the k points off the mesh, the energy window and the largest allowed difference between interpolated and direct bands are
+fixed in the task issue before the first run, together with the k mesh; they are proposed there and approved by the maintainer. The same M, A and
+eigenvalues give the total spread of Wannier90 to 1e-6 Å².
 
 ## Stage 5: one GPU
 
@@ -177,7 +185,7 @@ Order: 4.1 → 4.2 → 4.3; 4.1 → 4.4; 4.1 → 4.5; 4.2 and 4.4 → 4.6 → 4.
 | 5.6 | T5.4 | forces and stress |
 | 5.7 | T5.3 | many small calculations |
 
-Order: 5.1 → 5.2 → 5.3 → 5.4 → 5.5 → 5.6; 5.5 → 5.7.
+Order: 5.1 → 5.2 → 5.3 → 5.4 → 5.5 → 5.6; 5.5 → 5.7. The CPU stress (3.9c) → 5.6.
 
 **Gate.** Same results as the CPU; the GPU gates of `performance.md` for H, SCF time and peak memory.
 

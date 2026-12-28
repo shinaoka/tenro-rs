@@ -45,6 +45,16 @@ Each stored number records program, version or commit, input, dataset name and h
 These are targets. If a term cannot reach them because of a different but valid discretization, the cause is documented, and the convergence of both
 programs to the same limit is shown instead.
 
+## Tolerances against SIRIUS for components (same input, same grids)
+
+| Quantity | Target |
+|---|---|
+| Projectors, Q(G), q, D | 1e-6 of the largest element of the block |
+| Eigenvalues for a given potential | 1e-6 Ha |
+| Output density and occupation matrices of one step | relative norm of the difference 1e-5 |
+
+SIRIUS interpolates radial tables, which limits the agreement. If a target is missed for this reason, direct quadrature decides which value is right.
+
 ## Datasets
 
 UPF files are downloaded by a script that knows URL and SHA-256, into a cache outside the repository. Tests that need a file are skipped locally with a
