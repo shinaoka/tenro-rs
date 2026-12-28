@@ -517,8 +517,9 @@ impl Symmetry {
                 let expanded = self.expand_representatives(representatives)?;
                 match expanded.uniform_mesh() {
                     Some(_) => {
-                        let filtered = self.filter_for_full_mesh(&expanded)?;
-                        let reduced = reduce_full_mesh(&filtered.reciprocal_rotations, &expanded)?;
+                        let source = representatives.source_full().unwrap_or(&expanded);
+                        let filtered = self.filter_for_full_mesh(source)?;
+                        let reduced = reduce_full_mesh(&filtered.reciprocal_rotations, source)?;
                         Ok(KList::Representatives(reduced))
                     }
                     None => Ok(KList::Representatives(representatives.clone())),
@@ -1145,4 +1146,59 @@ fn rotation_preserves_weighted_mesh(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Atom, Cell};
+
+    #[test]
+    fn weighted_reduction_keeps_original_source_mesh() {
+        let cell = Cell::new(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![Atom::new([0.0, 0.0, 0.0], 0).unwrap()],
+        )
+        .unwrap();
+        let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+        let points = [
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+            [0.5, 0.5, 0.5],
+        ];
+        let deviation = 0.4 * WEIGHT_TOL;
+        let weights = [
+            0.125,
+            0.125 + deviation,
+            0.125,
+            0.125 - deviation,
+            0.125,
+            0.125,
+            0.125,
+            0.125,
+        ];
+        let full = FullMesh::from_explicit(&points, &weights).unwrap();
+        assert!(full.uniform_mesh().is_some());
+
+        let KList::Representatives(reduced) = symmetry
+            .reduce_k_list(&KList::FullMesh(full.clone()))
+            .unwrap()
+        else {
+            panic!("expected representatives");
+        };
+        assert_eq!(reduced.source_full(), Some(&full));
+
+        let KList::Representatives(reduced_again) = symmetry
+            .reduce_k_list(&KList::Representatives(reduced))
+            .unwrap()
+        else {
+            panic!("expected representatives");
+        };
+        assert_eq!(reduced_again.source_full(), Some(&full));
+    }
 }
