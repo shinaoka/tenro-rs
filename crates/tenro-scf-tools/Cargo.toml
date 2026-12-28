@@ -8,8 +8,8 @@ repository.workspace = true
 description = "Occupations, chemical potential, and Anderson mixing."
 
 [dependencies]
-tenferro-cpu = { workspace = true, default-features = false, features = ["dtype-f64"] }
-tenferro-linalg = { workspace = true, default-features = false, features = ["dtype-f64"] }
+tenferro-cpu = { workspace = true, features = ["dtype-f64"] }
+tenferro-linalg = { workspace = true, features = ["dtype-f64"] }
 tenferro-tensor = { workspace = true }
 
 [lints]

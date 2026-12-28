@@ -107,7 +107,7 @@ stored. This is a different rule from that of the Γ mode of wavefunctions. Test
 | | $\rho^a_{ij}$ | P is replicated in a group, so **one** rank contributes for each (k, spin, band, atom); sum over all ranks to the owner of the atom |
 | | symmetrization | G components and $\rho^a_{ij}$ go to the owners of their images |
 | | augmentation charge | $\rho^a_{ij}$ to the owners of the dense G vectors; each adds the charge of all atoms at its G vectors |
-| Mixing | inner products | one global sum over the owners |
+| Mixing | inner products | one global sum over the owners per batch; two dependent batches per step once there is history |
 | Potential | Hartree, XC, gradients | distributed FFTs of the grid ranks |
 | | augmentation part of D (adjoint of the augmentation charge) | the owners of the dense G vectors contract $V_Q$ with $Q_{ij}(\mathbf G)$ over **all** dense G vectors they own; the parts are summed to the owner of the atom |
 | | on-site part of D | owner of the atom, on the symmetric angular grid of the book; with its shortcut where the book allows it, average over equivalent atoms and rotations (exchange between their owners); then D is sent out |
