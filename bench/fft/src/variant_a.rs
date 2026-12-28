@@ -163,6 +163,33 @@ pub struct BenchmarkReport {
     pub samples: Vec<RoundTripTiming>,
 }
 
+/// Pre-built `FftnOptions` descriptors so the timed loop never allocates axis `Vec`s.
+struct CachedNDimOpts {
+    ifft_012: FftnOptions,
+    fft_210: FftnOptions,
+    ifft_12: FftnOptions,
+    fft_21: FftnOptions,
+}
+
+impl CachedNDimOpts {
+    fn new() -> Self {
+        Self {
+            ifft_012: FftnOptions::default()
+                .axes(vec![0, 1, 2])
+                .norm(FftNorm::Forward),
+            fft_210: FftnOptions::default()
+                .axes(vec![2, 1, 0])
+                .norm(FftNorm::Backward),
+            ifft_12: FftnOptions::default()
+                .axes(vec![1, 2])
+                .norm(FftNorm::Forward),
+            fft_21: FftnOptions::default()
+                .axes(vec![2, 1])
+                .norm(FftNorm::Backward),
+        }
+    }
+}
+
 /// Per-worker preallocated buffers and FFT executor so the hot loop performs no
 /// heap allocation and avoids false sharing.
 struct WorkerState {
@@ -172,6 +199,7 @@ struct WorkerState {
     box_buf: Vec<Complex64>,
     sticks_buf: Vec<Complex64>,
     out_bands: Vec<Complex64>,
+    last_audit: [[usize; 3]; 2],
     last_error: Option<FftBenchError>,
 }
 
@@ -202,6 +230,7 @@ impl WorkerState {
             box_buf,
             sticks_buf,
             out_bands,
+            last_audit: [[0; 3]; 2],
             last_error: None,
         }
     }
@@ -214,6 +243,7 @@ pub struct VariantAPlan {
     band_dist: BandDistribution,
     config: VariantAConfig,
     effective_threading: ThreadingMode,
+    ndim_opts: CachedNDimOpts,
     /// `v_real[r] / box_len`, absorbing the `1 / N` FFT normalization into the
     /// real-space potential multiplication so all 1D FFT stages run unscaled.
     v_scaled: Vec<f64>,
@@ -292,13 +322,13 @@ impl VariantAPlan {
         let mut fwd_recv_displs = Vec::with_capacity(nranks);
 
         let g_offsets = g_layout.rank_g_offsets();
-        for peer in 0..nranks {
+        for (peer, &g_off) in g_offsets.iter().enumerate().take(nranks) {
             let peer_bands = band_dist.band_range(peer);
             fwd_send_displs.push(peer_bands.start * n_g_local);
             fwd_send_counts.push(peer_bands.len() * n_g_local);
 
             let peer_g = g_layout.n_g_of_rank(peer);
-            fwd_recv_displs.push(g_offsets[peer] * n_bands_local);
+            fwd_recv_displs.push(g_off * n_bands_local);
             fwd_recv_counts.push(peer_g * n_bands_local);
         }
 
@@ -366,6 +396,7 @@ impl VariantAPlan {
             band_dist,
             config,
             effective_threading,
+            ndim_opts: CachedNDimOpts::new(),
             v_scaled,
             fwd_send_counts,
             fwd_send_displs,
@@ -412,6 +443,14 @@ impl VariantAPlan {
     /// Exact integer 1D FFT line counts per axis for this plan's skip mode.
     pub fn line_counts(&self) -> LineCounts {
         self.sphere.line_counts(self.config.skip_mode)
+    }
+
+    /// Total number of cached `tenferro-fft` plan entries across all workers.
+    pub fn cached_plan_entries(&self) -> usize {
+        self.workers
+            .iter()
+            .map(|w| w.executor.cache_stats().entries)
+            .sum()
     }
 
     /// Execute one complete round trip (`G sphere -> box -> *V(r) -> sphere`),
@@ -576,13 +615,12 @@ impl VariantAPlan {
         let nranks = self.g_layout.nranks();
         let g_offsets = self.g_layout.rank_g_offsets();
 
-        for src in 0..nranks {
+        for (src, &dst_g_offset) in g_offsets.iter().enumerate().take(nranks) {
             let src_g = self.g_layout.n_g_of_rank(src);
             if src_g == 0 {
                 continue;
             }
-            let recv_base = g_offsets[src] * n_bands_local;
-            let dst_g_offset = g_offsets[src];
+            let recv_base = dst_g_offset * n_bands_local;
             for lb in 0..n_bands_local {
                 let s0 = recv_base + lb * src_g;
                 let d0 = lb * n_g_global + dst_g_offset;
@@ -605,13 +643,12 @@ impl VariantAPlan {
         for worker in &self.workers {
             let b_start = worker.band_range.start;
             let b_len = worker.band_range.len();
-            for dst in 0..nranks {
+            for (dst, &src_g_offset) in g_offsets.iter().enumerate().take(nranks) {
                 let dst_g = self.g_layout.n_g_of_rank(dst);
                 if dst_g == 0 {
                     continue;
                 }
-                let send_base = g_offsets[dst] * n_bands_local;
-                let src_g_offset = g_offsets[dst];
+                let send_base = src_g_offset * n_bands_local;
                 for local_w in 0..b_len {
                     let lb = b_start + local_w;
                     let s0 = local_w * n_g_global + src_g_offset;
@@ -634,6 +671,7 @@ impl VariantAPlan {
         let perm_stick = self.g_layout.perm_stick_i0_indices();
         let psi_band = &self.psi_band;
         let v_scaled = &self.v_scaled;
+        let ndim_opts = &self.ndim_opts;
         let skip_mode = self.config.skip_mode;
         let batch_size = self.config.batch_size;
 
@@ -644,33 +682,32 @@ impl VariantAPlan {
             let exec = Exec::new(pool, active_workers)
                 .map_err(|e| FftBenchError::ThreadPool(e.to_string()))?;
             let shares = &self.worker_shares[..active_workers];
-            let mut per_worker_audit = vec![[[0usize; 3]; 2]; active_workers];
-            // Pair each worker state with its own audit slot without extra heap
-            // allocation inside the FFT loop.
-            let mut jobs: Vec<(&mut WorkerState, &mut [[usize; 3]; 2])> = self
-                .workers
-                .iter_mut()
-                .zip(per_worker_audit.iter_mut())
-                .collect();
-            exec.fork_sized_slots(shares, &mut jobs, |_, (worker, audit), _| {
-                match execute_worker_bands(
-                    worker, sphere, perm_box, perm_stick, psi_band, v_scaled, skip_mode, batch_size,
+            exec.fork_sized_slots(
+                shares,
+                &mut self.workers[..active_workers],
+                |_, worker, _| match execute_worker_bands(
+                    worker, sphere, perm_box, perm_stick, psi_band, v_scaled, ndim_opts, skip_mode,
+                    batch_size,
                 ) {
-                    Ok(counts) => **audit = counts,
-                    Err(err) => worker.last_error = Some(err),
-                }
-            })
+                    Ok(counts) => {
+                        worker.last_audit = counts;
+                        worker.last_error = None;
+                    }
+                    Err(err) => {
+                        worker.last_audit = [[0; 3]; 2];
+                        worker.last_error = Some(err);
+                    }
+                },
+            )
             .map_err(|e| FftBenchError::ThreadPool(e.to_string()))?;
 
             for worker in &mut self.workers {
                 if let Some(err) = worker.last_error.take() {
                     return Err(err);
                 }
-            }
-            for a in per_worker_audit {
                 for dir in 0..2 {
                     for axis in 0..3 {
-                        total_audit[dir][axis] += a[dir][axis];
+                        total_audit[dir][axis] += worker.last_audit[dir][axis];
                     }
                 }
             }
@@ -682,6 +719,7 @@ impl VariantAPlan {
                 perm_stick,
                 psi_band,
                 v_scaled,
+                ndim_opts,
                 skip_mode,
                 batch_size,
             )?;
@@ -692,10 +730,7 @@ impl VariantAPlan {
 }
 
 /// Build a `CpuEngine` configured with `n_threads` and the selected FFT backend.
-fn build_cpu_engine(
-    n_threads: usize,
-    backend: FftBackendKind,
-) -> Result<CpuEngine, FftBenchError> {
+fn build_cpu_engine(n_threads: usize, backend: FftBackendKind) -> Result<CpuEngine, FftBenchError> {
     #[allow(unused_mut)]
     let mut engine = if n_threads <= 1 {
         CpuEngine::serial()
@@ -731,6 +766,7 @@ fn execute_worker_bands(
     perm_stick: &[usize],
     psi_band: &[Complex64],
     v_scaled: &[f64],
+    ndim_opts: &CachedNDimOpts,
     skip_mode: SkipMode,
     batch_size: usize,
 ) -> Result<[[usize; 3]; 2], FftBenchError> {
@@ -742,10 +778,9 @@ fn execute_worker_bands(
     let mut local_start = 0usize;
     while local_start < total_bands {
         let b_count = batch_size.min(total_bands - local_start);
-        let in_slice = &psi_band
-            [(global_band_start + local_start) * n_g..(global_band_start + local_start + b_count) * n_g];
-        let out_slice =
-            &mut worker.out_bands[local_start * n_g..(local_start + b_count) * n_g];
+        let in_slice = &psi_band[(global_band_start + local_start) * n_g
+            ..(global_band_start + local_start + b_count) * n_g];
+        let out_slice = &mut worker.out_bands[local_start * n_g..(local_start + b_count) * n_g];
 
         let batch_audit = match skip_mode {
             SkipMode::None => run_batch_full_box(
@@ -755,6 +790,7 @@ fn execute_worker_bands(
                 sphere,
                 perm_box,
                 v_scaled,
+                ndim_opts,
                 in_slice,
                 out_slice,
                 b_count,
@@ -767,6 +803,7 @@ fn execute_worker_bands(
                 sphere,
                 perm_stick,
                 v_scaled,
+                ndim_opts,
                 in_slice,
                 out_slice,
                 b_count,
@@ -804,6 +841,7 @@ fn run_batch_full_box(
     sphere: &GSphere,
     perm_box: &[usize],
     v_scaled: &[f64],
+    ndim_opts: &CachedNDimOpts,
     in_bands: &[Complex64],
     out_bands: &mut [Complex64],
     b_count: usize,
@@ -824,20 +862,13 @@ fn run_batch_full_box(
     }
 
     // 3D IFFT (G -> r), unscaled (`FftNorm::Forward`).
-    let ifft_opts = FftnOptions::default()
-        .axes(vec![0, 1, 2])
-        .norm(FftNorm::Forward);
     let box_strides = [1_isize, n0 as isize, (n0 * n1) as isize, box_len as isize];
     {
-        let view = TypedTensorViewMut::from_slice(
-            [n0, n1, n2, b_count],
-            box_strides,
-            0,
-            active_box,
-        )?;
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_count], box_strides, 0, active_box)?;
         executor.ifftn_in_place(
             TypedTensorWrite::from_view(view).into_tensor_write(),
-            &ifft_opts,
+            &ndim_opts.ifft_012,
             engine,
         )?;
     }
@@ -851,19 +882,12 @@ fn run_batch_full_box(
     }
 
     // 3D FFT (r -> G), unscaled (`FftNorm::Backward`, since 1/N is in v_scaled).
-    let fft_opts = FftnOptions::default()
-        .axes(vec![2, 1, 0])
-        .norm(FftNorm::Backward);
     {
-        let view = TypedTensorViewMut::from_slice(
-            [n0, n1, n2, b_count],
-            box_strides,
-            0,
-            active_box,
-        )?;
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_count], box_strides, 0, active_box)?;
         executor.fftn_in_place(
             TypedTensorWrite::from_view(view).into_tensor_write(),
-            &fft_opts,
+            &ndim_opts.fft_210,
             engine,
         )?;
     }
@@ -890,6 +914,7 @@ fn run_batch_skip_first(
     sphere: &GSphere,
     perm_stick: &[usize],
     v_scaled: &[f64],
+    ndim_opts: &CachedNDimOpts,
     in_bands: &[Complex64],
     out_bands: &mut [Complex64],
     b_count: usize,
@@ -945,19 +970,12 @@ fn run_batch_skip_first(
     }
 
     // 4. Axes 1 & 2 IFFT over the full box.
-    let ifft12 = FftnOptions::default()
-        .axes(vec![1, 2])
-        .norm(FftNorm::Forward);
     {
-        let view = TypedTensorViewMut::from_slice(
-            [n0, n1, n2, b_count],
-            box_strides,
-            0,
-            active_box,
-        )?;
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_count], box_strides, 0, active_box)?;
         executor.ifftn_in_place(
             TypedTensorWrite::from_view(view).into_tensor_write(),
-            &ifft12,
+            &ndim_opts.ifft_12,
             engine,
         )?;
     }
@@ -971,19 +989,12 @@ fn run_batch_skip_first(
     }
 
     // 6. Axes 2 & 1 FFT over the full box.
-    let fft21 = FftnOptions::default()
-        .axes(vec![2, 1])
-        .norm(FftNorm::Backward);
     {
-        let view = TypedTensorViewMut::from_slice(
-            [n0, n1, n2, b_count],
-            box_strides,
-            0,
-            active_box,
-        )?;
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_count], box_strides, 0, active_box)?;
         executor.fftn_in_place(
             TypedTensorWrite::from_view(view).into_tensor_write(),
-            &fft21,
+            &ndim_opts.fft_21,
             engine,
         )?;
     }
@@ -1119,12 +1130,8 @@ fn run_batch_skip_first_two(
     // 5. Axis-2 1D IFFT over all `(r0, r1)` lines.
     let ifft2 = FftOptions::default().axis(2).norm(FftNorm::Forward);
     {
-        let view = TypedTensorViewMut::from_slice(
-            [n0, n1, n2, b_count],
-            box_strides,
-            0,
-            active_box,
-        )?;
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_count], box_strides, 0, active_box)?;
         executor.ifft_in_place(
             TypedTensorWrite::from_view(view).into_tensor_write(),
             &ifft2,
@@ -1143,12 +1150,8 @@ fn run_batch_skip_first_two(
     // 7. Axis-2 1D FFT over all `(r0, r1)` lines.
     let fft2 = FftOptions::default().axis(2).norm(FftNorm::Backward);
     {
-        let view = TypedTensorViewMut::from_slice(
-            [n0, n1, n2, b_count],
-            box_strides,
-            0,
-            active_box,
-        )?;
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_count], box_strides, 0, active_box)?;
         executor.fft_in_place(
             TypedTensorWrite::from_view(view).into_tensor_write(),
             &fft2,

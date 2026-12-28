@@ -2,9 +2,11 @@
 
 use std::process::ExitCode;
 
+#[cfg(not(feature = "mpi"))]
+use tenro_bench_fft::SerialComm;
 use tenro_bench_fft::{
-    Comm, FftBackendKind, FftBenchError, GDistributedLayout, GSphere, LineCounts, SerialComm,
-    SkipMode, ThreadingMode, VariantAConfig, VariantAPlan, WaveBlockG, synthetic_potential,
+    Comm, FftBackendKind, FftBenchError, GDistributedLayout, GSphere, LineCounts, SkipMode,
+    ThreadingMode, VariantAConfig, VariantAPlan, WaveBlockG, synthetic_potential,
 };
 
 struct CliArgs {
@@ -214,7 +216,13 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
         );
         println!(
             "{:<16} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
-            "skip_mode", "lines_ax0", "lines_ax1", "lines_ax2", "total_1dir", "exact_frac", "limit_frac"
+            "skip_mode",
+            "lines_ax0",
+            "lines_ax1",
+            "lines_ax2",
+            "total_1dir",
+            "exact_frac",
+            "limit_frac"
         );
         for &mode in &cfg.skip_modes {
             let lc = sphere.line_counts(mode);
@@ -245,7 +253,12 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
         println!();
         println!(
             "{:<16} {:<11} {:>12} {:>21} {:>12} {:>12}",
-            "skip_mode", "threading", "total_med_ms", "total_min..max_ms", "transp_med_ms", "fft_med_ms"
+            "skip_mode",
+            "threading",
+            "total_med_ms",
+            "total_min..max_ms",
+            "transp_med_ms",
+            "fft_med_ms"
         );
     }
 
@@ -287,7 +300,8 @@ fn main() -> ExitCode {
 
     #[cfg(feature = "mpi")]
     let res = {
-        let Some(universe) = mpi::initialize() else {
+        let Some((universe, _provided)) = mpi::initialize_with_threading(mpi::Threading::Funneled)
+        else {
             eprintln!("error: failed to initialize MPI");
             return ExitCode::FAILURE;
         };

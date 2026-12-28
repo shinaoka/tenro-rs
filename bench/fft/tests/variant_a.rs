@@ -1,0 +1,387 @@
+use std::collections::BTreeSet;
+
+use num_complex::Complex64;
+use tenro_bench_fft::{
+    Comm, FftBackendKind, GDistributedLayout, GSphere, SerialComm, SimulatedComm, SkipMode,
+    ThreadingMode, VariantAConfig, VariantAPlan, WaveBlockG, reference::apply_v_loc_dense,
+    synthetic_coeff, synthetic_potential,
+};
+
+fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex64> {
+    let n_g = sphere.n_g();
+    let mut psi = vec![Complex64::new(0.0, 0.0); n_g * n_bands];
+    for band in 0..n_bands {
+        for (g_idx, &g) in sphere.g_vecs().iter().enumerate() {
+            psi[band * n_g + g_idx] = synthetic_coeff(g, band, seed);
+        }
+    }
+    psi
+}
+
+fn max_diff_against_global(
+    layout: &GDistributedLayout,
+    local_out: &WaveBlockG,
+    global_ref: &[Complex64],
+) -> f64 {
+    let n_g_global = layout.n_g_global();
+    let n_g_local = layout.n_g_local();
+    let mut max_err = 0.0_f64;
+    for band in 0..layout.n_bands() {
+        let col = local_out.band_slice(band);
+        assert_eq!(col.len(), n_g_local);
+        for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
+            let err = (col[lg] - global_ref[band * n_g_global + g_idx]).norm();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+    }
+    max_err
+}
+
+#[test]
+fn common_layout_partition_is_disjoint_complete_and_balanced() {
+    let sphere = GSphere::new([12, 12, 12], GSphere::standard_radius([12, 12, 12])).unwrap();
+    for nranks in [1usize, 2, 3, 4, 5, 7, 16] {
+        let mut seen = BTreeSet::new();
+        let mut total = 0usize;
+        let mut min_load = usize::MAX;
+        let mut max_load = 0usize;
+        for r in 0..nranks {
+            let layout = GDistributedLayout::new(&sphere, 4, nranks, r).unwrap();
+            let local = layout.local_g_indices();
+            total += local.len();
+            min_load = min_load.min(local.len());
+            max_load = max_load.max(local.len());
+            for &g_idx in local {
+                assert!(
+                    seen.insert(g_idx),
+                    "nranks={nranks}: duplicate g_idx={g_idx} on rank {r}"
+                );
+            }
+            if r == 0 {
+                // perm_to_global must be a bijection on 0..n_g.
+                let perm: BTreeSet<usize> = layout.perm_to_global().iter().copied().collect();
+                assert_eq!(perm.len(), sphere.n_g());
+            }
+        }
+        assert_eq!(total, sphere.n_g());
+        assert_eq!(seen.len(), sphere.n_g());
+        // Greedy stick balancing keeps rank load spread within the longest stick.
+        let max_stick = sphere
+            .sticks()
+            .iter()
+            .map(|s| s.g_range.len())
+            .max()
+            .unwrap();
+        assert!(
+            max_load - min_load <= max_stick,
+            "nranks={nranks}: spread {} > max_stick {max_stick}",
+            max_load - min_load
+        );
+    }
+}
+
+#[test]
+fn all_skip_modes_match_dense_reference_and_exact_line_audit() {
+    let cases = [
+        ([8, 8, 8], GSphere::standard_radius([8, 8, 8]), 5usize),
+        ([8, 10, 12], GSphere::standard_radius([8, 10, 12]), 4usize),
+        ([9, 9, 9], GSphere::standard_radius([9, 9, 9]), 3usize),
+    ];
+
+    for (box_dims, radius, n_bands) in cases {
+        let sphere = GSphere::new(box_dims, radius).unwrap();
+        let v_real = synthetic_potential(box_dims, 17);
+        let psi_global = build_global_psi(&sphere, n_bands, 17);
+        let ref_global = apply_v_loc_dense(&sphere, &v_real, &psi_global, n_bands).unwrap();
+
+        let layout = GDistributedLayout::new(&sphere, n_bands, 1, 0).unwrap();
+        let psi = WaveBlockG::synthetic(&sphere, &layout, 17);
+        let mut out = WaveBlockG::zeros(&layout);
+        let comm = SerialComm;
+
+        for skip_mode in SkipMode::ALL {
+            let expected_1dir = sphere.line_counts(skip_mode).active_per_axis;
+            let expected_total = [
+                expected_1dir[0] * n_bands,
+                expected_1dir[1] * n_bands,
+                expected_1dir[2] * n_bands,
+            ];
+
+            for batch_size in [1usize, 2, 3, 6] {
+                let cfg = VariantAConfig {
+                    skip_mode,
+                    threading: ThreadingMode::OverBands,
+                    n_threads: 1,
+                    batch_size,
+                    backend: FftBackendKind::RustFft,
+                };
+                let mut plan =
+                    VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();
+                let (_, audit) = plan
+                    .apply_timed_with_line_audit(&comm, &psi, &mut out)
+                    .unwrap();
+
+                assert_eq!(
+                    audit[0], expected_total,
+                    "forward 1D line count mismatch for box={box_dims:?} skip={skip_mode:?} batch={batch_size}"
+                );
+                assert_eq!(
+                    audit[1], expected_total,
+                    "backward 1D line count mismatch for box={box_dims:?} skip={skip_mode:?} batch={batch_size}"
+                );
+
+                let err = max_diff_against_global(&layout, &out, &ref_global);
+                assert!(
+                    err < 1e-12,
+                    "box={box_dims:?} skip={skip_mode:?} batch={batch_size}: max err {err:.3e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn identity_potential_and_hermiticity_hold_for_all_skip_modes() {
+    let box_dims = [10, 10, 10];
+    let sphere = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let n_bands = 4;
+    let layout = GDistributedLayout::new(&sphere, n_bands, 1, 0).unwrap();
+    let psi = WaveBlockG::synthetic(&sphere, &layout, 101);
+    let phi = WaveBlockG::synthetic(&sphere, &layout, 202);
+    let mut out_psi = WaveBlockG::zeros(&layout);
+    let mut out_phi = WaveBlockG::zeros(&layout);
+    let comm = SerialComm;
+
+    let v_ones = vec![1.0_f64; sphere.box_len()];
+    let v_real = synthetic_potential(box_dims, 303);
+
+    for skip_mode in SkipMode::ALL {
+        // V(r) = 1 -> exact identity on the sphere.
+        let cfg = VariantAConfig {
+            skip_mode,
+            ..VariantAConfig::default()
+        };
+        let mut id_plan = VariantAPlan::new(sphere.clone(), layout.clone(), &v_ones, cfg).unwrap();
+        id_plan.apply_timed(&comm, &psi, &mut out_psi).unwrap();
+        let max_id_err = psi
+            .as_slice()
+            .iter()
+            .zip(out_psi.as_slice().iter())
+            .map(|(a, b)| (*a - *b).norm())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_id_err < 1e-13,
+            "skip={skip_mode:?}: identity err {max_id_err:.3e}"
+        );
+
+        // Real V(r) -> Hermitian: <phi | V psi> == <V phi | psi>.
+        let mut plan = VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();
+        plan.apply_timed(&comm, &psi, &mut out_psi).unwrap();
+        plan.apply_timed(&comm, &phi, &mut out_phi).unwrap();
+        for b in 0..n_bands {
+            let lhs: Complex64 = phi
+                .band_slice(b)
+                .iter()
+                .zip(out_psi.band_slice(b).iter())
+                .map(|(p, vp)| p.conj() * vp)
+                .sum();
+            let rhs: Complex64 = out_phi
+                .band_slice(b)
+                .iter()
+                .zip(psi.band_slice(b).iter())
+                .map(|(vp, p)| vp.conj() * p)
+                .sum();
+            let diff = (lhs - rhs).norm();
+            assert!(
+                diff < 1e-12,
+                "skip={skip_mode:?} band={b}: Hermiticity diff {diff:.3e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn threading_modes_and_auto_rule_match_dense_reference() {
+    let box_dims = [10, 10, 10];
+    let sphere = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let v_real = synthetic_potential(box_dims, 55);
+    let comm = SerialComm;
+
+    // Case 1: n_bands (6) >= n_threads (4) -> Auto chooses OverBands.
+    // Case 2: n_bands (2) < n_threads (4) -> Auto chooses InsideFft.
+    for (n_bands, expected_auto) in [
+        (6usize, ThreadingMode::OverBands),
+        (2usize, ThreadingMode::InsideFft),
+    ] {
+        let psi_global = build_global_psi(&sphere, n_bands, 55);
+        let ref_global = apply_v_loc_dense(&sphere, &v_real, &psi_global, n_bands).unwrap();
+        let layout = GDistributedLayout::new(&sphere, n_bands, 1, 0).unwrap();
+        let psi = WaveBlockG::synthetic(&sphere, &layout, 55);
+        let mut out = WaveBlockG::zeros(&layout);
+
+        for threading in [
+            ThreadingMode::OverBands,
+            ThreadingMode::InsideFft,
+            ThreadingMode::Auto,
+        ] {
+            for skip_mode in SkipMode::ALL {
+                let cfg = VariantAConfig {
+                    skip_mode,
+                    threading,
+                    n_threads: 4,
+                    batch_size: 2,
+                    backend: FftBackendKind::RustFft,
+                };
+                let mut plan =
+                    VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();
+                if threading == ThreadingMode::Auto {
+                    assert_eq!(plan.effective_threading(), expected_auto);
+                }
+                plan.apply_timed(&comm, &psi, &mut out).unwrap();
+                let err = max_diff_against_global(&layout, &out, &ref_global);
+                assert!(
+                    err < 1e-12,
+                    "n_bands={n_bands} threading={threading:?} skip={skip_mode:?}: err {err:.3e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_rank_simulated_comm_matches_dense_including_more_ranks_than_bands() {
+    let box_dims = [8, 10, 8];
+    let sphere = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let v_real = synthetic_potential(box_dims, 77);
+
+    // Test both nranks <= n_bands and nranks > n_bands (e.g. 5 ranks, 3 bands).
+    for (nranks, n_bands) in [(2usize, 5usize), (3, 7), (4, 4), (5, 3)] {
+        let psi_global = build_global_psi(&sphere, n_bands, 77);
+        let ref_global = apply_v_loc_dense(&sphere, &v_real, &psi_global, n_bands).unwrap();
+
+        for skip_mode in SkipMode::ALL {
+            for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
+                let comms = SimulatedComm::group(nranks).unwrap();
+                let results: Vec<(GDistributedLayout, WaveBlockG, [[usize; 3]; 2])> =
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = comms
+                            .into_iter()
+                            .map(|comm| {
+                                let sphere = sphere.clone();
+                                let v_real = &v_real;
+                                s.spawn(move || {
+                                    let rank = comm.rank();
+                                    let layout =
+                                        GDistributedLayout::new(&sphere, n_bands, nranks, rank)
+                                            .unwrap();
+                                    let psi = WaveBlockG::synthetic(&sphere, &layout, 77);
+                                    let mut out = WaveBlockG::zeros(&layout);
+                                    let cfg = VariantAConfig {
+                                        skip_mode,
+                                        threading,
+                                        n_threads: 2,
+                                        batch_size: 2,
+                                        backend: FftBackendKind::RustFft,
+                                    };
+                                    let mut plan = VariantAPlan::new(
+                                        sphere.clone(),
+                                        layout.clone(),
+                                        v_real,
+                                        cfg,
+                                    )
+                                    .unwrap();
+                                    let (_, audit) = plan
+                                        .apply_timed_with_line_audit(&comm, &psi, &mut out)
+                                        .unwrap();
+                                    (layout, out, audit)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+
+                let mut total_audit = [[0usize; 3]; 2];
+                for (layout, out, audit) in &results {
+                    let err = max_diff_against_global(layout, out, &ref_global);
+                    assert!(
+                        err < 1e-12,
+                        "nranks={nranks} n_bands={n_bands} skip={skip_mode:?} threading={threading:?} rank={}: err {err:.3e}",
+                        layout.rank()
+                    );
+                    for dir in 0..2 {
+                        for axis in 0..3 {
+                            total_audit[dir][axis] += audit[dir][axis];
+                        }
+                    }
+                }
+                let per_band = sphere.line_counts(skip_mode).active_per_axis;
+                let expected = [
+                    per_band[0] * n_bands,
+                    per_band[1] * n_bands,
+                    per_band[2] * n_bands,
+                ];
+                assert_eq!(total_audit[0], expected);
+                assert_eq!(total_audit[1], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn bitwise_reproducibility_and_plan_cache_reuse_and_benchmark_timings() {
+    let box_dims = [10, 10, 10];
+    let sphere = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let v_real = synthetic_potential(box_dims, 99);
+    let nranks = 2;
+    let n_bands = 5;
+
+    let comms = SimulatedComm::group(nranks).unwrap();
+    let outputs: Vec<(Vec<Complex64>, Vec<Complex64>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = comms
+            .into_iter()
+            .map(|comm| {
+                let sphere = sphere.clone();
+                let v_real = &v_real;
+                s.spawn(move || {
+                    let rank = comm.rank();
+                    let layout = GDistributedLayout::new(&sphere, n_bands, nranks, rank).unwrap();
+                    let psi = WaveBlockG::synthetic(&sphere, &layout, 99);
+                    let mut out1 = WaveBlockG::zeros(&layout);
+                    let mut out2 = WaveBlockG::zeros(&layout);
+                    let cfg = VariantAConfig {
+                        skip_mode: SkipMode::FirstTwoAxes,
+                        threading: ThreadingMode::OverBands,
+                        n_threads: 2,
+                        batch_size: 2,
+                        backend: FftBackendKind::RustFft,
+                    };
+                    let mut plan =
+                        VariantAPlan::new(sphere.clone(), layout.clone(), v_real, cfg).unwrap();
+
+                    // Warmup + benchmark reports separate transpose and local FFT timings.
+                    let report = plan.benchmark(&comm, &psi, &mut out1, 1, 3).unwrap();
+                    assert_eq!(report.samples.len(), 3);
+                    assert!(report.total.min_s <= report.total.median_s);
+                    assert!(report.total.median_s <= report.total.max_s);
+                    assert!(report.transpose.min_s <= report.transpose.median_s);
+                    assert!(report.local_fft.min_s <= report.local_fft.median_s);
+
+                    // Plan cache entries stabilize after warmup.
+                    let cached_before = plan.cached_plan_entries();
+                    assert!(cached_before > 0);
+                    plan.apply_timed(&comm, &psi, &mut out2).unwrap();
+                    assert_eq!(plan.cached_plan_entries(), cached_before);
+
+                    (out1.as_slice().to_vec(), out2.as_slice().to_vec())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (r, (o1, o2)) in outputs.iter().enumerate() {
+        assert_eq!(o1, o2, "rank {r}: repeated run was not bitwise identical");
+    }
+}

@@ -11,9 +11,9 @@ pub mod reference;
 pub mod sphere;
 pub mod variant_a;
 
-pub use comm::{Comm, SerialComm, SimulatedComm};
 #[cfg(feature = "mpi")]
 pub use comm::MpiComm;
+pub use comm::{Comm, SerialComm, SimulatedComm};
 pub use error::FftBenchError;
 pub use layout::{
     BandDistribution, GDistributedLayout, WaveBlockG, synthetic_coeff, synthetic_potential,

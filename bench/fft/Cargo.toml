@@ -19,6 +19,11 @@ path = "src/lib.rs"
 name = "bench-fft"
 path = "src/main.rs"
 
+[[test]]
+name = "mpi_variant_a"
+path = "tests/mpi_variant_a.rs"
+required-features = ["mpi"]
+
 [features]
 default = []
 mpi = ["dep:mpi"]

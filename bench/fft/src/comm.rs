@@ -8,7 +8,7 @@ use num_complex::Complex64;
 use crate::error::FftBenchError;
 
 /// Minimal collective communication interface needed by the FFT benchmark.
-pub trait Comm: Sync {
+pub trait Comm {
     /// Rank index in `0..self.size()`.
     fn rank(&self) -> usize;
 
@@ -219,10 +219,7 @@ impl Comm for SimulatedComm {
                 .reduce_slots
                 .lock()
                 .map_err(|_| FftBenchError::Mpi("simulated reduce mutex poisoned".into()))?;
-            slots
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max)
+            slots.iter().copied().fold(f64::NEG_INFINITY, f64::max)
         };
         self.state.barrier.wait();
         Ok(max_val)
@@ -250,7 +247,7 @@ impl<'a, C: mpi::traits::Communicator> MpiComm<'a, C> {
 }
 
 #[cfg(feature = "mpi")]
-impl<C: mpi::traits::Communicator + Sync> Comm for MpiComm<'_, C> {
+impl<C: mpi::traits::Communicator> Comm for MpiComm<'_, C> {
     fn rank(&self) -> usize {
         self.rank
     }
