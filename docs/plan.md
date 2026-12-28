@@ -56,7 +56,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T3.1 | SCF for norm-conserving data, with start density and start states, energy terms, restart, exchanges between k groups | T0.2, T1.2–T1.4, T2.3–T2.6 | QE tolerance for Si and Al; two groups of two ranks agree with a serial run |
 | T3.2 | Ultrasoft: S and augmentation in the loop | T3.1 | QE tolerance for Si, O and Al; two groups of two ranks agree with a serial run in occupation matrices, augmented density, D and energy |
 | T3.3 | PAW: on-site terms in the loop; collinear spin | T2.7, T3.2 | the energy zero of PAW data in QE settled with isolated atoms (T0.2); QE tolerance for the first set, including magnetic Fe; an antiferromagnetic cell with symmetry on and off; the rank test of T3.2 for PAW |
-| T3.4 | Forces | T3.3 | terms at frozen states and the total after reconvergence, for each dataset kind and for unequal spins; each term equal to the serial one with G vectors split over ranks; QE tolerance |
+| T3.4 | Forces | T3.3 | terms at frozen states and the total after reconvergence, for each dataset kind and for unequal spins; each term equal to the serial one with G vectors split over ranks; reduced and full k mesh agree; QE tolerance |
 | T3.5 | Stress. The explicit formulas are first added to the book with a numerical check | T3.4 | as for forces |
 | T3.6 | `pw.x` input subset, result file, `tenro-cli` | T3.1 | sample inputs run in both programs; unsupported keywords are rejected |
 | T3.7 | Relaxation of atoms and cell | T3.4, T3.5, T3.6 | same minimum as QE, also at a nonzero pressure; warning when augmentation spheres overlap too much |

@@ -110,7 +110,7 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 | | projector derivatives $(\partial\beta^\dagger\psi)^\dagger(D-\varepsilon q)P$ | $\partial\beta^\dagger\psi$ is a local part over the G vectors of a rank, P is the complete sum: **every** rank of the group contracts its part with P, and all parts are added |
 | | products of complete P only | one rank per (k, spin, band, atom), as for $\rho^a_{ij}$ |
 | | on-site terms | the owner of the atom |
-| | total | one global sum over these contributions |
+| | total | one global sum over these contributions; then forces and stress are symmetrized with the group of the k reduction |
 | Wannier overlaps | $M(\mathbf k,\mathbf b)$ | the group of k owns the link. It receives the coefficients of k + b, matched by the identity of G **including the shift** by a reciprocal vector, never by row number, and the amplitudes P of k + b. Smooth part: sum over the group; atom part: one rank per atom |
 | | $A(\mathbf k)$ | inside the group of k: smooth part summed over the group, atom part from one rank per atom |
 | | localization | M, A and eigenvalues to all ranks or to one; first version: one process |
