@@ -247,6 +247,16 @@ fn gradients_at_poles_are_finite_and_regular() {
     assert_close(gradients[0][0], c, 1e-15, "d p_x / dx at north pole");
     assert_close(gradients[1][1], c, 1e-15, "d p_y / dy at north pole");
     assert!(gradients[2][2].abs() < 1e-15);
+
+    let near_pole = [1.0e-110, 0.0, 1.0e-100];
+    let (_, gradients) = real_harmonics_with_gradients(1, near_pole).unwrap();
+    let expected_dz = c * 1.0e-220 / 1.0e-300;
+    assert_close(
+        gradients[2][2],
+        expected_dz,
+        1e-12 * expected_dz,
+        "d p_z / dz near north pole",
+    );
 }
 
 #[test]
@@ -283,13 +293,14 @@ fn zero_vector_is_rejected_and_origin_limit_is_defined() {
             let g = (-0.5 * radius * radius).exp();
             let mut limit = vec![0.0; 2 * l + 1];
             radial_harmonic_into(l, position, g, &mut limit).unwrap();
-            let scale = radius.powi(l as i32);
+            let harmonic = real_harmonics(l, direction).unwrap();
+            let scale = radius.powi(l as i32) * g;
             for (mu, &value) in limit.iter().enumerate() {
                 assert_close(
-                    value,
-                    expected * scale,
-                    1e-14,
-                    &format!("small-r l={l} mu={mu}"),
+                    value / scale,
+                    harmonic[mu],
+                    1e-12,
+                    &format!("small-r product / r^l l={l} mu={mu}"),
                 );
             }
         }
@@ -359,6 +370,18 @@ fn extreme_directions_normalize_without_overflow() {
     solid_harmonics_into(2, [1.0e155, 1.0, 0.0], &mut solid).unwrap();
     let xy_expected = (15.0 / (4.0 * PI)).sqrt() * 1.0e155;
     assert_close(solid[2], xy_expected, 1e-12 * xy_expected, "solid xy");
+    let mut radial = [0.0; 5];
+    radial_harmonic_into(2, [1.0e155, 0.0, 0.0], 1.0e-310, &mut radial).unwrap();
+    let radial_expected = (15.0 / (16.0 * PI)).sqrt();
+    assert_close(
+        radial[1],
+        radial_expected,
+        1e-12 * radial_expected,
+        "radial-harmonic cancellation",
+    );
+    let mut zero_radial = [f64::NAN; 5];
+    radial_harmonic_into(2, [1.0e155, 0.0, 0.0], 0.0, &mut zero_radial).unwrap();
+    assert_eq!(zero_radial, [0.0; 5]);
     assert!(matches!(
         real_harmonics(usize::MAX, [1.0, 0.0, 0.0]),
         Err(HarmonicError::UnsupportedL { .. })

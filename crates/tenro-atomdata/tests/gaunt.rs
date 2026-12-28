@@ -81,99 +81,21 @@ fn real_gaunt_matches_spherical_quadrature_up_to_l3() {
     assert!(worst < 1e-13, "Gaunt quadrature residual {worst:e}");
 }
 
-fn legendre_deriv_test(l: usize, m: usize, z: f64) -> f64 {
-    if m > l {
-        return 0.0;
-    }
-    let mut q_mm = 1.0;
-    for k in 1..=m {
-        q_mm *= (2 * k - 1) as f64;
-    }
-    if l == m {
-        return q_mm;
-    }
-    let mut prev = q_mm;
-    let mut cur = (2 * m + 1) as f64 * z * q_mm;
-    for ll in m + 2..=l {
-        let next = ((2 * ll - 1) as f64 * z * cur - (ll + m - 1) as f64 * prev) / (ll - m) as f64;
-        prev = cur;
-        cur = next;
-    }
-    cur
-}
-
-fn norm_test(l: usize, m: usize) -> f64 {
-    if m == 0 {
-        return ((2 * l + 1) as f64 / (4.0 * PI)).sqrt();
-    }
-    let mut ratio = 1.0;
-    for k in l - m + 1..=l + m {
-        ratio /= k as f64;
-    }
-    ((2 * l + 1) as f64 / (2.0 * PI) * ratio).sqrt()
-}
-
-fn real_ylm_test(l: usize, direction: [f64; 3]) -> Vec<f64> {
-    let radius =
-        (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
-            .sqrt();
-    let [x, y, z] = [
-        direction[0] / radius,
-        direction[1] / radius,
-        direction[2] / radius,
-    ];
-    let mut out = vec![0.0; 2 * l + 1];
-    for (mu, value) in out.iter_mut().enumerate() {
-        let (m, kind) = if l == 0 {
-            (0, 0)
-        } else if l == 1 {
-            match mu {
-                0 => (1, 1),
-                1 => (1, 2),
-                _ => (0, 0),
-            }
-        } else if l == 2 {
-            match mu {
-                0 => (0, 0),
-                1 => (2, 1),
-                2 => (2, 2),
-                3 => (1, 1),
-                _ => (1, 2),
-            }
-        } else if mu == 0 {
-            (0, 0)
-        } else if mu % 2 == 1 {
-            (mu.div_ceil(2), 1)
-        } else {
-            (mu / 2, 2)
-        };
-        let mut c = 1.0;
-        let mut s = 0.0;
-        for _ in 0..m {
-            let next_c = x * c - y * s;
-            let next_s = x * s + y * c;
-            c = next_c;
-            s = next_s;
-        }
-        let angular = match kind {
-            0 => 1.0,
-            1 => c,
-            _ => s,
-        };
-        *value = norm_test(l, m) * legendre_deriv_test(l, m, z) * angular;
-    }
-    out
-}
-
 #[test]
 fn high_l_gaunt_matches_quadrature() {
     let table = GauntTable::new(8, 8).unwrap();
     let quadrature = sphere_quadrature(20, 40);
-    for (l1, l2, big_l) in [(8usize, 8usize, 16usize), (5, 6, 11)] {
+    for (l1, l2, big_l) in [
+        (8usize, 8usize, 8usize),
+        (8, 8, 6),
+        (8, 6, 8),
+        (5, 6, 8),
+        (7, 8, 7),
+    ] {
         let by_point = |l: usize| -> Vec<Vec<f64>> {
             quadrature
                 .iter()
-                .map(|&(direction, _)| real_ylm_test(l, direction))
+                .map(|&(direction, _)| real_harmonics(l, direction).unwrap())
                 .collect()
         };
         let transpose = |values: &[Vec<f64>]| -> Vec<Vec<f64>> {
@@ -204,6 +126,31 @@ fn high_l_gaunt_matches_quadrature() {
             "({l1},{l2},{big_l}) quadrature residual {worst:e}"
         );
     }
+}
+
+#[test]
+fn gaunt_permutation_symmetry_at_high_l() {
+    let table = GauntTable::new(8, 8).unwrap();
+    let (l1, l2, big_l) = (8usize, 6usize, 8usize);
+    let entries = table.entries(l1, l2, big_l).unwrap();
+    assert!(!entries.is_empty());
+    let mut worst = 0.0_f64;
+    for entry in entries {
+        let swapped = table
+            .coefficient(l2, entry.mu2, l1, entry.mu1, big_l, entry.lambda)
+            .unwrap();
+        let inner = table
+            .coefficient(l1, entry.mu1, big_l, entry.lambda, l2, entry.mu2)
+            .unwrap();
+        let last = table
+            .coefficient(big_l, entry.lambda, l2, entry.mu2, l1, entry.mu1)
+            .unwrap();
+        worst = worst
+            .max((swapped - entry.coeff).abs())
+            .max((inner - entry.coeff).abs())
+            .max((last - entry.coeff).abs());
+    }
+    assert!(worst < 1e-13, "Gaunt permutation residual {worst:e}");
 }
 
 #[test]

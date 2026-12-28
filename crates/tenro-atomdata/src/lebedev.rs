@@ -4,7 +4,7 @@
 //! normalized so `Σ_a w_a = 4π`.
 //!
 //! Derived from shinaoka/sphaira-rs `crates/sphaira-grid/src/xc/lebedev.rs`
-//! at commit e0bd310710257a041a76ebaf1779b70bde75a5c8.
+//! at commit 8daaddca4d00e7e6a52b92b50c5eb8bfc1011f4d.
 //! Copyright (c) 2026 Hiroshi Shinaoka and contributors.
 //! SPDX-License-Identifier: MIT
 

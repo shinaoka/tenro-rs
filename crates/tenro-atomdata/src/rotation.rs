@@ -180,6 +180,10 @@ fn rotation_matrix_with_rule(
 ///
 /// `S_{l,mu}(R r) = Σ_nu matrix[mu, nu] S_{l,nu}(r)`.
 ///
+/// Orthogonality and composition hold to rounding for orthogonal input
+/// matrices. An input accepted only within the `1e-10` validation tolerance
+/// yields a matrix with a correspondingly larger residual.
+///
 /// # Errors
 ///
 /// Returns [`RotationError::UnsupportedL`] if `l > MAX_HARMONIC_L`,

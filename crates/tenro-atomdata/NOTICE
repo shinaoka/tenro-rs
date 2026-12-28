@@ -8,6 +8,9 @@ Ported files:
   crates/tenro-atomdata/src/harmonics.rs   <- src/core/sf/specfunc.hpp, src/core/sht/sht.cpp
   crates/tenro-atomdata/src/gaunt.rs       <- src/core/sht/gaunt.hpp (sparse storage; coefficients from published 3j formula)
 
+The named SIRIUS files carry the BSD-3-Clause header and name no further upstream origin.
+The GSL-based functions of specfunc.hpp and the GSL-based gaunt_yyy routine are not ported.
+
 Copyright (c), ETH Zurich. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -40,7 +43,9 @@ tenro-atomdata also contains code derived from shinaoka/sphaira-rs.
 Source: https://github.com/shinaoka/sphaira-rs
 Commit: 8daaddca4d00e7e6a52b92b50c5eb8bfc1011f4d
 Derived files:
-  crates/tenro-atomdata/src/lebedev.rs <- crates/sphaira-grid/src/xc/lebedev.rs
+  crates/tenro-atomdata/src/harmonics.rs <- crates/sphaira-atomdata/src/ylm/mod.rs
+  crates/tenro-atomdata/src/gaunt.rs     <- crates/sphaira-twocenter/src/gaunt.rs
+  crates/tenro-atomdata/src/lebedev.rs   <- crates/sphaira-grid/src/xc/lebedev.rs
 
 Copyright (c) 2026 Hiroshi Shinaoka and contributors.
 Licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).

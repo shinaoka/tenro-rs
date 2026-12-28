@@ -6,7 +6,13 @@
 //! 035af6f177f761aa2eb9fdb94b30921f9c0a6b2e; the GSL-based `gaunt_yyy` of
 //! SIRIUS is not used.
 //! Copyright (c), ETH Zurich. All rights reserved.
-//! SPDX-License-Identifier: BSD-3-Clause
+//!
+//! Portions also derived from shinaoka/sphaira-rs
+//! `crates/sphaira-twocenter/src/gaunt.rs` at commit
+//! 8daaddca4d00e7e6a52b92b50c5eb8bfc1011f4d.
+//! Copyright (c) 2026 Hiroshi Shinaoka and contributors.
+//! Licensed under MIT OR Apache-2.0.
+//! SPDX-License-Identifier: BSD-3-Clause AND MIT
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::fmt;

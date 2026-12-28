@@ -6,7 +6,13 @@
 //! 035af6f177f761aa2eb9fdb94b30921f9c0a6b2e, reordered and extended for the
 //! book's real harmonics and pole-safe Cartesian gradients.
 //! Copyright (c), ETH Zurich. All rights reserved.
-//! SPDX-License-Identifier: BSD-3-Clause
+//!
+//! Portions also derived from shinaoka/sphaira-rs
+//! `crates/sphaira-atomdata/src/ylm/mod.rs` at commit
+//! 8daaddca4d00e7e6a52b92b50c5eb8bfc1011f4d.
+//! Copyright (c) 2026 Hiroshi Shinaoka and contributors.
+//! Licensed under MIT OR Apache-2.0.
+//! SPDX-License-Identifier: BSD-3-Clause AND MIT
 
 use std::f64::consts::PI;
 use std::fmt;
@@ -452,11 +458,23 @@ pub fn real_harmonics_with_gradients_into(
     let (u, scaled_radius, max_abs) = normalize_position(position)?;
     core_into(l, u, values, Some(gradients));
     for g in gradients.iter_mut() {
-        let radial = g[0] * u[0] + g[1] * u[1] + g[2] * u[2];
+        // (u x g) x u avoids the cancellation of g - (g . u) u near an axis,
+        // where u's largest component rounds to 1 and the small tangential
+        // component would otherwise be lost.
+        let cross = [
+            u[1] * g[2] - u[2] * g[1],
+            u[2] * g[0] - u[0] * g[2],
+            u[0] * g[1] - u[1] * g[0],
+        ];
+        let projected = [
+            cross[1] * u[2] - cross[2] * u[1],
+            cross[2] * u[0] - cross[0] * u[2],
+            cross[0] * u[1] - cross[1] * u[0],
+        ];
         *g = [
-            (g[0] - radial * u[0]) / scaled_radius / max_abs,
-            (g[1] - radial * u[1]) / scaled_radius / max_abs,
-            (g[2] - radial * u[2]) / scaled_radius / max_abs,
+            projected[0] / scaled_radius / max_abs,
+            projected[1] / scaled_radius / max_abs,
+            projected[2] / scaled_radius / max_abs,
         ];
     }
     Ok(())
@@ -598,9 +616,52 @@ pub fn radial_harmonic_into(
     if !radial_over_r_l.is_finite() {
         return Err(HarmonicError::NonFiniteInput { index: 0 });
     }
-    solid_harmonics_into(l, position, out)?;
+    validate_l(l)?;
+    let expected = 2 * l + 1;
+    if out.len() != expected {
+        return Err(HarmonicError::ValuesLengthMismatch {
+            expected,
+            actual: out.len(),
+        });
+    }
+    validate_position(position)?;
+    let max_abs = position[0]
+        .abs()
+        .max(position[1].abs())
+        .max(position[2].abs());
+    if max_abs == 0.0 {
+        out.fill(0.0);
+        if l == 0 {
+            out[0] = radial_over_r_l * INV_SQRT_4PI;
+        }
+        return Ok(());
+    }
+    let scaled = [
+        position[0] / max_abs,
+        position[1] / max_abs,
+        position[2] / max_abs,
+    ];
+    let scaled_radius = scaled[0].hypot(scaled[1]).hypot(scaled[2]);
+    let unit = [
+        scaled[0] / scaled_radius,
+        scaled[1] / scaled_radius,
+        scaled[2] / scaled_radius,
+    ];
+    core_into(l, unit, out, None);
+    // Combine g with r^l = (max_abs * scaled_radius)^l before multiplying
+    // the harmonic, so a tiny g and a huge r^l cancel without overflowing
+    // an intermediate solid harmonic.
+    let mut scale = radial_over_r_l;
+    for _ in 0..l {
+        scale *= max_abs;
+    }
+    for _ in 0..l {
+        scale *= scaled_radius;
+    }
     for value in out.iter_mut() {
-        *value *= radial_over_r_l;
+        if *value != 0.0 {
+            *value *= scale;
+        }
     }
     Ok(())
 }
