@@ -295,7 +295,7 @@ fn packed_pair_index(i: usize, j: usize) -> usize {
     b * (b + 1) / 2 + a
 }
 
-fn allowed_pair_l(li: usize, lj: usize) -> impl Iterator<Item = usize> {
+pub(crate) fn allowed_pair_l(li: usize, lj: usize) -> impl Iterator<Item = usize> {
     let first = li.abs_diff(lj);
     let last = li + lj;
     (first..=last).step_by(2)

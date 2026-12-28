@@ -7,7 +7,9 @@ pub mod harmonics;
 pub mod lebedev;
 pub mod radial_grid;
 pub mod rotation;
+pub mod species;
 pub mod spline;
+pub mod synthetic;
 pub mod transform;
 
 pub use bessel::{
@@ -23,6 +25,10 @@ pub use harmonics::{
 pub use lebedev::{DEFAULT_LEBEDEV_POINTS, LebedevError, LebedevRule, SUPPORTED_LEBEDEV_ORDERS};
 pub use radial_grid::{RadialGrid, RadialGridError};
 pub use rotation::{RotationError, rotation_matrices, rotation_matrix};
+pub use species::{
+    AtomicGuess, Augmentation, Channel, Convention, CoreDensity, DatasetKind, DeltaIjl,
+    LocalPotential, Matrix, PartialWaves, Provenance, Species, SpeciesError, StartOrbital, XcLabel,
+};
 pub use spline::{CubicSpline, SplineError};
 pub use transform::{
     AugmentationTransform, ComplexValue, OverlapTransform, PairRadialFunction, PairTransformError,
