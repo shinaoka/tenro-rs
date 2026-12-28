@@ -12,7 +12,7 @@ into place. A hash mismatch is an error.
 
 Usage:
   python3 scripts/fetch-datasets.py --check
-  python3 scripts/fetch-datasets.py [--only ID ...] [--cache DIR]
+  python3 scripts/fetch-datasets.py [--only ID[,ID...] ...] [--cache DIR]
 """
 
 from __future__ import annotations
@@ -403,8 +403,8 @@ def main(argv: list[str] | None = None) -> int:
         "--only",
         action="append",
         default=[],
-        metavar="ID",
-        help="fetch only this dataset id (may be repeated)",
+        metavar="ID[,ID...]",
+        help="fetch only these dataset ids (may be repeated or comma-separated)",
     )
     args = parser.parse_args(argv)
 
@@ -417,7 +417,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"fetch-datasets: ok: {len(datasets)} datasets, {len(calculations)} calculations"
             )
             return 0
-        selected = args.only or list(datasets)
+        if args.only:
+            selected = []
+            for value in args.only:
+                parts = [part.strip() for part in value.split(",")]
+                if any(not part for part in parts):
+                    raise DatasetError(f"empty dataset id in --only {value!r}")
+                selected.extend(parts)
+        else:
+            selected = list(datasets)
         missing = [dataset_id for dataset_id in selected if dataset_id not in datasets]
         if missing:
             raise DatasetError(f"unknown dataset id(s): {', '.join(missing)}")

@@ -236,6 +236,41 @@ datasets = ["si-paw-pbe"]
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("fetch-datasets: ok: 1 datasets (0 fetched, 1 cached)", result.stdout)
 
+    def test_only_accepts_comma_separated_ids(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        module = self.load_script_module()
+        cache = self.root / "cache"
+        called: list[str] = []
+
+        def fake_fetch_one(entry, _cache):
+            called.append(entry["id"])
+            return "fetched"
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(module, "fetch_one", side_effect=fake_fetch_one),
+            redirect_stdout(stdout),
+        ):
+            result = module.main(
+                [
+                    "--manifest",
+                    str(self.manifest),
+                    "--calculations",
+                    str(self.calculations),
+                    "--cache",
+                    str(cache),
+                    "--only",
+                    "si-nc-lda,si-paw-pbe",
+                ]
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(called, ["si-nc-lda", "si-paw-pbe"])
+        self.assertIn("fetch-datasets: ok: 2 datasets (2 fetched, 0 cached)", stdout.getvalue())
+
     def test_wrong_hash_is_an_error(self) -> None:
         _, cache, digest = self.prepare_local_download()
         self.replace_in_dataset(
