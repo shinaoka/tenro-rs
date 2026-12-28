@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,18 +41,97 @@ def upsert_dependency(text: str, dependency: str, value: str) -> str:
     return "".join(lines)
 
 
+WORKSPACE_MANIFEST = """[workspace]
+members = [
+    "crates/tenro-atomdata",
+    "crates/tenro-crystal",
+    "crates/tenro-scf-tools",
+    "crates/tenro-wannier",
+    "crates/tenro-onsite",
+    "crates/tenro-planewave",
+    "crates/tenro",
+]
+resolver = "3"
+
+[workspace.dependencies]
+moyo = "0.23.0"
+tenferro-mpi = "0.19.0"
+"""
+
+ARCHITECTURE = """# Architecture fixture
+
+## Crates
+
+| Crate | Contents | Depends on | MPI / GPU |
+|---|---|---|---|
+| `tenro-atomdata` | fixture | — | no / no |
+| `tenro-crystal` | fixture | — | no / no |
+| `tenro-scf-tools` | fixture | — | no / no |
+| `tenro-wannier` | fixture | `crystal` | no / no |
+| `tenro-onsite` | fixture | `atomdata` | no / optional |
+| `tenro-planewave` | fixture | `atomdata`, `crystal` | yes / yes |
+| `tenro` | fixture | all | yes / yes |
+
+External: tenferro, pencil-rs, dlinalg-rs, rsmpi-rt, moyo, xcx, threadteam.
+"""
+
+
 class CheckDepsTest(unittest.TestCase):
     def setUp(self) -> None:
         self._temp = tempfile.TemporaryDirectory()
         self.root = Path(self._temp.name) / "workspace"
-        shutil.copytree(
-            REPO_ROOT,
-            self.root,
-            ignore=shutil.ignore_patterns(".git", "target", "__pycache__"),
-        )
+        self.write_synthetic_workspace()
 
     def tearDown(self) -> None:
         self._temp.cleanup()
+
+    def write_synthetic_workspace(self) -> None:
+        self.root.mkdir()
+        (self.root / "Cargo.toml").write_text(WORKSPACE_MANIFEST, encoding="utf-8")
+        docs = self.root / "docs"
+        docs.mkdir()
+        (docs / "architecture.md").write_text(ARCHITECTURE, encoding="utf-8")
+        crates = [
+            ("tenro-atomdata", []),
+            ("tenro-crystal", []),
+            ("tenro-scf-tools", []),
+            ("tenro-wannier", [("tenro-crystal", "../tenro-crystal")]),
+            ("tenro-onsite", [("tenro-atomdata", "../tenro-atomdata")]),
+            (
+                "tenro-planewave",
+                [
+                    ("tenro-atomdata", "../tenro-atomdata"),
+                    ("tenro-crystal", "../tenro-crystal"),
+                ],
+            ),
+            (
+                "tenro",
+                [
+                    ("tenro-atomdata", "../tenro-atomdata"),
+                    ("tenro-crystal", "../tenro-crystal"),
+                    ("tenro-scf-tools", "../tenro-scf-tools"),
+                    ("tenro-wannier", "../tenro-wannier"),
+                    ("tenro-onsite", "../tenro-onsite"),
+                    ("tenro-planewave", "../tenro-planewave"),
+                ],
+            ),
+        ]
+        for name, dependencies in crates:
+            crate = self.root / "crates" / name
+            (crate / "src").mkdir(parents=True)
+            lines = [
+                "[package]",
+                f'name = "{name}"',
+                'version = "0.1.0"',
+                'edition = "2024"',
+                'license = "MIT"',
+                "",
+                "[dependencies]",
+            ]
+            for dependency, path in dependencies:
+                lines.append(f'{dependency} = {{ path = "{path}" }}')
+            (crate / "Cargo.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (crate / "src" / "lib.rs").write_text("//! Fixture crate.\n", encoding="utf-8")
 
     def run_check(self) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
