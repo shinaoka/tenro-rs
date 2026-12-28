@@ -1287,6 +1287,9 @@ dependencies = [
 name = "tenro-wannier"
 version = "0.1.0"
 dependencies = [
+ "tenferro-cpu",
+ "tenferro-linalg",
+ "tenferro-tensor",
  "tenro-crystal",
 ]
 
