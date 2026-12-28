@@ -129,8 +129,9 @@ impl CellImages {
     /// primitive lattice coordinates. The search starts at
     /// `options.max_cell` and grows while a minimizing image lies on its
     /// boundary or the box does not yet cover the bounding ellipsoid of all
-    /// images within the distance tolerance of the minimum. Every image class
-    /// modulo the mesh must contain exactly its degeneracy in images.
+    /// images within the distance tolerance of the minimum. The selected set is
+    /// then checked against a separate enumeration of that ellipsoid, so a
+    /// truncated search is an error and not a silently smaller image set.
     ///
     /// # Errors
     ///
@@ -188,46 +189,14 @@ impl CellImages {
         }
 
         let tolerance = options.distance_tolerance;
-        // Supercell lattice rows: S_i = dims_i * lattice_i. A point r = q + t*dims
-        // has Cartesian coordinates r_cart = q_cart + t^T S, so the bound on t
-        // for a given |r_cart| follows from S^{-1}.
-        let mut supercell = [[0.0_f64; 3]; 3];
-        for axis in 0..3 {
-            let scale = dims_i64[axis] as f64;
-            for component in 0..3 {
-                supercell[axis][component] = lattice[axis][component] * scale;
-            }
-        }
-        let inverse = invert_3x3(supercell).ok_or(WannierError::IncompleteCellImages {
-            context: "supercell lattice is singular",
-        })?;
-        let mut inverse_column_norms = [0.0_f64; 3];
-        for axis in 0..3 {
-            let norm_sq: f64 = (0..3)
-                .map(|row| inverse[row][axis] * inverse[row][axis])
-                .sum();
-            inverse_column_norms[axis] = norm_sq.sqrt();
-            if !inverse_column_norms[axis].is_finite() {
-                return Err(WannierError::IncompleteCellImages {
-                    context: "adaptive image search overflow",
-                });
-            }
-        }
+        let (inverse, inverse_column_norms) = supercell_inverse(lattice, dims_i64)?;
 
         let mut included: Vec<([i32; 3], u32)> = Vec::new();
         for q0 in 0..dims_i64[0] {
             for q1 in 0..dims_i64[1] {
                 for q2 in 0..dims_i64[2] {
                     let q = [q0, q1, q2];
-                    let q_cart = lattice_cartesian(lattice, q);
-                    let mut t_center = [0.0_f64; 3];
-                    for axis in 0..3 {
-                        let mut sum = 0.0_f64;
-                        for row in 0..3 {
-                            sum += q_cart[row] * inverse[row][axis];
-                        }
-                        t_center[axis] = -sum;
-                    }
+                    let t_center = ellipsoid_center(lattice_cartesian(lattice, q), inverse);
                     let mut box_size = max_cell;
                     let mut growth = 0_u32;
                     loop {
@@ -322,40 +291,7 @@ impl CellImages {
             }
         }
 
-        // Check completeness per class modulo the mesh: every class must
-        // contain exactly its degeneracy in images.
-        let mut classes: HashMap<[i64; 3], (u32, usize)> = HashMap::new();
-        for (r, degeneracy) in &included {
-            let class = [
-                i64::from(r[0]).rem_euclid(dims_i64[0]),
-                i64::from(r[1]).rem_euclid(dims_i64[1]),
-                i64::from(r[2]).rem_euclid(dims_i64[2]),
-            ];
-            let entry = classes.entry(class).or_insert((*degeneracy, 0));
-            if entry.0 != *degeneracy {
-                return Err(WannierError::IncompleteCellImages {
-                    context: "inconsistent degeneracy inside an image class",
-                });
-            }
-            entry.1 += 1;
-        }
-        for q0 in 0..dims_i64[0] {
-            for q1 in 0..dims_i64[1] {
-                for q2 in 0..dims_i64[2] {
-                    let class = [q0, q1, q2];
-                    let Some((degeneracy, count)) = classes.get(&class) else {
-                        return Err(WannierError::IncompleteCellImages {
-                            context: "missing image class",
-                        });
-                    };
-                    if *count != *degeneracy as usize {
-                        return Err(WannierError::IncompleteCellImages {
-                            context: "image count differs from degeneracy",
-                        });
-                    }
-                }
-            }
-        }
+        check_image_completeness(lattice, dims_i64, tolerance, &included)?;
         included.sort_by_key(|(r, _)| (r[0], r[1], r[2]));
         let (r_vectors, degeneracies): (Vec<_>, Vec<_>) = included.into_iter().unzip();
         Self::new(r_vectors, degeneracies)
@@ -837,6 +773,154 @@ fn offset_image(q: [i64; 3], t: [i64; 3], dims: [i64; 3]) -> Result<[i64; 3]> {
             })?;
     }
     Ok(r)
+}
+
+/// Inverse of the supercell lattice and the Euclidean norms of its columns.
+///
+/// The supercell lattice rows are `S_i = dims_i * lattice_i`. A point
+/// `r = q + t * dims` has Cartesian coordinates `r_cart = q_cart + t^T S`, so
+/// the bound on `t` for a given `|r_cart|` follows from `S^{-1}`.
+fn supercell_inverse(lattice: Matrix3, dims: [i64; 3]) -> Result<(Matrix3, [f64; 3])> {
+    let mut supercell = [[0.0_f64; 3]; 3];
+    for axis in 0..3 {
+        let scale = dims[axis] as f64;
+        for component in 0..3 {
+            supercell[axis][component] = lattice[axis][component] * scale;
+        }
+    }
+    let inverse = invert_3x3(supercell).ok_or(WannierError::IncompleteCellImages {
+        context: "supercell lattice is singular",
+    })?;
+    let mut column_norms = [0.0_f64; 3];
+    for axis in 0..3 {
+        let norm_sq: f64 = (0..3)
+            .map(|row| inverse[row][axis] * inverse[row][axis])
+            .sum();
+        column_norms[axis] = norm_sq.sqrt();
+        if !column_norms[axis].is_finite() {
+            return Err(WannierError::IncompleteCellImages {
+                context: "adaptive image search overflow",
+            });
+        }
+    }
+    Ok((inverse, column_norms))
+}
+
+/// Real-valued supercell translation `t` that moves `q_cart` to the origin.
+fn ellipsoid_center(q_cart: [f64; 3], inverse: Matrix3) -> [f64; 3] {
+    let mut center = [0.0_f64; 3];
+    for axis in 0..3 {
+        let mut sum = 0.0_f64;
+        for row in 0..3 {
+            sum += q_cart[row] * inverse[row][axis];
+        }
+        center[axis] = -sum;
+    }
+    center
+}
+
+/// Checks that `images` holds every Wigner-Seitz image of every mesh class.
+///
+/// The check does not use the search box. For each class it takes the shortest
+/// distance `d` found in `images` and enumerates all supercell translations in
+/// the bounding box of the ellipsoid `|q_cart + t^T S| <= d + tolerance`. Every
+/// image at least as short as `d + tolerance` lies there, even if `d` is not
+/// the true minimum, so a shorter image or a missing tie is always seen.
+fn check_image_completeness(
+    lattice: Matrix3,
+    dims: [i64; 3],
+    tolerance: f64,
+    images: &[([i32; 3], u32)],
+) -> Result<()> {
+    struct Class {
+        degeneracy: u32,
+        count: usize,
+        shortest: f64,
+        longest: f64,
+    }
+
+    let (inverse, column_norms) = supercell_inverse(lattice, dims)?;
+    let mut classes: HashMap<[i64; 3], Class> = HashMap::new();
+    for (r, degeneracy) in images {
+        let r = r.map(i64::from);
+        let key = [
+            r[0].rem_euclid(dims[0]),
+            r[1].rem_euclid(dims[1]),
+            r[2].rem_euclid(dims[2]),
+        ];
+        let r_cart = lattice_cartesian(lattice, r);
+        let distance = dot(r_cart, r_cart).sqrt();
+        let class = classes.entry(key).or_insert(Class {
+            degeneracy: *degeneracy,
+            count: 0,
+            shortest: distance,
+            longest: distance,
+        });
+        if class.degeneracy != *degeneracy {
+            return Err(WannierError::IncompleteCellImages {
+                context: "inconsistent degeneracy inside an image class",
+            });
+        }
+        class.count += 1;
+        class.shortest = class.shortest.min(distance);
+        class.longest = class.longest.max(distance);
+    }
+    for q0 in 0..dims[0] {
+        for q1 in 0..dims[1] {
+            for q2 in 0..dims[2] {
+                let q = [q0, q1, q2];
+                let Some(class) = classes.get(&q) else {
+                    return Err(WannierError::IncompleteCellImages {
+                        context: "missing image class",
+                    });
+                };
+                if class.count != class.degeneracy as usize {
+                    return Err(WannierError::IncompleteCellImages {
+                        context: "image count differs from degeneracy",
+                    });
+                }
+                if class.longest - class.shortest >= tolerance {
+                    return Err(WannierError::IncompleteCellImages {
+                        context: "image class holds an image that is not shortest",
+                    });
+                }
+                let center = ellipsoid_center(lattice_cartesian(lattice, q), inverse);
+                let radius = class.shortest + tolerance;
+                let mut lower = [0_i64; 3];
+                let mut upper = [0_i64; 3];
+                for axis in 0..3 {
+                    let extent = radius * column_norms[axis];
+                    // Rounding outwards only adds candidates; the distance decides.
+                    lower[axis] = (center[axis] - extent).floor() as i64;
+                    upper[axis] = (center[axis] + extent).ceil() as i64;
+                }
+                let mut ties = 0_usize;
+                for t0 in lower[0]..=upper[0] {
+                    for t1 in lower[1]..=upper[1] {
+                        for t2 in lower[2]..=upper[2] {
+                            let r = offset_image(q, [t0, t1, t2], dims)?;
+                            let r_cart = lattice_cartesian(lattice, r);
+                            let difference = dot(r_cart, r_cart).sqrt() - class.shortest;
+                            if difference < 0.0 {
+                                return Err(WannierError::IncompleteCellImages {
+                                    context: "a shorter image lies outside the searched box",
+                                });
+                            }
+                            if difference < tolerance {
+                                ties += 1;
+                            }
+                        }
+                    }
+                }
+                if ties != class.count {
+                    return Err(WannierError::IncompleteCellImages {
+                        context: "a tied image lies outside the searched box",
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn invert_3x3(matrix: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {

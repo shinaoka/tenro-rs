@@ -6,7 +6,7 @@ use tenferro_linalg::LinalgOps;
 use tenferro_tensor::{Complex64, TypedTensor};
 use tenro_crystal::{Matrix3, UniformMesh};
 
-use super::{CellImages, ImageOptions, WannierHamiltonian};
+use super::{CellImages, ImageOptions, WannierHamiltonian, check_image_completeness};
 use crate::files::{read_hr_dat, write_hr_dat};
 use crate::{ComplexMatrix, WannierError};
 
@@ -113,29 +113,83 @@ fn hermitian_gauge_and_eigenvalues(h: &ComplexMatrix) -> (Vec<f64>, ComplexMatri
     (eigenvalues, u)
 }
 
-fn assert_complete_images(images: &CellImages, dims: [usize; 3]) {
-    let mut classes: BTreeMap<[i32; 3], (u32, usize)> = BTreeMap::new();
-    for (r, &degeneracy) in images.r_vectors().iter().zip(images.degeneracies()) {
-        let class = [
-            r[0].rem_euclid(dims[0] as i32),
-            r[1].rem_euclid(dims[1] as i32),
-            r[2].rem_euclid(dims[2] as i32),
-        ];
-        let entry = classes.entry(class).or_insert((degeneracy, 0));
-        assert_eq!(entry.0, degeneracy, "class {class:?}");
-        entry.1 += 1;
+/// Wigner-Seitz images from a plain scan of a fixed box of supercell
+/// translations, much larger than any image of the cells tested here needs.
+/// It shares no code with the adaptive search or its completeness check.
+fn reference_images(lattice: Matrix3, dims: [usize; 3]) -> BTreeMap<[i32; 3], u32> {
+    const REACH: i32 = 10;
+    let tolerance = ImageOptions::default().distance_tolerance;
+    let dims = dims.map(|value| value as i32);
+    let mut reference = BTreeMap::new();
+    for q0 in 0..dims[0] {
+        for q1 in 0..dims[1] {
+            for q2 in 0..dims[2] {
+                let mut candidates = Vec::new();
+                for t0 in -REACH..=REACH {
+                    for t1 in -REACH..=REACH {
+                        for t2 in -REACH..=REACH {
+                            let r = [q0 + t0 * dims[0], q1 + t1 * dims[1], q2 + t2 * dims[2]];
+                            let norm_sq: f64 = (0..3)
+                                .map(|c| {
+                                    let x: f64 =
+                                        (0..3).map(|row| f64::from(r[row]) * lattice[row][c]).sum();
+                                    x * x
+                                })
+                                .sum();
+                            candidates.push((norm_sq.sqrt(), r));
+                        }
+                    }
+                }
+                let shortest = candidates
+                    .iter()
+                    .fold(f64::INFINITY, |least, (distance, _)| least.min(*distance));
+                candidates.retain(|(distance, _)| distance - shortest < tolerance);
+                let degeneracy = candidates.len() as u32;
+                reference.extend(candidates.into_iter().map(|(_, r)| (r, degeneracy)));
+            }
+        }
     }
-    let n_k = dims[0] * dims[1] * dims[2];
-    assert_eq!(classes.len(), n_k);
-    for (class, (degeneracy, count)) in classes {
-        assert_eq!(count, degeneracy as usize, "class {class:?}");
-    }
-    let sum: f64 = images
-        .degeneracies()
+    reference
+}
+
+fn assert_complete_images(images: &CellImages, lattice: Matrix3, dims: [usize; 3]) {
+    let selected: BTreeMap<[i32; 3], u32> = images
+        .r_vectors()
         .iter()
-        .map(|&degeneracy| 1.0 / degeneracy as f64)
-        .sum();
-    assert!((sum - n_k as f64).abs() < 1.0e-12, "sum {sum} vs {n_k}");
+        .copied()
+        .zip(images.degeneracies().iter().copied())
+        .collect();
+    assert_eq!(selected.len(), images.len(), "duplicate image");
+    assert_eq!(selected, reference_images(lattice, dims), "dims {dims:?}");
+}
+
+fn assert_literal_images(
+    lattice: Matrix3,
+    dims: [usize; 3],
+    max_cell: usize,
+    expected: &[([i32; 3], u32)],
+) {
+    let options = ImageOptions {
+        max_cell,
+        ..ImageOptions::default()
+    };
+    let images = CellImages::wigner_seitz(lattice, dims, &options).unwrap();
+    let selected: Vec<([i32; 3], u32)> = images
+        .r_vectors()
+        .iter()
+        .copied()
+        .zip(images.degeneracies().iter().copied())
+        .collect();
+    assert_eq!(selected, expected);
+}
+
+/// Largest supercell translation, in any direction, that takes the mesh
+/// representative `0 <= q < dims` to `r`.
+fn translation_reach(r: [i32; 3], dims: [usize; 3]) -> usize {
+    (0..3)
+        .map(|axis| r[axis].div_euclid(dims[axis] as i32).unsigned_abs() as usize)
+        .max()
+        .unwrap()
 }
 
 fn rotated_diagonal(energies: &[f64], u: &ComplexMatrix) -> ComplexMatrix {
@@ -534,7 +588,7 @@ fn anisotropic_and_skewed_cells_use_adaptive_complete_images() {
     for (lattice, dims, options, seed) in cases {
         let mesh = UniformMesh::new(dims, [0.0, 0.0, 0.0]).unwrap();
         let images = CellImages::wigner_seitz(lattice, dims, &options).unwrap();
-        assert_complete_images(&images, dims);
+        assert_complete_images(&images, lattice, dims);
         let (eigenvalues, gauge, expected) = sample_gauge(&mesh, 2, seed);
         let hamiltonian =
             WannierHamiltonian::from_gauge(lattice, &mesh, &eigenvalues, &gauge, &options).unwrap();
@@ -548,6 +602,146 @@ fn anisotropic_and_skewed_cells_use_adaptive_complete_images() {
             );
         }
     }
+}
+
+// Literal image sets below were computed by an exhaustive scan of the supercell
+// translations |t_i| <= 10 and are unchanged for |t_i| <= 14.
+
+const FCC: Matrix3 = [[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]];
+
+const FCC_1X1X8_IMAGES: [([i32; 3], u32); 21] = [
+    ([-2, -1, 4], 6),
+    ([-1, -2, 4], 6),
+    ([-1, -1, 2], 3),
+    ([-1, -1, 3], 1),
+    ([-1, -1, 4], 6),
+    ([-1, 0, 1], 3),
+    ([-1, 0, 2], 3),
+    ([0, -1, 1], 3),
+    ([0, -1, 2], 3),
+    ([0, 0, -1], 3),
+    ([0, 0, 0], 1),
+    ([0, 0, 1], 3),
+    ([0, 1, -2], 3),
+    ([0, 1, -1], 3),
+    ([1, 0, -2], 3),
+    ([1, 0, -1], 3),
+    ([1, 1, -4], 6),
+    ([1, 1, -3], 1),
+    ([1, 1, -2], 3),
+    ([1, 2, -4], 6),
+    ([2, 1, -4], 6),
+];
+
+#[test]
+fn fcc_images_grow_beyond_an_initial_box_of_one() {
+    let dims = [1, 1, 8];
+    // Four of the six ties of the class (0, 0, 4) need |t| = 2.
+    for tie in [[-2, -1, 4], [-1, -2, 4], [1, 2, -4], [2, 1, -4]] {
+        assert!(translation_reach(tie, dims) > 1);
+        assert!(FCC_1X1X8_IMAGES.contains(&(tie, 6)));
+    }
+    assert_literal_images(FCC, dims, 1, &FCC_1X1X8_IMAGES);
+}
+
+#[test]
+fn hexagonal_images_grow_beyond_an_initial_box_of_two() {
+    let dims = [1, 12, 1];
+    let expected = [
+        ([-3, -6, 0], 2),
+        ([-3, -5, 0], 2),
+        ([-2, -5, 0], 2),
+        ([-2, -4, 0], 1),
+        ([-2, -3, 0], 2),
+        ([-1, -3, 0], 2),
+        ([-1, -2, 0], 1),
+        ([-1, -1, 0], 2),
+        ([0, -1, 0], 2),
+        ([0, 0, 0], 1),
+        ([0, 1, 0], 2),
+        ([1, 1, 0], 2),
+        ([1, 2, 0], 1),
+        ([1, 3, 0], 2),
+        ([2, 3, 0], 2),
+        ([2, 4, 0], 1),
+        ([2, 5, 0], 2),
+        ([3, 5, 0], 2),
+        ([3, 6, 0], 2),
+    ];
+    // Images with |a1 component| = 3 need |t| = 3, outside the initial box.
+    // (3, 5, 0) is the missing tie of (2, 5, 0), and (-3, -5, 0) of (-2, -5, 0).
+    for tie in [[-3, -6, 0], [-3, -5, 0], [3, 5, 0], [3, 6, 0]] {
+        assert!(translation_reach(tie, dims) > 2);
+        assert!(expected.contains(&(tie, 2)));
+    }
+    assert_literal_images(hexagonal_lattice(1.0, 1.6), dims, 2, &expected);
+}
+
+#[test]
+fn skewed_images_grow_although_no_minimizer_is_on_the_box_boundary() {
+    // a2 = 3.5 a1 + 0.5 y, so |7 a1 - 2 a2| = |a1|. In the box |t| <= 2 the
+    // class (1, 0, 0) has the shortest images (1, 0, 0) and (-1, 0, 0) at
+    // t0 = 0 and -1, away from the boundary. The other two ties are at t0 = 3
+    // and -4, so only the ellipsoid bound shows that the box is too small.
+    let lattice = [[1.0, 0.0, 0.0], [3.5, 0.5, 0.0], [0.0, 0.0, 1.0]];
+    let dims = [2, 2, 1];
+    let expected = [
+        ([-7, 2, 0], 4),
+        ([-4, 1, 0], 2),
+        ([-3, 1, 0], 2),
+        ([-1, 0, 0], 4),
+        ([0, 0, 0], 1),
+        ([1, 0, 0], 4),
+        ([3, -1, 0], 2),
+        ([4, -1, 0], 2),
+        ([7, -2, 0], 4),
+    ];
+    assert_eq!(translation_reach([-1, 0, 0], dims), 1);
+    assert_eq!(translation_reach([7, -2, 0], dims), 3);
+    assert_eq!(translation_reach([-7, 2, 0], dims), 4);
+    assert_literal_images(lattice, dims, 2, &expected);
+}
+
+#[test]
+fn completeness_check_rejects_truncated_image_sets() {
+    let check = |images: &[([i32; 3], u32)]| {
+        check_image_completeness(
+            FCC,
+            [1, 1, 8],
+            ImageOptions::default().distance_tolerance,
+            images,
+        )
+    };
+    let context = |images: &[([i32; 3], u32)]| match check(images) {
+        Err(WannierError::IncompleteCellImages { context }) => context,
+        other => panic!("expected IncompleteCellImages, got {other:?}"),
+    };
+    check(&FCC_1X1X8_IMAGES).unwrap();
+
+    // The set of a search truncated at |t| <= 1: the class (0, 0, 4) keeps two
+    // of its six ties and a self-consistent degeneracy of 2.
+    let truncated: Vec<([i32; 3], u32)> = FCC_1X1X8_IMAGES
+        .iter()
+        .filter(|(r, _)| translation_reach(*r, [1, 1, 8]) <= 1)
+        .map(|&(r, degeneracy)| (r, if degeneracy == 6 { 2 } else { degeneracy }))
+        .collect();
+    assert_eq!(truncated.len(), 17);
+    assert_eq!(
+        context(&truncated),
+        "a tied image lies outside the searched box"
+    );
+
+    // The class of (1, 1, -3) represented only by a longer image.
+    let mut longer = FCC_1X1X8_IMAGES.to_vec();
+    for (r, _) in &mut longer {
+        if *r == [1, 1, -3] {
+            *r = [0, 0, 5];
+        }
+    }
+    assert_eq!(
+        context(&longer),
+        "a shorter image lies outside the searched box"
+    );
 }
 
 fn model_hopping(r: [i32; 3]) -> ComplexMatrix {
@@ -590,7 +784,7 @@ fn tight_binding_hoppings_keep_fourier_sign_and_undivided_ties() {
     let dims = [3, 2, 2];
     let options = ImageOptions::default();
     let images = CellImages::wigner_seitz(lattice, dims, &options).unwrap();
-    assert_complete_images(&images, dims);
+    assert_complete_images(&images, lattice, dims);
     let mesh = UniformMesh::new(dims, [0.0, 0.0, 0.0]).unwrap();
     let mut eigenvalues = Vec::new();
     let mut gauge = Vec::new();
@@ -710,7 +904,7 @@ fn hexagonal_images_have_literal_vectors_and_degeneracies() {
     let expected_degeneracies = [3, 3, 1, 1, 3, 1, 1, 1, 3, 1, 1, 3, 3];
     assert_eq!(images.r_vectors(), &expected_vectors);
     assert_eq!(images.degeneracies(), &expected_degeneracies);
-    assert_complete_images(&images, dims);
+    assert_complete_images(&images, lattice, dims);
 }
 
 #[test]
