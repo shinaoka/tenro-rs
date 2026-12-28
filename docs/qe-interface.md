@@ -29,3 +29,5 @@ documentation (`INPUT_PW`), not from its source.
 - `.nnkp` read; `.mmn`, `.amn`, `.eig` read and written; `hr.dat` and interpolated bands written.
 - A restart file of our own (HDF5).
 - Open: the QE save directory (XML and HDF5), which would connect EPW and other post-processing programs.
+
+After a relaxation the output contains everything a new run needs: cell, positions and, if the k points were given as representatives, a `K_POINTS` card with the full mesh and its weights.

@@ -59,7 +59,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T3.4 | Forces | T3.3 | terms at frozen states and the total after reconvergence, for each dataset kind and for unequal spins; each term equal to the serial one with G vectors split over ranks; reduced and full k mesh agree; QE tolerance |
 | T3.5 | Stress. The explicit formulas are first added to the book with a numerical check | T3.4 | as for forces; fixed G lists under strain, with a strain that would change the sphere |
 | T3.6 | `pw.x` input subset, result file, `tenro-cli` | T3.1 | all supported modes are parsed and checked; `scf` samples run in both programs; unsupported keywords are rejected |
-| T3.7 | Relaxation of atoms and cell | T3.4, T3.5, T3.6 | `relax` and `vc-relax` samples run, and forces and stress of a fresh SCF from the written structure are within the tolerance, also after a loss of symmetry; strains that raise and that lower the symmetry of the cell give the result of the full mesh; same minimum as QE, also at a nonzero pressure; warning when augmentation spheres overlap too much |
+| T3.7 | Relaxation of atoms and cell | T3.4, T3.5, T3.6 | `relax` and `vc-relax` samples run, and a fresh SCF from the written files alone (structure and k points) is within the tolerance in the relaxed degrees of freedom, also after a loss of symmetry and with k points given as representatives; strains that raise and that lower the symmetry of the cell give the result of the full mesh; same minimum as QE, also at a nonzero pressure; warning when augmentation spheres overlap too much |
 | T3.8 | Speed: SCF gate on the CPU | T0.2, T3.4 | gates of `performance.md` |
 
 ## Stage 4: Wannier functions

@@ -48,7 +48,7 @@ programs to the same limit is shown instead.
 ## Datasets
 
 UPF files are downloaded by a script that knows URL and SHA-256, into a cache outside the repository. Tests that need a file are skipped locally with a
-message when it is absent; in the nightly run its absence is a failure. First set: Si, O, Al, Fe and Ti from pslibrary (PAW and ultrasoft), and
+message when it is absent; in CI its absence is a failure. First set: Si, O, Al, Fe and Ti from pslibrary (PAW and ultrasoft), and
 norm-conserving files for the same elements, at least one of them without partial waves. For stage 4 also Cu, Sr and V.
 
 ## Physical checks
@@ -60,3 +60,5 @@ norm-conserving files for the same elements, at least one of them without partia
 - Two k groups of two ranks each against a serial run.
 - An antiferromagnetic cell with symmetry on and off; a magnetic cell with nonzero forces.
 - Later: equations of state against the all-electron ACWF data (CC BY 4.0).
+
+The pull-request jobs that run comparisons with real datasets fetch the files they need, check the hashes and treat a missing file as an error. Skipping with a message is for local runs without a network only.
