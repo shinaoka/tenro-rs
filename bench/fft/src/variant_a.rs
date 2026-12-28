@@ -342,9 +342,11 @@ impl WorkerState {
         };
         let out_len = sphere.n_g() * self.band_range.len();
 
-        self.box_buf = vec![Complex64::new(0.0, 0.0); box_len];
-        self.sticks_buf = vec![Complex64::new(0.0, 0.0); sticks_len];
-        self.out_bands = vec![Complex64::new(0.0, 0.0); out_len];
+        // Zeroed allocations leave the anonymous pages unfaulted; the
+        // parallel fills below first-touch them on the engine's worker threads.
+        self.box_buf = bytemuck::allocation::zeroed_vec(box_len);
+        self.sticks_buf = bytemuck::allocation::zeroed_vec(sticks_len);
+        self.out_bands = bytemuck::allocation::zeroed_vec(out_len);
 
         for_chunks_mut_on_engine(
             &mut self.engine,
@@ -609,9 +611,9 @@ impl VariantAPlan {
 
         // Preallocate and parallel-touch exchange / band buffers.
         let total_band_elems = n_g_global * n_bands_local;
-        let mut recv_buf = vec![Complex64::new(0.0, 0.0); total_band_elems];
-        let mut psi_band = vec![Complex64::new(0.0, 0.0); total_band_elems];
-        let mut send_buf = vec![Complex64::new(0.0, 0.0); total_band_elems];
+        let mut recv_buf = bytemuck::allocation::zeroed_vec(total_band_elems);
+        let mut psi_band = bytemuck::allocation::zeroed_vec(total_band_elems);
+        let mut send_buf = bytemuck::allocation::zeroed_vec(total_band_elems);
         if total_band_elems > 0 {
             let touch_zero = |_: usize, chunk: &mut [Complex64]| {
                 chunk.fill(Complex64::new(0.0, 0.0));
