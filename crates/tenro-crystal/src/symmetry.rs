@@ -679,6 +679,18 @@ pub enum SymmetryError {
         /// Number of points produced by the expansion.
         got: usize,
     },
+    /// The number of force vectors differs from the number of atoms.
+    ForceCountMismatch {
+        /// Number of atoms in the symmetry group.
+        atoms: usize,
+        /// Number of force vectors supplied.
+        forces: usize,
+    },
+    /// A rotated G vector does not fit in `i32` components.
+    GVectorOverflow {
+        /// Original integer reciprocal-lattice vector.
+        vector: [i32; 3],
+    },
 }
 
 impl fmt::Display for SymmetryError {
@@ -750,6 +762,13 @@ impl fmt::Display for SymmetryError {
             Self::IncompleteExpansion { expected, got } => write!(
                 f,
                 "expanded representatives give {got} points, expected {expected} from the source mesh"
+            ),
+            Self::ForceCountMismatch { atoms, forces } => {
+                write!(f, "got {forces} force vectors for {atoms} atoms")
+            }
+            Self::GVectorOverflow { vector } => write!(
+                f,
+                "rotated image of G vector {vector:?} does not fit in i32 components"
             ),
         }
     }
