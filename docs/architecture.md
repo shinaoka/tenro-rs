@@ -176,7 +176,8 @@ the kernels. Therefore functions are ported and the structure is not.
 | `planewave::forces` | `geometry` | one function per term |
 | `tenro` (relaxation) | `vcsqnm` | check its own notice first |
 
-`lebedev_grids.hpp` is third-party code distributed through CCL, whose header asks for a citation and states no licence. It is not ported. Rules are generated from published
+`lebedev_grids.hpp` is third-party code distributed through CCL, whose header asks for a citation and states no licence. It is not ported. The Gaunt routine in `core/sht/sht.hpp` calls the GNU Scientific Library (GPL); the coefficients are computed from the
+published formula or by quadrature, and GSL is linked only to the reference build of SIRIUS. Lebedev rules are generated from published
 orbit parameters; `sphaira-grid` (MIT/Apache-2.0) has such an implementation. Before porting any file, check that its own header does not name another origin.
 
 Some comments in SIRIUS refer to the code of QE (GPL). Such parts are written new from published formulas, without using the SIRIUS text. Known at commit 035af6f: the Methfessel–Paxton entropy in

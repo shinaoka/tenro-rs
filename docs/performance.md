@@ -110,7 +110,7 @@ stored. This is a different rule from that of the Γ mode of wavefunctions. Test
 | Mixing | inner products | one global sum over the owners |
 | Potential | Hartree, XC, gradients | distributed FFTs of the grid ranks |
 | | augmentation part of D (adjoint of the augmentation charge) | the owners of the dense G vectors contract $V_Q$ with $Q_{ij}(\mathbf G)$ over **all** dense G vectors they own; the parts are summed to the owner of the atom |
-| | on-site part of D | owner of the atom, on the symmetric angular grid of the book; with its shortcut for symmetric densities, average over equivalent atoms and rotations (exchange between their owners); then D is sent out |
+| | on-site part of D | owner of the atom, on the symmetric angular grid of the book; with its shortcut where the book allows it, average over equivalent atoms and rotations (exchange between their owners); then D is sent out |
 | | $V_{\mathrm{eff}}$ for the wavefunctions | components inside the wavefunction box to every group: the adjoint of the step of the smooth density |
 | Energy, forces, stress | replicated scalars: $F_{nk}\varepsilon_{nk}$, entropy, Ewald | added once, by the global occupation calculation or one named rank |
 | | sums over G vectors: kinetic energy and its strain derivative, terms of the dense grid | each owner adds its G vectors |
