@@ -8,7 +8,7 @@ members = [
     "crates/tenro-planewave",
     "crates/tenro",
 ]
-exclude = ["bench/fft"]
+exclude = ["bench/fft", "bench/hpsi"]
 resolver = "3"
 
 [workspace.package]
