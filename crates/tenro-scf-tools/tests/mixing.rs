@@ -268,6 +268,7 @@ fn saved_and_restored_runs_are_bitwise_equal() {
     let mut x = fixed_start(n);
     let mut mixer = Anderson::new(4, 0.7).unwrap();
     let mut saved = None;
+    let mut trace = Vec::new();
     for step in 0..total_steps {
         if step == save_at {
             saved = Some((x.clone(), mixer.save()));
@@ -276,23 +277,26 @@ fn saved_and_restored_runs_are_bitwise_equal() {
         let mut next = vec![0.0; n];
         mixer.mix(&mut space, &x, &y, &mut next).unwrap();
         x = next;
+        if step >= save_at {
+            trace.push(x.iter().map(|value| value.to_bits()).collect::<Vec<u64>>());
+        }
     }
 
     let (saved_x, saved_state) = saved.expect("saved state");
+    assert_eq!(mixer.history_len(), 4);
     let mut restored_x = saved_x;
     let mut restored = Anderson::restore(saved_state);
-    for _ in save_at..total_steps {
+    for step in save_at..total_steps {
         let y = affine_map(&matrix, &b, &restored_x);
         let mut next = vec![0.0; n];
         restored
             .mix(&mut space, &restored_x, &y, &mut next)
             .unwrap();
         restored_x = next;
+        let restored_bits: Vec<u64> = restored_x.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(restored_bits, trace[step - save_at]);
     }
 
-    let original_bits: Vec<u64> = x.iter().map(|value| value.to_bits()).collect();
-    let restored_bits: Vec<u64> = restored_x.iter().map(|value| value.to_bits()).collect();
-    assert_eq!(original_bits, restored_bits);
     assert_eq!(restored.dropped_directions(), mixer.dropped_directions());
 }
 
