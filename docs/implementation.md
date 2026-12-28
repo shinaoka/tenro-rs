@@ -1,0 +1,191 @@
+# Implementation plan
+
+[plan.md](plan.md) says **what** each task must reach. This document says **how** the work is done: the steps, their order, what can run in
+parallel, and what must be shown before the next stage starts. If the two differ, the acceptance criteria of `plan.md` hold.
+
+## Rules for all stages
+
+- **One step is one pull request**, with its tests. The steps are listed below; `a → b` means that b needs a. Steps in different lanes do not
+  touch the same module and can be written at the same time.
+- A step is merged only with green CI. A task is closed when the last of its steps is merged and every criterion of its issue is checked.
+- **Something runs early.** Stage 2 first builds a thin path through all modules (norm-conserving silicon, one rank) and then widens it. Mistakes
+  in the interfaces show there, before ultrasoft, PAW and MPI code depends on them.
+- **Reference first.** The values a step is compared with are stored before the step is written, by the scripts of T0.2.
+- If a criterion turns out to be impossible or wrong, the implementer stops, reports it in the issue, and the document is corrected first. It
+  is not weakened silently.
+- **Review by stage** (instead of further reviews of the whole design):
+  1. before a stage starts, its task issues are written or updated and reviewed by an AI of another provider, together with the code that exists;
+  2. at the end of the stage, the code of the stage is reviewed against its gate in the same way;
+  3. the maintainer decides about the next stage.
+- Prototypes and benchmarks live in `bench/`, outside the seven crates. No crate depends on them.
+
+## Overview
+
+| Stage | Result that can be shown | Can start when |
+|---|---|---|
+| 0 | measured layout decision | now; the final measurements need the reference machine (decision 15) |
+| 1 | four libraries without MPI, usable alone | after T0.1, in parallel with stage 0 |
+| 2 | silicon SCF with norm-conserving data on one rank; then all kernels with augmentation, MPI and on-site terms | T0.5 approved; T1.1–T1.4 merged |
+| 3 | QE-comparable energies, forces, stress and relaxation for NC, ultrasoft and PAW | gate of stage 2 |
+| 4 | Wannier functions and interpolated bands from an input file | T3.3, T3.6; T1.5 merged |
+| 5 | the same SCF on one GPU | the prototype T5.0 after T0.4; T5.1 after stage 2; the rest after T3.4 |
+
+## Stage 0: foundation
+
+| Step | Task | Content |
+|---|---|---|
+| 0.1 | T0.1 | workspace, lints, profiles, CI per crate |
+| 0.2 | T0.1 | script for the dependency table and licences, with its failing examples; MPI job |
+| 0.3 | T0.6 | manifest, download script, helper that finds the cache |
+| 0.4 | T0.6 | table from calculations to datasets |
+| 0.5 | T0.2 | build scripts for SIRIUS and QE at pinned versions; one silicon run in both |
+| 0.6 | T0.2 | driver that writes the component values of SIRIUS; storage format with a small reader in Rust |
+| 0.7 | T0.2 | remaining inputs, isolated atoms, timings and memory on the reference machine |
+| 0.8 | T0.3 | `bench/fft`: common start and end layout, variant (a), exact count of lines |
+| 0.9 | T0.3 | variants (b) and (c), half spheres at Γ |
+| 0.10 | T0.3 | measurements on the reference machine, recommendation |
+| 0.11 | T0.4 | `bench/hpsi`: local part, projectors, comparison with a dense matrix |
+| 0.12 | T0.4 | subspace loop with a count of allocations; timing against SIRIUS |
+| 0.13 | T0.5 | decision, final signatures, task issues of stage 2 |
+
+Order: 0.1 → 0.2; 0.1 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.1 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; all → 0.13.
+Steps 0.7, 0.10 and the timing of 0.12 wait for the reference machine; everything else can be written and tested on any machine.
+
+**Gate.** Decision 14 closed with numbers for at least one node; the time of H and S meets the target of `performance.md`, or the reason and the
+remedy are written down. The maintainer decides whether to go on.
+
+## Stage 1: independent libraries
+
+Four lanes, one per crate. They start after step 0.1.
+
+| Step | Task | Content |
+|---|---|---|
+| A1 | T1.1 | radial grid, integration, splines |
+| A2 | T1.1 | harmonics with gradients, rotations, Gaunt coefficients, angular grids |
+| A3 | T1.1 | Bessel transforms with tables and derivatives; Q(G) and Q(b) kernels |
+| A4 | T1.2 | `Species` and synthetic datasets in code |
+| A5 | T1.2 | UPF reader with typed errors (needs 0.3) |
+| A6 | T1.2 | checks by dataset kind on the whole test set |
+| B1 | T1.3 | cell, k meshes, kinds of k lists |
+| B2 | T1.3 | Ewald energy, forces, stress |
+| B3 | T1.3 | symmetry from moyo: operations, atom maps, magnetic subgroup, reduction of k |
+| B4 | T1.3 | action on G vectors, symmetrization of vectors and tensors |
+| C1 | T1.4 | occupations, entropy, chemical potential |
+| C2 | T1.4 | Anderson mixing, saved state |
+| D1 | T1.5 | b vectors, spread and gradient, files |
+| D2 | T1.5 | localization of isolated bands; tight-binding test model |
+| D3 | T1.5 | disentanglement with windows and with given sets |
+| D4 | T1.5 | interpolation, cell images, `hr.dat` |
+| D5 | T1.5 | reference runs of Wannier90 and comparison |
+
+Order: A1 → A3; A2 → A3; A1 → A4 → A5 → A6; A3 → A6. B1 → B2; B1 → B3 → B4. C1 and C2 are independent. B1 → D1 → D2 → D3 → D5; D2 → D4.
+
+**Gate.** Each crate passes its tests alone and without MPI. `atomdata` reads every file of the test set, and its transforms agree with the
+stored values of SIRIUS where these exist.
+
+## Stage 2: plane-wave kernels
+
+Part 2a is the thin path: norm-conserving, LDA, no spin, full k mesh without symmetry, one rank. The interfaces are those decided in T0.5, with
+blocks and k slots from the start, so that nothing has to be rewritten for 2b.
+
+| Step | Task | Content |
+|---|---|---|
+| 2a.1 | T2.1 | communicator trait with one rank and simulated ranks; spheres; layout types |
+| 2a.2 | T2.1 | wavefunction and dense FFT; map between the boxes and its adjoint |
+| 2a.3 | T2.2 | projector blocks, V_loc(G), start density |
+| 2a.4 | T2.3 | H for a block, against a dense matrix |
+| 2a.5 | T2.4 | Davidson, developed against dense test operators; does not wait for 2a.4 |
+| 2a.6 | T2.5 | valence density |
+| 2a.7 | T2.6 | Hartree and LDA |
+| 2a.8 | T3.1 | smallest SCF loop with energy terms: silicon |
+
+Order: 2a.1 → 2a.2 → 2a.3 → 2a.4 → 2a.8; 2a.2 → 2a.6 and 2a.7 → 2a.8; 2a.5 → 2a.8.
+**Checkpoint.** Silicon agrees with QE within the tolerance of `testing.md`. The signatures are looked at once more; a change is cheap here.
+
+Part 2b widens the kernels. The lanes are independent after 2a.
+
+| Step | Task | Content |
+|---|---|---|
+| 2b.1 | T2.2 | Q(G), core density, gradient and strain derivatives of the projectors |
+| 2b.2 | T2.3 | S and D with augmentation; real wavefunctions at Γ |
+| 2b.3 | T2.5 | occupation matrices, augmentation charge and its adjoint |
+| 2b.4 | T2.5 | symmetrization of density and occupation matrices |
+| 2b.5 | T2.6 | GGA, collinear spin, core correction, cut of negative densities |
+| 2b.6 | T2.4 | S-metric, soft locking, loss of rank, warm start after a level crossing |
+| 2b.7 | T2.1–T2.5 | MPI: G vectors split over ranks, first with simulated ranks, then with real ones |
+| 2b.8 | T2.4 | distributed subspace problem |
+| 2b.9 | T2.7 | `onsite`: Coulomb tensors, against stored values |
+| 2b.10 | T2.7 | `onsite`: LDA, then GGA on the angular grid; symmetric grids |
+
+Order: 2b.1 → 2b.2, 2b.3; 2b.3 → 2b.4; 2b.2, 2b.3 and 2b.6 → 2b.7 → 2b.8; 2b.9 → 2b.10. Steps 2b.9 and 2b.10 need only stage 1 and can start
+together with 2a.
+
+**Gate.** With the stored density of SIRIUS as input, D, the eigenvalues and the new density agree for one norm-conserving, one ultrasoft and one
+PAW (LDA) case. The speed gate of H and S holds on the CPU.
+
+## Stage 3: total energy and derivatives
+
+| Step | Task | Content |
+|---|---|---|
+| 3.1 | T3.1 | complete NC loop: metals, mixing with preconditioner, k groups, restart |
+| 3.2 | T3.6 | `pw.x` input for `scf`, result file, `tenro-cli` |
+| 3.3 | T3.2 | ultrasoft |
+| 3.4 | T3.3 | PAW without spin; energy zero from isolated atoms |
+| 3.5 | T3.3 | collinear spin; Fe; antiferromagnetic cell |
+| 3.6 | T3.8 | first timing of whole SCF runs against SIRIUS and QE; list of what is slow |
+| 3.7 | T3.4 | forces: NC, then ultrasoft, then PAW |
+| 3.8 | T3.5 | stress formulas and numerical check in the **book** |
+| 3.9 | T3.5 | stress: the same order as for forces |
+| 3.10 | T3.6 | input for `relax` and `vc-relax` |
+| 3.11 | T3.7 | relaxation of atoms |
+| 3.12 | T3.7 | relaxation of the cell |
+| 3.13 | T3.8 | work on speed until the gates hold |
+
+Order: 3.1 → 3.3 → 3.4 → 3.5 → 3.7 → 3.9 → 3.12; 3.1 → 3.2 → 3.10 → 3.11 → 3.12; 3.7 → 3.11; 3.8 → 3.9; 3.4 → 3.6; 3.6 and 3.7 → 3.13. Step 3.8 is independent
+of the code and can start with stage 2.
+
+The nightly set of difficult metals and magnets starts with 3.5.
+
+**Gate.** All cases of the first set agree with QE in energy, forces and stress; forces and stress agree with finite differences; the CPU gates of
+`performance.md` hold for one node. From here the program is useful, and a first release is possible.
+
+## Stage 4: Wannier functions
+
+| Step | Task | Content |
+|---|---|---|
+| 4.1 | T4.1 | `nscf` and `bands` |
+| 4.2 | T4.2 | M for NC, ultrasoft and PAW; links across the zone boundary |
+| 4.3 | T4.2 | black-box runs that settle Q(b) of QE |
+| 4.4 | T4.2 | A from atomic functions; projectabilities; sets of bands |
+| 4.5 | T4.2 | SCDM starts |
+| 4.6 | T4.3 | control file and complete run: Si, Cu |
+| 4.7 | T4.3 | SrVO₃, and Fe with two spins |
+
+Order: 4.1 → 4.2 → 4.3; 4.1 → 4.4; 4.1 → 4.5; 4.2 and 4.4 → 4.6 → 4.7.
+
+**Gate.** Interpolated bands agree with direct ones; the same M, A and eigenvalues give the same spread in Wannier90.
+
+## Stage 5: one GPU
+
+| Step | Task | Content |
+|---|---|---|
+| 5.1 | T5.0 | prototype and choice of the way to write device kernels; references of SIRIUS on the same GPU |
+| 5.2 | T5.1 | FFT, H and S on the device |
+| 5.3 | T5.1 | Davidson on the device with blocks of k points |
+| 5.4 | T5.2 | density and augmentation |
+| 5.5 | T5.2 | potentials, mixing, on-site terms |
+| 5.6 | T5.4 | forces and stress |
+| 5.7 | T5.3 | many small calculations |
+
+Order: 5.1 → 5.2 → 5.3 → 5.4 → 5.5 → 5.6; 5.5 → 5.7.
+
+**Gate.** Same results as the CPU; the GPU gates of `performance.md` for H, SCF time and peak memory.
+
+## What needs the maintainer
+
+| When | Decision |
+|---|---|
+| before steps 0.7, 0.10, 0.12 | reference machine for the CPU gates (decision 15) |
+| before step 5.1 | GPU for the gates (decision 15) |
+| at each gate | whether the next stage starts |
+| before stage 4 | that the control file is a subset of `.win` |

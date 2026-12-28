@@ -21,6 +21,7 @@ Planning. There is no code yet.
 | [docs/qe-interface.md](docs/qe-interface.md) | `pw.x` input subset and output files |
 | [docs/testing.md](docs/testing.md) | Test levels, reference programs, tolerances |
 | [docs/plan.md](docs/plan.md) | Tasks, dependencies, acceptance criteria, risks |
+| [docs/implementation.md](docs/implementation.md) | Steps of each stage, order, parallel lanes, gates, reviews |
 
 Equations, conventions and algorithms are **not** repeated here. They are in the PAW part of the
 [specification book](https://github.com/shinaoka/ab-initio-common-rust-substrate/tree/main/src/methods/paw), at the commit recorded in

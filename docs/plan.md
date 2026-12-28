@@ -1,5 +1,7 @@
 # Plan
 
+The steps of each task, their order and the gates between stages are in [implementation.md](implementation.md).
+
 Tasks of one stage run in parallel unless a dependency is given. A task is finished when its acceptance criteria hold on `main`.
 "Needs" lists what is needed to **finish** a task. Work can often start earlier with synthetic data or provisional sizes; the issues say how.
 
