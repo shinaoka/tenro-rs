@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{Read, Write};
 
 use tenferro_tensor::Complex64;
@@ -71,6 +72,7 @@ pub fn read_mmn<R: Read>(reader: R) -> Result<Mmn> {
         .checked_mul(num_bands)
         .ok_or_else(|| parse_error("mmn", header_line, ParseErrorKind::InvalidValue))?;
     let mut blocks = Vec::new();
+    let mut seen_links = HashSet::new();
     for _ in 0..total {
         let (block_line, block_text) = next_content_line(&mut lines)
             .ok_or_else(|| parse_error("mmn", header_line, ParseErrorKind::UnexpectedEof))?;
@@ -85,6 +87,13 @@ pub fn read_mmn<R: Read>(reader: R) -> Result<Mmn> {
             parse_i32("mmn", block_line, fields[3])?,
             parse_i32("mmn", block_line, fields[4])?,
         ];
+        if !seen_links.insert((k - 1, kp - 1, g)) {
+            return Err(parse_error(
+                "mmn",
+                block_line,
+                ParseErrorKind::DuplicateEntry,
+            ));
+        }
         let mut data = Vec::new();
         for _ in 0..matrix_entries {
             let (line, line_text) = next_content_line(&mut lines)

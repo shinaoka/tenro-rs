@@ -172,6 +172,18 @@ pub enum WannierError {
         /// What was rejected.
         context: &'static str,
     },
+    /// The Wigner-Seitz cell-image search did not find a complete image set.
+    IncompleteCellImages {
+        /// What failed.
+        context: &'static str,
+    },
+    /// A gauge matrix `U(k)` is not isometric (`U(k)^dagger U(k) != 1`).
+    NonIsometricGauge {
+        /// Zero-based k-point index.
+        k: usize,
+        /// Largest absolute residual of `U(k)^dagger U(k) - 1`.
+        max_residual: f64,
+    },
     /// A non-finite value was supplied.
     NonFinite {
         /// What was being checked.
@@ -262,6 +274,13 @@ impl fmt::Display for WannierError {
                  (max residual {max_residual:.3e}); raise max_shells or check the k mesh"
             ),
             Self::InvalidInput { context } => write!(f, "invalid input: {context}"),
+            Self::IncompleteCellImages { context } => {
+                write!(f, "incomplete Wigner-Seitz cell images: {context}")
+            }
+            Self::NonIsometricGauge { k, max_residual } => write!(
+                f,
+                "gauge matrix at k={k} is not isometric: max residual {max_residual:.3e}"
+            ),
             Self::NonFinite { context } => write!(f, "non-finite value in {context}"),
             Self::LinearAlgebra(error) => write!(f, "linear algebra error: {error}"),
         }

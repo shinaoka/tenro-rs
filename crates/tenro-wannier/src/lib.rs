@@ -10,6 +10,7 @@ mod dense;
 pub mod disentangle;
 mod error;
 pub mod files;
+pub mod interpolation;
 pub mod localization;
 pub mod shells;
 pub mod spread;
