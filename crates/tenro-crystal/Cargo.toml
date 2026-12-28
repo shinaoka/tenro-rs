@@ -3,7 +3,7 @@ name = "tenro-crystal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 repository.workspace = true
 description = "Cell, k mesh, symmetry, Ewald energy, forces, and stress."
 
