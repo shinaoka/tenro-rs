@@ -391,7 +391,7 @@ fn localize_rejects_bad_neighbors_and_options() {
 }
 
 #[test]
-fn solver_retries_another_gauge_when_diagonal_overlap_vanishes() {
+fn vanishing_diagonal_overlap_returns_typed_error() {
     let shells = cubic_shells(0.5);
     let n_k = 2usize;
     let n_links = shells.n_links();
@@ -401,6 +401,17 @@ fn solver_retries_another_gauge_when_diagonal_overlap_vanishes() {
             neighbors.push(1 - k);
         }
     }
+    let identity = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(1.0, 0.0),
+        ],
+    )
+    .unwrap();
     let swap = ComplexMatrix::from_col_major(
         2,
         2,
@@ -412,24 +423,31 @@ fn solver_retries_another_gauge_when_diagonal_overlap_vanishes() {
         ],
     )
     .unwrap();
-    let overlaps = vec![swap; n_k * n_links];
-    let result = localize(
+    let mut overlaps = vec![identity; n_k * n_links];
+    let k = 1usize;
+    let link = 2usize;
+    overlaps[k * n_links + link] = swap;
+    match localize(
         &shells,
         n_k,
         &overlaps,
         &neighbors,
-        0,
+        1,
         &LocalizationOptions::default(),
-    )
-    .unwrap();
-    assert!(result.converged);
-    assert!(result.spread.total() < 1e-10);
-    for center in &result.centers {
-        for value in center {
-            assert!(value.abs() < 1e-10);
+    ) {
+        Err(WannierError::ZeroDiagonalOverlap {
+            k: error_k,
+            spin,
+            link: error_link,
+            band,
+        }) => {
+            assert_eq!(error_k, k);
+            assert_eq!(spin, 1);
+            assert_eq!(error_link, link);
+            assert_eq!(band, 0);
         }
+        other => panic!("expected ZeroDiagonalOverlap, got {other:?}"),
     }
-    assert_unitaries_reproduce_overlaps(&overlaps, &neighbors, n_k, n_links, &result);
 }
 
 #[test]
@@ -491,75 +509,6 @@ fn localize_converges_from_near_minimum_starts() {
             assert!(found, "seed {seed}: centers {:?}", result.centers);
         }
     }
-}
-
-#[test]
-fn localize_retries_alternate_gauges_per_k_point_on_4x4x4_mesh() {
-    const N: usize = 4;
-    let (shells, _base, neighbors, _taus, _expected_omega_i) = tight_binding_model();
-    let n_k = N * N * N;
-    let n_links = shells.n_links();
-    let identity = ComplexMatrix::from_col_major(
-        2,
-        2,
-        vec![
-            complex(1.0, 0.0),
-            complex(0.0, 0.0),
-            complex(0.0, 0.0),
-            complex(1.0, 0.0),
-        ],
-    )
-    .unwrap();
-    let swap = ComplexMatrix::from_col_major(
-        2,
-        2,
-        vec![
-            complex(0.0, 0.0),
-            complex(1.0, 0.0),
-            complex(1.0, 0.0),
-            complex(0.0, 0.0),
-        ],
-    )
-    .unwrap();
-    let gauges: Vec<ComplexMatrix> = (0..n_k)
-        .map(|k| {
-            let ix = k / (N * N);
-            let iy = (k / N) % N;
-            let iz = k % N;
-            if (ix + iy + iz) % 2 == 1 {
-                swap.clone()
-            } else {
-                identity.clone()
-            }
-        })
-        .collect();
-    let mut overlaps = Vec::with_capacity(n_k * n_links);
-    for k in 0..n_k {
-        for link_index in 0..n_links {
-            let next = neighbors[k * n_links + link_index];
-            let left = adjoint(&gauges[k]);
-            let right = &gauges[next];
-            overlaps.push(matmul(&matmul(&left, &identity), right));
-        }
-    }
-    let result = localize(
-        &shells,
-        n_k,
-        &overlaps,
-        &neighbors,
-        0,
-        &LocalizationOptions::default(),
-    )
-    .unwrap();
-    assert!(result.converged, "{:?}", result);
-    assert!(result.gradient_norm <= LocalizationOptions::default().gradient_tolerance);
-    assert!(result.spread.total() < 1e-10);
-    for center in &result.centers {
-        for value in center {
-            assert!(value.abs() < 1e-10);
-        }
-    }
-    assert_unitaries_reproduce_overlaps(&overlaps, &neighbors, n_k, n_links, &result);
 }
 
 fn assert_unitaries_reproduce_overlaps(

@@ -10,9 +10,7 @@
 //! the Wannier dimension, so this is the localization step of the Wannier
 //! solver without disentanglement.
 
-use tenferro_cpu::CpuEngine;
-use tenferro_linalg::LinalgOps;
-use tenferro_tensor::{Complex64, TypedTensor};
+use tenferro_tensor::Complex64;
 
 use crate::shells::Shells;
 use crate::spread::{Spread, gradient, spread, validate_overlaps};
@@ -216,25 +214,6 @@ fn exp_anti_hermitian(h: &ComplexMatrix) -> ComplexMatrix {
     result
 }
 
-fn alternate_unitary(order: usize, attempt: usize) -> Result<ComplexMatrix> {
-    let mut state =
-        0x9e37_79b9_7f4a_7c15_u64 ^ (attempt as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let mut next = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let unit = ((state >> 11) as f64) / ((1_u64 << 53) as f64);
-        2.0 * unit - 1.0
-    };
-    let data: Vec<Complex64> = (0..order * order)
-        .map(|_| Complex64::new(next(), next()))
-        .collect();
-    let tensor = TypedTensor::<Complex64>::from_vec_col_major(vec![order, order], data)?;
-    let mut engine = CpuEngine::serial();
-    let qr = tensor.qr(&mut engine)?;
-    ComplexMatrix::from_col_major(order, order, qr.q.host_data()?.to_vec())
-}
-
 fn gradient_norm(gradient: &[ComplexMatrix], n_k: usize) -> f64 {
     (inner_product(gradient, gradient) / n_k as f64).sqrt()
 }
@@ -273,10 +252,8 @@ fn transform_overlaps(
 /// input gauge can preserve a nonzero phase winding and stall above the
 /// minimum, so the objective stays identical to D1's spread.
 ///
-/// If the input has a vanishing diagonal overlap, a few deterministic
-/// alternative gauges are tried at the reported k point, with a separate
-/// budget for each k point, before the typed
-/// [`WannierError::ZeroDiagonalOverlap`] is returned.
+/// A vanishing diagonal overlap is returned as the typed
+/// [`WannierError::ZeroDiagonalOverlap`], naming k, spin, link and band.
 ///
 /// # Errors
 ///
@@ -312,35 +289,10 @@ pub fn localize(
         }
     }
 
-    const MAX_ALTERNATE_GAUGES_PER_K: usize = 8;
     let mut unitaries = vec![identity(n_w); n_k];
     let mut current = overlaps.to_vec();
     let mut centers = vec![[0.0_f64; 3]; n_w];
-    let mut alternate_attempts = vec![0usize; n_k];
-    let mut current_spread = loop {
-        match spread(shells, n_k, &current, spin, &mut centers) {
-            Ok(value) => break value,
-            Err(error) => {
-                let zero_k = match &error {
-                    WannierError::ZeroDiagonalOverlap { k, .. } => Some(*k),
-                    _ => None,
-                };
-                if let Some(k) = zero_k
-                    && n_w > 1
-                    && alternate_attempts[k] < MAX_ALTERNATE_GAUGES_PER_K
-                {
-                    let gauge = alternate_unitary(n_w, alternate_attempts[k])?;
-                    alternate_attempts[k] += 1;
-                    let mut exponents = vec![identity(n_w); n_k];
-                    exponents[k] = gauge;
-                    current = transform_overlaps(&current, neighbors, &exponents, n_k, n_links);
-                    unitaries[k] = matmul(&unitaries[k], &exponents[k]);
-                    continue;
-                }
-                return Err(error);
-            }
-        }
-    };
+    let mut current_spread = spread(shells, n_k, &current, spin, &mut centers)?;
     let mut gradient_matrix = vec![ComplexMatrix::zeros(n_w, n_w); n_k];
     gradient(shells, n_k, &current, spin, &centers, &mut gradient_matrix)?;
     let mut current_gradient_norm = gradient_norm(&gradient_matrix, n_k);
