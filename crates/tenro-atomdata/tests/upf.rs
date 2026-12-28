@@ -63,10 +63,14 @@ struct NcSpec {
     spin_orbit: String,
     extra_sections: String,
     zero_origin: bool,
+    grid: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 fn nc_upf(spec: NcSpec) -> String {
-    let (r, rab, grid) = if spec.zero_origin {
+    let (r, rab, grid) = if let Some((r, rab)) = spec.grid {
+        let grid = RadialGrid::new(r.clone(), rab.clone()).unwrap();
+        (r, rab, grid)
+    } else if spec.zero_origin {
         linear_grid(9, 0.0, 4.0)
     } else {
         linear_grid(9, 0.5, 4.5)
@@ -97,7 +101,7 @@ fn nc_upf(spec: NcSpec) -> String {
     format!(
         r#"<UPF version="2.0.1">
   <PP_HEADER {} number_of_wfc="0" number_of_proj="{}"/>
-  <PP_MESH mesh="9">
+  <PP_MESH mesh="{}">
     <PP_R>{}</PP_R>
     <PP_RAB>{}</PP_RAB>
   </PP_MESH>
@@ -112,6 +116,7 @@ fn nc_upf(spec: NcSpec) -> String {
 </UPF>"#,
         spec.header_attrs,
         spec.projectors.len(),
+        r.len(),
         format_values(&r),
         format_values(&rab),
         spec.extra_sections,
@@ -151,6 +156,7 @@ fn single_channel_nc() -> NcSpec {
         spin_orbit: String::new(),
         extra_sections: String::new(),
         zero_origin: false,
+        grid: None,
     }
 }
 
@@ -780,65 +786,123 @@ fn accepts_legacy_polynomial_tag_alias() {
 }
 
 #[test]
-fn reads_real_polynomial_ultrasoft_files() {
-    for (name, expect_charge_warning) in
-        [("O.pbe-van_ak.UPF", false), ("Fe.pbe-sp-van_ak.UPF", true)]
-    {
+fn rejects_real_polynomial_ultrasoft_files_at_the_local_tail() {
+    for (name, element) in [("O.pbe-van_ak.UPF", "O"), ("Fe.pbe-sp-van_ak.UPF", "Fe")] {
         let Some(path) = dataset::test_file(name).expect("lookup") else {
             return;
         };
-        let (species, warnings) =
-            from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(species.kind, DatasetKind::Ultrasoft, "{name}");
-        assert_eq!(species.xc, XcLabel::Pbe, "{name}");
+        let error = from_file_with_warnings(&path).unwrap_err();
         assert!(
-            matches!(species.augmentation, Some(Augmentation::Pairwise { .. })),
-            "{name}"
+            matches!(
+                &error,
+                UpfError::CheckFailed {
+                    element: failed,
+                    check: "local potential tail",
+                    ..
+                } if failed == element
+            ),
+            "{name}: {error:?}"
         );
-        if expect_charge_warning {
-            assert!(
-                warnings
-                    .iter()
-                    .any(|warning| matches!(warning, UpfWarning::ValenceChargeMismatch { .. })),
-                "{name}: expected a valence-charge warning, got {warnings:?}"
-            );
-        } else {
-            assert!(warnings.is_empty(), "{name}: {warnings:?}");
-        }
     }
 }
 
 #[test]
-fn reads_all_first_set_reference_files() {
+fn reads_or_rejects_all_first_set_reference_files() {
     let cases = [
-        ("Si.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 4.0),
-        ("Si.pbe-n-rrkjus_psl.1.0.0.UPF", DatasetKind::Ultrasoft, 4.0),
-        ("Si_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 4.0),
-        ("O.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 6.0),
-        ("O.pbe-n-rrkjus_psl.1.0.0.UPF", DatasetKind::Ultrasoft, 6.0),
-        ("O_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 6.0),
-        ("Al.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 3.0),
-        ("Al.pbe-n-rrkjus_psl.1.0.0.UPF", DatasetKind::Ultrasoft, 3.0),
-        ("Al_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 11.0),
-        ("Fe.pbe-spn-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 16.0),
+        ("Si.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 4.0, true),
+        (
+            "Si.pbe-n-rrkjus_psl.1.0.0.UPF",
+            DatasetKind::Ultrasoft,
+            4.0,
+            true,
+        ),
+        (
+            "Si_ONCV_PBE-1.2.upf",
+            DatasetKind::NormConserving,
+            4.0,
+            false,
+        ),
+        ("O.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 6.0, true),
+        (
+            "O.pbe-n-rrkjus_psl.1.0.0.UPF",
+            DatasetKind::Ultrasoft,
+            6.0,
+            false,
+        ),
+        (
+            "O_ONCV_PBE-1.2.upf",
+            DatasetKind::NormConserving,
+            6.0,
+            false,
+        ),
+        ("Al.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 3.0, true),
+        (
+            "Al.pbe-n-rrkjus_psl.1.0.0.UPF",
+            DatasetKind::Ultrasoft,
+            3.0,
+            true,
+        ),
+        (
+            "Al_ONCV_PBE-1.2.upf",
+            DatasetKind::NormConserving,
+            11.0,
+            true,
+        ),
+        (
+            "Fe.pbe-spn-kjpaw_psl.1.0.0.UPF",
+            DatasetKind::Paw,
+            16.0,
+            false,
+        ),
         (
             "Fe.pbe-spn-rrkjus_psl.1.0.0.UPF",
             DatasetKind::Ultrasoft,
             16.0,
+            false,
         ),
-        ("Fe_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 16.0),
-        ("Ti.pbe-spn-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 12.0),
+        (
+            "Fe_ONCV_PBE-1.2.upf",
+            DatasetKind::NormConserving,
+            16.0,
+            false,
+        ),
+        (
+            "Ti.pbe-spn-kjpaw_psl.1.0.0.UPF",
+            DatasetKind::Paw,
+            12.0,
+            true,
+        ),
         (
             "Ti.pbe-spn-rrkjus_psl.1.0.0.UPF",
             DatasetKind::Ultrasoft,
             12.0,
+            false,
         ),
-        ("Ti_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 12.0),
+        (
+            "Ti_ONCV_PBE-1.2.upf",
+            DatasetKind::NormConserving,
+            12.0,
+            false,
+        ),
     ];
-    for (name, kind, z_valence) in cases {
+    for (name, kind, z_valence, reads) in cases {
         let Some(path) = dataset::test_file(name).expect("lookup") else {
             return;
         };
+        if !reads {
+            let error = from_file_with_warnings(&path).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    UpfError::CheckFailed {
+                        check: "local potential tail",
+                        ..
+                    }
+                ),
+                "{name}: {error:?}"
+            );
+            continue;
+        }
         let (species, warnings) =
             from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(species.kind, kind, "{name}");
@@ -872,19 +936,23 @@ fn reads_all_first_set_reference_files() {
 }
 
 #[test]
-fn reads_real_relativistic_ultrasoft_file() {
+fn rejects_real_relativistic_ultrasoft_file_at_the_local_tail() {
     let Some(path) = dataset::test_file("Pt.rel-pbe-n-rrkjus_psl.1.0.0.UPF").expect("lookup")
     else {
         return;
     };
-    let (species, warnings) =
-        from_file_with_warnings(&path).expect("read relativistic ultrasoft file");
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(species.kind, DatasetKind::Ultrasoft);
-    assert_eq!(species.projectors.len(), 10);
-    assert!(species.projectors.iter().all(|channel| channel.j.is_some()));
-    assert_eq!(species.atomic.orbitals.len(), 5);
-    assert_eq!(species.xc, XcLabel::Pbe);
+    let error = from_file_with_warnings(&path).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            UpfError::CheckFailed {
+                element,
+                check: "local potential tail",
+                ..
+            } if element == "Pt"
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -1054,4 +1122,58 @@ fn rejects_bad_local_potential_tail() {
             ..
         }
     ));
+}
+
+#[test]
+fn tail_check_uses_the_first_point_at_or_above_eight_bohr_and_the_absolute_limit() {
+    let (r, rab, _) = linear_grid(21, 0.5, 10.5);
+    let mut spec = single_channel_nc();
+    spec.header_attrs = base_nc_header("").replace("mesh_size=\"9\"", "mesh_size=\"21\"");
+    spec.grid = Some((r.clone(), rab));
+    spec.projectors = vec![(
+        0,
+        6,
+        r.iter()
+            .map(|&radius| radius * (-radius * radius).exp())
+            .collect(),
+    )];
+    let base = nc_upf(spec);
+    let at_eight = r.iter().position(|&radius| radius >= 8.0).unwrap();
+    let last = r.len() - 1;
+    // A large error at the last point must not be used when the grid reaches
+    // 8 bohr: the book checks the first point at or above 8 bohr.
+    let text = map_section_numbers(&base, "PP_LOCAL", |index, value| {
+        if index == last { value + 1e-3 } else { value }
+    });
+    from_str(&text).expect("check must use the first point >= 8 bohr");
+    // In Hartree*bohr the book's 1e-6 Ry*bohr bound is 0.5e-6. Just below it
+    // passes; just above it fails.
+    let just_below = 0.5e-6 * (1.0 - 1e-3);
+    let below = map_section_numbers(&base, "PP_LOCAL", |index, value| {
+        if index == at_eight {
+            value + 2.0 * just_below / r[index]
+        } else {
+            value
+        }
+    });
+    from_str(&below).expect("residual just below the absolute limit");
+    let just_above = 0.5e-6 * (1.0 + 1e-3);
+    let above = map_section_numbers(&base, "PP_LOCAL", |index, value| {
+        if index == at_eight {
+            value + 2.0 * just_above / r[index]
+        } else {
+            value
+        }
+    });
+    let error = from_str(&above).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "local potential tail",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }

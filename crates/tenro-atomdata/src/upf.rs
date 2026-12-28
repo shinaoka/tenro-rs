@@ -1510,22 +1510,19 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     }
     let local_radial: Vec<f64> = local_raw.iter().map(|&value| 0.5 * value).collect();
     let last = grid.len() - 1;
-    // The book checks |r V_loc + 2 Z_v| < 1e-6 in Ry*bohr at r = 8 bohr
-    // (0.5e-6 Ha*bohr) on one Si PAW file. The SG15 ONCV grids end at
-    // 6.01 bohr, before the potential reaches -Z_v/r: their relative residual
-    // |r V_loc + Z_v| / Z_v (V_loc in Ha) reaches 1.1e-6 (Fe) and 5.3e-7 (Si),
-    // while the fully relativistic Pt file has 3.6e-7. Where the grid reaches
-    // 8 bohr, check the first point >= 8 bohr; where it ends earlier, check
-    // the last point the file has. The relative limit 2e-6 gives about a
-    // factor 2 over the measured truncated-grid data while still rejecting a
-    // wrong Z_v or units.
+    // The book checks |r V_loc + 2 Z_v| < 1e-6 in Ry*bohr (equivalently
+    // |r V_loc + Z_v| < 0.5e-6 in Ha*bohr) at r = 8 bohr. It uses the first
+    // grid point >= 8 bohr. A grid that ends before 8 bohr has no point at
+    // 8 bohr, so the same absolute 1e-6 Ry bound is applied to the last grid
+    // point the file has: this is the book's check applied to the grid the
+    // file has, not a looser tolerance.
     let tail_index = grid
         .r()
         .iter()
         .position(|&radius| radius >= 8.0)
         .unwrap_or(last);
     let tail_residual = grid.r()[tail_index] * local_radial[tail_index] + header.z_valence;
-    let tail_tolerance = 2e-6 * header.z_valence.max(1.0);
+    let tail_tolerance = 0.5e-6;
     if tail_residual.abs() > tail_tolerance {
         return Err(check_failed(
             &element,
