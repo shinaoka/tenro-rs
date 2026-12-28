@@ -491,6 +491,48 @@ fn magnetic_moments_disable_time_reversal_in_k_reduction() {
 }
 
 #[test]
+fn antiferromagnetic_spatial_subgroup_reduces_k_mesh() {
+    let cell = Cell::new(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        vec![
+            Atom::new([0.0, 0.0, 0.0], 0).unwrap(),
+            Atom::new([0.25, 0.25, 0.25], 0).unwrap(),
+        ],
+    )
+    .unwrap();
+    let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
+    let options = SymmetryOptions::new(1e-5);
+    let nonmagnetic = Symmetry::new(&cell, &options).unwrap();
+    let mut afm_options = options;
+    afm_options.magnetic_moments = Some(vec![1.0, -1.0]);
+    let afm = Symmetry::new(&cell, &afm_options).unwrap();
+    assert!(!afm.time_reversal());
+    assert!(afm.len() < nonmagnetic.len());
+
+    let nonmagnetic_reps = nonmagnetic.reduce_uniform_mesh(&mesh).unwrap();
+    let afm_reps = afm.reduce_uniform_mesh(&mesh).unwrap();
+    assert!(afm_reps.len() > nonmagnetic_reps.len());
+    assert_close(afm_reps.weight_sum(), 1.0, WEIGHT_TOL);
+
+    let full = FullMesh::uniform(mesh.clone());
+    let full_sum: f64 = full
+        .points()
+        .iter()
+        .map(|point| point.weight * symmetric_function(point.frac))
+        .sum();
+    let reduced_sum: f64 = afm_reps
+        .points()
+        .iter()
+        .map(|point| point.weight * symmetric_function(point.frac))
+        .sum();
+    assert_close(reduced_sum, full_sum, 1e-12);
+
+    let expanded = afm.expand_representatives(&afm_reps).unwrap();
+    assert_eq!(expanded.len(), mesh.len());
+    assert_close(expanded.weight_sum(), 1.0, WEIGHT_TOL);
+}
+
+#[test]
 fn combined_time_reversal_and_rotation_can_preserve_a_shifted_mesh() {
     let cell = zincblende();
     let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
@@ -500,6 +542,10 @@ fn combined_time_reversal_and_rotation_can_preserve_a_shifted_mesh() {
     assert!(!rotation_maps_mesh(&inversion, &mesh));
     let filtered = symmetry.filter_for_uniform_mesh(&mesh);
     let filtered_rotations = filtered.reciprocal_rotations();
+    for operation in filtered.operations() {
+        assert!(filtered_rotations.contains(&operation.reciprocal_rotation()));
+        assert!(rotation_maps_mesh(&operation.reciprocal_rotation(), &mesh));
+    }
     let mut found_combined = false;
     for operation in symmetry.operations() {
         let rotation = operation.reciprocal_rotation();

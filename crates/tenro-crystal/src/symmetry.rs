@@ -354,10 +354,12 @@ impl Symmetry {
     /// shifted uniform k mesh onto itself, with time reversal retained only
     /// if it also maps the mesh onto itself.
     ///
-    /// When time reversal is a symmetry, the completed candidates `Q` and
-    /// `-Q` are tested individually against the mesh; an operation whose
-    /// combined time-reversed rotation maps the mesh is kept even if `Q`
-    /// alone and pure time reversal alone do not.
+    /// `operations` keeps only spatial operations whose own reciprocal
+    /// rotation `Q` maps the mesh onto itself. When time reversal is a
+    /// symmetry, `reciprocal_rotations` is completed to `{Q, -Q}` and each
+    /// candidate is tested individually against the mesh, so a combined
+    /// time-reversed rotation `-Q` is kept for k reduction even when `Q` alone
+    /// and pure time reversal alone do not map the mesh.
     pub fn filter_for_uniform_mesh(&self, mesh: &UniformMesh) -> Self {
         let reciprocal_rotations: Vec<ReciprocalRotation> = self
             .reciprocal_rotations
@@ -368,12 +370,7 @@ impl Symmetry {
         let operations = self
             .operations
             .iter()
-            .filter(|operation| {
-                let rotation = operation.reciprocal_rotation();
-                let negated = ReciprocalRotation::new(negate_matrix(rotation.matrix()));
-                reciprocal_rotations.contains(&rotation)
-                    || (self.time_reversal && reciprocal_rotations.contains(&negated))
-            })
+            .filter(|operation| reciprocal_rotations.contains(&operation.reciprocal_rotation()))
             .cloned()
             .collect();
         let time_reversal = self.time_reversal
@@ -386,8 +383,10 @@ impl Symmetry {
     }
 
     /// Returns the subgroup of operations whose reciprocal rotation maps the
-    /// weighted full k mesh onto itself with its weights. Combined
-    /// time-reversed candidates are tested individually, as in
+    /// weighted full k mesh onto itself with its weights. `operations` keeps
+    /// only spatial operations whose own rotation preserves the mesh; when
+    /// time reversal is allowed, `reciprocal_rotations` also contains the
+    /// individually tested combined candidates `-Q`, as in
     /// [`Symmetry::filter_for_uniform_mesh`].
     pub fn filter_for_full_mesh(&self, full: &FullMesh) -> Self {
         let lookup = PointLookup::new(full.points());
@@ -402,12 +401,7 @@ impl Symmetry {
         let operations = self
             .operations
             .iter()
-            .filter(|operation| {
-                let rotation = operation.reciprocal_rotation();
-                let negated = ReciprocalRotation::new(negate_matrix(rotation.matrix()));
-                reciprocal_rotations.contains(&rotation)
-                    || (self.time_reversal && reciprocal_rotations.contains(&negated))
-            })
+            .filter(|operation| reciprocal_rotations.contains(&operation.reciprocal_rotation()))
             .cloned()
             .collect();
         let time_reversal = self.time_reversal
