@@ -106,7 +106,7 @@ fn assert_forces_match_finite_differences(
 ) {
     let step = 1.0e-5;
     for atom in 0..cell.atoms().len() {
-        for axis in 0..3 {
+        for (axis, &force) in result.forces[atom].iter().enumerate() {
             let displacement = cell.cartesian_to_fractional([
                 if axis == 0 { step } else { 0.0 },
                 if axis == 1 { step } else { 0.0 },
@@ -123,7 +123,7 @@ fn assert_forces_match_finite_differences(
             let energy_plus = ewald(&plus, charges, options).unwrap().energy;
             let energy_minus = ewald(&minus, charges, options).unwrap().energy;
             let finite_difference = -(energy_plus - energy_minus) / (2.0 * step);
-            assert_close(result.forces[atom][axis], finite_difference, 1.0e-8);
+            assert_close(force, finite_difference, 1.0e-8);
         }
     }
 }
@@ -192,9 +192,9 @@ fn one_ion_with_background_matches_published_values() {
     assert_close(result.energy, -alpha / 2.0, 1.0e-10);
     for axis in 0..3 {
         assert_close(result.forces[0][axis], 0.0, 1.0e-10);
-        for other in 0..3 {
+        for (other, &value) in result.stress[axis].iter().enumerate() {
             let expected = if axis == other { alpha / 6.0 } else { 0.0 };
-            assert_close(result.stress[axis][other], expected, 1.0e-10);
+            assert_close(value, expected, 1.0e-10);
         }
     }
 }
