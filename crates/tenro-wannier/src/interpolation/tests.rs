@@ -10,6 +10,11 @@ use super::{CellImages, ImageOptions, WannierHamiltonian};
 use crate::files::{read_hr_dat, write_hr_dat};
 use crate::{ComplexMatrix, WannierError};
 
+// Matrix and band tolerances of 1e-11/1e-12 keep a small margin over the
+// inverse-DFT and eigensolver round-off, which is ~1e-15 on these meshes.
+// Finite-difference velocity checks use a 1e-6 tolerance: the central
+// difference error is O(step^2) plus round-off/step at step = 1e-6.
+
 fn complex(re: f64, im: f64) -> Complex64 {
     Complex64::new(re, im)
 }

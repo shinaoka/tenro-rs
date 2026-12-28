@@ -128,8 +128,9 @@ impl CellImages {
     /// translations are `T = (n0*dims[0], n1*dims[1], n2*dims[2])` in integer
     /// primitive lattice coordinates. The search starts at
     /// `options.max_cell` and grows while a minimizing image lies on its
-    /// boundary. Every image class modulo the mesh must contain exactly its
-    /// degeneracy in images.
+    /// boundary or the box does not yet cover the bounding ellipsoid of all
+    /// images within the distance tolerance of the minimum. Every image class
+    /// modulo the mesh must contain exactly its degeneracy in images.
     ///
     /// # Errors
     ///
@@ -187,11 +188,46 @@ impl CellImages {
         }
 
         let tolerance = options.distance_tolerance;
+        // Supercell lattice rows: S_i = dims_i * lattice_i. A point r = q + t*dims
+        // has Cartesian coordinates r_cart = q_cart + t^T S, so the bound on t
+        // for a given |r_cart| follows from S^{-1}.
+        let mut supercell = [[0.0_f64; 3]; 3];
+        for axis in 0..3 {
+            let scale = dims_i64[axis] as f64;
+            for component in 0..3 {
+                supercell[axis][component] = lattice[axis][component] * scale;
+            }
+        }
+        let inverse = invert_3x3(supercell).ok_or(WannierError::IncompleteCellImages {
+            context: "supercell lattice is singular",
+        })?;
+        let mut inverse_column_norms = [0.0_f64; 3];
+        for axis in 0..3 {
+            let norm_sq: f64 = (0..3)
+                .map(|row| inverse[row][axis] * inverse[row][axis])
+                .sum();
+            inverse_column_norms[axis] = norm_sq.sqrt();
+            if !inverse_column_norms[axis].is_finite() {
+                return Err(WannierError::IncompleteCellImages {
+                    context: "adaptive image search overflow",
+                });
+            }
+        }
+
         let mut included: Vec<([i32; 3], u32)> = Vec::new();
         for q0 in 0..dims_i64[0] {
             for q1 in 0..dims_i64[1] {
                 for q2 in 0..dims_i64[2] {
                     let q = [q0, q1, q2];
+                    let q_cart = lattice_cartesian(lattice, q);
+                    let mut t_center = [0.0_f64; 3];
+                    for axis in 0..3 {
+                        let mut sum = 0.0_f64;
+                        for row in 0..3 {
+                            sum += q_cart[row] * inverse[row][axis];
+                        }
+                        t_center[axis] = -sum;
+                    }
                     let mut box_size = max_cell;
                     let mut growth = 0_u32;
                     loop {
@@ -229,18 +265,36 @@ impl CellImages {
                                 }
                             }
                         }
-                        if on_boundary {
+                        // Any image within radius = min_distance + tolerance lies in
+                        // this ellipsoid bound. Requiring the box to cover it makes
+                        // the minimizer set complete, not only free of boundary ties.
+                        let radius = min_distance + tolerance;
+                        let mut required_box = 0_i64;
+                        for axis in 0..3 {
+                            let bound = t_center[axis].abs() + radius * inverse_column_norms[axis];
+                            if !bound.is_finite() || bound.ceil() > i64::MAX as f64 {
+                                return Err(WannierError::IncompleteCellImages {
+                                    context: "adaptive image search overflow",
+                                });
+                            }
+                            let bound = bound.ceil() as i64;
+                            if bound > required_box {
+                                required_box = bound;
+                            }
+                        }
+                        if on_boundary || box_size < required_box {
                             growth += 1;
                             if growth > 32 {
                                 return Err(WannierError::IncompleteCellImages {
                                     context: "adaptive image search did not terminate",
                                 });
                             }
-                            box_size = box_size.checked_mul(2).ok_or(
+                            let doubled = box_size.checked_mul(2).ok_or(
                                 WannierError::IncompleteCellImages {
                                     context: "adaptive image search overflow",
                                 },
                             )?;
+                            box_size = doubled.max(required_box);
                             continue;
                         }
                         let degeneracy = u32::try_from(minimizers.len()).map_err(|_| {
@@ -783,6 +837,40 @@ fn offset_image(q: [i64; 3], t: [i64; 3], dims: [i64; 3]) -> Result<[i64; 3]> {
             })?;
     }
     Ok(r)
+}
+
+fn invert_3x3(matrix: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let [[a, b, c], [d, e, f], [g, h, i]] = matrix;
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let inverse = [
+        [
+            (e * i - f * h) * inv_det,
+            (c * h - b * i) * inv_det,
+            (b * f - c * e) * inv_det,
+        ],
+        [
+            (f * g - d * i) * inv_det,
+            (a * i - c * g) * inv_det,
+            (c * d - a * f) * inv_det,
+        ],
+        [
+            (d * h - e * g) * inv_det,
+            (b * g - a * h) * inv_det,
+            (a * e - b * d) * inv_det,
+        ],
+    ];
+    if inverse
+        .iter()
+        .all(|row| row.iter().all(|value| value.is_finite()))
+    {
+        Some(inverse)
+    } else {
+        None
+    }
 }
 
 fn validate_lattice(lattice: Matrix3) -> Result<()> {
