@@ -22,6 +22,22 @@
 //! Gauss-Legendre quadrature on each segment. Segments use a 4-point rule for
 //! `q_max * width <= 0.25`, an 8-point rule up to `2`, and subdivide above
 //! `2`, which keeps the Bessel kernel well resolved on coarse radial grids.
+//!
+//! Accuracy on the documented mesh is measured against closed-form Gaussian
+//! transforms `f(r) = r^l exp(-a r^2)`. The relative interpolation error is
+//! below `1e-9` for `l <= 3`; for `l = 0..=8` the interpolation error relative
+//! to the maximum of the transform is at most `5e-13`. The direct closed-form
+//! comparison (before interpolation) depends on the radial grid spacing: on
+//! the tests' `0.002` bohr linear grid it is below `1e-10`; a `0.01` bohr grid
+//! gives about `1e-10` for `l = 0` and `4e-10` for `l = 4`, and a 1200-point
+//! logarithmic grid about `1e-8`.
+//!
+//! Provenance: the table conventions and the strain margin follow SIRIUS
+//! `src/radial/radial_integrals.hpp`, `src/radial/radial_integrals.cpp`,
+//! `src/density/augmentation_operator.hpp` and
+//! `src/density/augmentation_operator.cpp` at commit
+//! `035af6f177f761aa2eb9fdb94b30921f9c0a6b2e` (BSD-3-Clause). No code was
+//! copied.
 
 use std::f64::consts::PI;
 use std::fmt;
@@ -121,6 +137,11 @@ pub enum BesselError {
         /// Supplied upper end.
         q_max: f64,
     },
+    /// The requested wave number is negative or not finite.
+    InvalidQ {
+        /// Supplied wave number.
+        q: f64,
+    },
     /// The requested `q` mesh spacing is not finite and positive.
     InvalidSpacing {
         /// Supplied spacing.
@@ -142,6 +163,9 @@ impl fmt::Display for BesselError {
                     f,
                     "transform table q_max = {q_max} must be finite and positive"
                 )
+            }
+            Self::InvalidQ { q } => {
+                write!(f, "q = {q} must be finite and non-negative")
             }
             Self::InvalidSpacing { spacing } => {
                 write!(
@@ -278,6 +302,14 @@ impl RadialQuadrature {
     }
 }
 
+fn q_intervals(q_max: f64, spacing: f64) -> usize {
+    ((q_max / spacing).ceil() as usize).max(3)
+}
+
+pub(crate) fn effective_q_spacing(q_max: f64, spacing: f64) -> f64 {
+    q_max / q_intervals(q_max, spacing) as f64
+}
+
 /// Tabulated radial Bessel transform of one function on a uniform `q` mesh.
 ///
 /// The transform is `F_l(q) = int r^2 f(r) j_l(q r) dr`, with `f` interpolated
@@ -335,7 +367,7 @@ impl BesselTransformTable {
             return Err(BesselError::InvalidSpacing { spacing });
         }
         let quadrature = RadialQuadrature::new(grid, values, q_max)?;
-        let intervals = ((q_max / spacing).ceil() as usize).max(3);
+        let intervals = q_intervals(q_max, spacing);
         let num_points = intervals + 1;
         let dq = q_max / intervals as f64;
         let mut nodal_values = Vec::with_capacity(num_points);
@@ -486,7 +518,7 @@ impl BesselTransformTable {
 ///
 /// # Errors
 ///
-/// Returns [`BesselError::InvalidQRange`] for a negative or non-finite `q`,
+/// Returns [`BesselError::InvalidQ`] for a negative or non-finite `q`,
 /// [`BesselError::Spline`] if the radial values cannot be interpolated, and
 /// [`BesselError::Quadrature`] if the internal quadrature rule fails.
 ///
@@ -508,7 +540,7 @@ pub fn radial_bessel_transform(
     q: f64,
 ) -> Result<f64, BesselError> {
     if !q.is_finite() || q < 0.0 {
-        return Err(BesselError::InvalidQRange { q_max: q });
+        return Err(BesselError::InvalidQ { q });
     }
     let q_scale = q.max(1.0);
     let quadrature = RadialQuadrature::new(grid, values, q_scale)?;

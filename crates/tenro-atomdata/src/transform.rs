@@ -23,10 +23,18 @@
 //! ```
 //!
 //! with the real harmonics and Gaunt coefficients of this crate.
+//!
+//! Provenance: the augmentation-table and overlap-table conventions follow
+//! SIRIUS `src/radial/radial_integrals.hpp`,
+//! `src/radial/radial_integrals.cpp`,
+//! `src/density/augmentation_operator.hpp` and
+//! `src/density/augmentation_operator.cpp` at commit
+//! `035af6f177f761aa2eb9fdb94b30921f9c0a6b2e` (BSD-3-Clause). No code was
+//! copied.
 
 use std::fmt;
 
-use crate::bessel::{BesselError, BesselTransformTable, FOUR_PI};
+use crate::bessel::{BesselError, BesselTransformTable, FOUR_PI, effective_q_spacing};
 use crate::gaunt::{GauntError, GauntTable};
 use crate::harmonics::{HarmonicError, MAX_HARMONIC_L, real_harmonics_into};
 use crate::radial_grid::RadialGrid;
@@ -317,7 +325,7 @@ impl PairTransformTable {
             channel_l: channel_l.to_vec(),
             l_max,
             q_max,
-            q_spacing: spacing,
+            q_spacing: effective_q_spacing(q_max, spacing),
             transforms: vec![None; pairs * (l_max + 1)],
         })
     }
@@ -737,7 +745,8 @@ macro_rules! impl_pair_transform_methods {
                 self.inner.q_max
             }
 
-            /// Uniform spacing of the `q` knots.
+            /// Effective uniform spacing of the `q` knots: the requested
+            /// spacing rounded down so that it divides `q_max`.
             pub fn q_spacing(&self) -> f64 {
                 self.inner.q_spacing
             }

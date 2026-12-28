@@ -61,6 +61,9 @@ fn spherical_bessel_matches_closed_forms_and_derivatives() {
     assert_eq!(spherical_bessel_j_derivative(2, 0.0), 0.0);
 }
 
+/// Direct closed-form comparison on the 0.002 bohr test grid. The attainable
+/// tolerance depends on the radial grid spacing; see the module documentation
+/// of `tenro_atomdata::bessel` for the 0.01 bohr and logarithmic-grid values.
 #[test]
 fn gaussian_transforms_match_closed_forms_to_1e_10() {
     let grid = gaussian_grid();
@@ -149,6 +152,44 @@ fn interpolated_diffuse_and_non_s_gaussians_are_accurate_on_documented_mesh() {
             );
         }
     }
+}
+
+#[test]
+fn interpolated_max_norm_error_is_below_5e_13_for_l_0_to_8() {
+    let grid = gaussian_grid();
+    let a = 1.0;
+    let q_max = 4.0;
+    for l in 0..=8 {
+        let values = gaussian_values(&grid, l, a);
+        let table = BesselTransformTable::new(&grid, &values, l, q_max, DEFAULT_Q_SPACING).unwrap();
+        let dq = table.q_spacing();
+        let mut max_exact = 0.0_f64;
+        let mut max_error = 0.0_f64;
+        for k in 0..((q_max / dq) as usize) {
+            let q = (k as f64 + 0.5) * dq;
+            let exact = gaussian_transform(l, a, q);
+            let got = table.value(q).unwrap();
+            max_exact = max_exact.max(exact.abs());
+            max_error = max_error.max((got - exact).abs());
+        }
+        let normalized = max_error / max_exact;
+        assert!(
+            normalized <= 5e-13,
+            "l={l}: max_error {max_error:.3e}, max_exact {max_exact:.3e}, normalized {normalized:.3e}"
+        );
+    }
+}
+
+#[test]
+fn direct_transform_rejects_negative_q_with_a_clear_message() {
+    let grid = gaussian_grid();
+    let values = gaussian_values(&grid, 0, 1.0);
+    let error = radial_bessel_transform(&grid, &values, 0, -0.1).unwrap_err();
+    assert!(matches!(error, BesselError::InvalidQ { q } if q == -0.1));
+    assert!(error.to_string().contains("non-negative"));
+    assert!(!error.to_string().contains("table"));
+    let error = radial_bessel_transform(&grid, &values, 0, f64::NAN).unwrap_err();
+    assert!(matches!(error, BesselError::InvalidQ { .. }));
 }
 
 #[test]
