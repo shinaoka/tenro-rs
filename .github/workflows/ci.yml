@@ -2,11 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -67,3 +68,49 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
       - run: cargo test --workspace --all-targets --profile ci --locked
+      - run: cargo test --workspace --doc --profile ci --locked
+
+  deps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 scripts/check-deps.py
+      - run: python3 -m unittest discover -s scripts/tests -v
+
+  no-mpi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --all-targets --no-default-features --profile ci --locked
+
+  mpi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install OpenMPI
+        run: sudo apt-get update && sudo apt-get install -y openmpi-bin libopenmpi-dev
+      - name: Build MPI tests
+        run: |
+          cargo test --no-run -p tenro-planewave -p tenro --features mpi --profile ci --locked --message-format=json > mpi-tests.json
+          python3 - <<'PY' > mpi-tests.txt
+          import json
+          for line in open("mpi-tests.json", encoding="utf-8"):
+              message = json.loads(line)
+              if (
+                  message.get("reason") == "compiler-artifact"
+                  and message.get("profile", {}).get("test")
+                  and message.get("executable")
+              ):
+                  print(message["executable"])
+          PY
+          test -s mpi-tests.txt
+      - name: Run MPI tests on two ranks (one host)
+        run: |
+          while IFS= read -r binary; do
+            echo "running $binary under mpirun -np 2"
+            timeout 120 mpirun --allow-run-as-root -np 2 "$binary" < /dev/null
+          done < mpi-tests.txt
