@@ -1,4 +1,4 @@
-use tenro_crystal::{Atom, Cell, EwaldError, EwaldOptions, Matrix3, ewald};
+use tenro_crystal::{Atom, Cell, EwaldError, EwaldOptions, EwaldResult, Matrix3, ewald};
 
 fn assert_close(actual: f64, expected: f64, tol: f64) {
     assert!(
@@ -83,6 +83,101 @@ fn skewed_cell() -> (Cell, Vec<f64>) {
     (cell, vec![1.0, -1.0])
 }
 
+fn low_symmetry_cell() -> (Cell, Vec<f64>) {
+    // Unequal charges with a nonzero total charge (3 + 5 + 1 = 9).
+    let lattice = [[2.0, 0.1, 0.0], [0.2, 2.3, 0.1], [0.0, 0.3, 2.1]];
+    let cell = Cell::new(
+        lattice,
+        vec![
+            Atom::new([0.1, 0.2, 0.3], 0).unwrap(),
+            Atom::new([0.55, 0.15, 0.7], 1).unwrap(),
+            Atom::new([0.35, 0.65, 0.45], 2).unwrap(),
+        ],
+    )
+    .unwrap();
+    (cell, vec![3.0, 5.0, 1.0])
+}
+
+fn assert_forces_match_finite_differences(
+    cell: &Cell,
+    charges: &[f64],
+    options: &EwaldOptions,
+    result: &EwaldResult,
+) {
+    let step = 1.0e-5;
+    for atom in 0..cell.atoms().len() {
+        for axis in 0..3 {
+            let displacement = cell.cartesian_to_fractional([
+                if axis == 0 { step } else { 0.0 },
+                if axis == 1 { step } else { 0.0 },
+                if axis == 2 { step } else { 0.0 },
+            ]);
+            let mut plus_atoms = cell.atoms().to_vec();
+            let mut minus_atoms = cell.atoms().to_vec();
+            for (component, delta) in displacement.iter().enumerate() {
+                plus_atoms[atom].position[component] += *delta;
+                minus_atoms[atom].position[component] -= *delta;
+            }
+            let plus = Cell::new(*cell.lattice(), plus_atoms).unwrap();
+            let minus = Cell::new(*cell.lattice(), minus_atoms).unwrap();
+            let energy_plus = ewald(&plus, charges, options).unwrap().energy;
+            let energy_minus = ewald(&minus, charges, options).unwrap().energy;
+            let finite_difference = -(energy_plus - energy_minus) / (2.0 * step);
+            assert_close(result.forces[atom][axis], finite_difference, 1.0e-8);
+        }
+    }
+}
+
+fn deformed_lattice(lattice: &Matrix3, strain: &Matrix3) -> Matrix3 {
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut value = lattice[i][j];
+            for k in 0..3 {
+                value += lattice[i][k] * strain[j][k];
+            }
+            out[i][j] = value;
+        }
+    }
+    out
+}
+
+fn assert_stress_match_finite_differences(
+    cell: &Cell,
+    charges: &[f64],
+    options: &EwaldOptions,
+    result: &EwaldResult,
+) {
+    let step = 1.0e-5;
+    for mu in 0..3 {
+        for nu in 0..3 {
+            let mut strain = [[0.0; 3]; 3];
+            if mu == nu {
+                strain[mu][mu] = 1.0;
+            } else {
+                strain[mu][nu] = 0.5;
+                strain[nu][mu] = 0.5;
+            }
+            let mut plus_strain = [[0.0; 3]; 3];
+            let mut minus_strain = [[0.0; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    plus_strain[i][j] = step * strain[i][j];
+                    minus_strain[i][j] = -step * strain[i][j];
+                }
+            }
+            let plus_lattice = deformed_lattice(cell.lattice(), &plus_strain);
+            let minus_lattice = deformed_lattice(cell.lattice(), &minus_strain);
+            let plus = Cell::new(plus_lattice, cell.atoms().to_vec()).unwrap();
+            let minus = Cell::new(minus_lattice, cell.atoms().to_vec()).unwrap();
+            let energy_plus = ewald(&plus, charges, options).unwrap().energy;
+            let energy_minus = ewald(&minus, charges, options).unwrap().energy;
+            let finite_difference = (energy_plus - energy_minus) / (2.0 * step * cell.volume());
+            assert_close(result.stress[mu][nu], finite_difference, 1.0e-8);
+        }
+    }
+}
+
 #[test]
 fn one_ion_with_background_matches_published_values() {
     // Simple-cubic one-component plasma with a uniform neutralizing background.
@@ -116,7 +211,6 @@ fn madelung_constants_of_nacl_cscl_and_zns() {
     for (name, (cell, charges), pairs, expected) in cases {
         let result = ewald(&cell, &charges, &options).unwrap();
         let alpha = -result.energy / pairs;
-        assert_close(alpha, expected, 1.0e-10);
         assert!(
             (alpha - expected).abs() <= 1.0e-10,
             "{name}: expected Madelung constant {expected}, got {alpha}"
@@ -149,42 +243,7 @@ fn forces_match_finite_differences() {
     let (cell, charges) = skewed_cell();
     let options = EwaldOptions::converged(0.8).unwrap();
     let result = ewald(&cell, &charges, &options).unwrap();
-    let step = 1.0e-5;
-    for atom in 0..cell.atoms().len() {
-        for axis in 0..3 {
-            let displacement = cell.cartesian_to_fractional([
-                if axis == 0 { step } else { 0.0 },
-                if axis == 1 { step } else { 0.0 },
-                if axis == 2 { step } else { 0.0 },
-            ]);
-            let mut plus_atoms = cell.atoms().to_vec();
-            let mut minus_atoms = cell.atoms().to_vec();
-            for (component, delta) in displacement.iter().enumerate() {
-                plus_atoms[atom].position[component] += *delta;
-                minus_atoms[atom].position[component] -= *delta;
-            }
-            let plus = Cell::new(*cell.lattice(), plus_atoms).unwrap();
-            let minus = Cell::new(*cell.lattice(), minus_atoms).unwrap();
-            let energy_plus = ewald(&plus, &charges, &options).unwrap().energy;
-            let energy_minus = ewald(&minus, &charges, &options).unwrap().energy;
-            let finite_difference = -(energy_plus - energy_minus) / (2.0 * step);
-            assert_close(result.forces[atom][axis], finite_difference, 1.0e-8);
-        }
-    }
-}
-
-fn deformed_lattice(lattice: &Matrix3, strain: &Matrix3) -> Matrix3 {
-    let mut out = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            let mut value = lattice[i][j];
-            for k in 0..3 {
-                value += lattice[i][k] * strain[j][k];
-            }
-            out[i][j] = value;
-        }
-    }
-    out
+    assert_forces_match_finite_differences(&cell, &charges, &options, &result);
 }
 
 #[test]
@@ -192,34 +251,46 @@ fn stress_matches_finite_differences() {
     let (cell, charges) = skewed_cell();
     let options = EwaldOptions::converged(0.8).unwrap();
     let result = ewald(&cell, &charges, &options).unwrap();
-    let step = 1.0e-5;
-    for mu in 0..3 {
-        for nu in 0..3 {
-            let mut strain = [[0.0; 3]; 3];
-            if mu == nu {
-                strain[mu][mu] = 1.0;
-            } else {
-                strain[mu][nu] = 0.5;
-                strain[nu][mu] = 0.5;
+    assert_stress_match_finite_differences(&cell, &charges, &options, &result);
+}
+
+#[test]
+fn low_symmetry_unequal_charges_with_background_are_consistent() {
+    // Z = 3, 5, 1 has unequal charges and nonzero total charge (9); the cell
+    // has no symmetry, so background, self and pair terms are all exercised.
+    let (cell, charges) = low_symmetry_cell();
+    let lambdas = [0.2, 0.5, 0.8, 1.2, 2.0];
+    let options: Vec<_> = lambdas
+        .iter()
+        .map(|&lambda| EwaldOptions::converged(lambda).unwrap())
+        .collect();
+    let results: Vec<_> = options
+        .iter()
+        .map(|options| ewald(&cell, &charges, options).unwrap())
+        .collect();
+
+    let reference = &results[0];
+    for result in &results[1..] {
+        assert_close(result.energy, reference.energy, 1.0e-10);
+        for atom in 0..cell.atoms().len() {
+            for axis in 0..3 {
+                assert_close(
+                    result.forces[atom][axis],
+                    reference.forces[atom][axis],
+                    1.0e-10,
+                );
             }
-            let mut plus_strain = [[0.0; 3]; 3];
-            let mut minus_strain = [[0.0; 3]; 3];
-            for i in 0..3 {
-                for j in 0..3 {
-                    plus_strain[i][j] = step * strain[i][j];
-                    minus_strain[i][j] = -step * strain[i][j];
-                }
+        }
+        for mu in 0..3 {
+            for nu in 0..3 {
+                assert_close(result.stress[mu][nu], reference.stress[mu][nu], 1.0e-10);
             }
-            let plus_lattice = deformed_lattice(cell.lattice(), &plus_strain);
-            let minus_lattice = deformed_lattice(cell.lattice(), &minus_strain);
-            let plus = Cell::new(plus_lattice, cell.atoms().to_vec()).unwrap();
-            let minus = Cell::new(minus_lattice, cell.atoms().to_vec()).unwrap();
-            let energy_plus = ewald(&plus, &charges, &options).unwrap().energy;
-            let energy_minus = ewald(&minus, &charges, &options).unwrap().energy;
-            let finite_difference = (energy_plus - energy_minus) / (2.0 * step * cell.volume());
-            assert_close(result.stress[mu][nu], finite_difference, 1.0e-8);
         }
     }
+
+    // lambda = 0.8
+    assert_forces_match_finite_differences(&cell, &charges, &options[2], &results[2]);
+    assert_stress_match_finite_differences(&cell, &charges, &options[2], &results[2]);
 }
 
 #[test]

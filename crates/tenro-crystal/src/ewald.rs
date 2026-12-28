@@ -7,6 +7,11 @@
 //! 035af6f177f761aa2eb9fdb94b30921f9c0a6b2e.
 //! Copyright (c), ETH Zurich. All rights reserved.
 //! SPDX-License-Identifier: BSD-3-Clause
+//!
+//! The `erfc` helper is not from SIRIUS. It is written from published formulas:
+//! the power series for `erf` (DLMF section 7.6) and Laplace's continued
+//! fraction for `erfc` (DLMF section 7.9), evaluated with the modified Lentz
+//! algorithm (Lentz, Applied Optics 15, 668, 1976).
 
 use std::f64::consts::PI;
 use std::fmt;
@@ -307,11 +312,7 @@ pub fn ewald(
                 let force_prefactor = 2.0 * two_pi / omega;
                 for i in 0..n_atoms {
                     let (cos_i, sin_i) = phases[i];
-                    let mut sine_sum = 0.0;
-                    for j in 0..n_atoms {
-                        let (cos_j, sin_j) = phases[j];
-                        sine_sum += charges[j] * (sin_i * cos_j - cos_i * sin_j);
-                    }
+                    let sine_sum = sin_i * rho_re - cos_i * rho_im;
                     let scalar = force_prefactor * charges[i] * kernel * sine_sum;
                     for axis in 0..3 {
                         forces[i][axis] += scalar * g[axis];
@@ -416,9 +417,12 @@ fn validate_cutoffs(options: &EwaldOptions) -> Result<(), EwaldError> {
 }
 
 fn erfc(x: f64) -> f64 {
-    // The standard library's `f64::erfc` is still unstable. Use the power
-    // series of erf for small arguments and the incomplete-gamma continued
-    // fraction for larger ones; both are accurate to double rounding.
+    // The standard library's `f64::erfc` is still unstable. Below x = 1.5 the
+    // power series of `erf` (DLMF 7.6) is summed and subtracted from one; near
+    // the switch that subtraction loses a couple of digits. Above it Laplace's
+    // continued fraction for `erfc` (DLMF 7.9), evaluated with the modified
+    // Lentz algorithm, avoids the cancellation. The result is near, not exactly,
+    // double precision.
     if x < 1.5 {
         let x2 = x * x;
         let mut term = x;
@@ -434,32 +438,29 @@ fn erfc(x: f64) -> f64 {
         return 1.0 - (2.0 / PI.sqrt()) * sum;
     }
 
-    let a = 0.5;
-    let z = x * x;
-    let tiny = 1.0e-300;
-    let mut b = z + 1.0 - a;
-    let mut c = 1.0 / tiny;
-    let mut d = 1.0 / b;
-    let mut h = d;
+    // erfc(x) = exp(-x^2) / sqrt(pi) / (x + (1/2)/(x + 1/(x + (3/2)/(x + ...))))
+    let floor = 1.0e-300;
+    let mut c = 1.0 / floor;
+    let mut d = 1.0 / x;
+    let mut fraction = d;
     for i in 1..=1000 {
-        let an = -i as f64 * (i as f64 - a);
-        b += 2.0;
-        d = an * d + b;
-        if d.abs() < tiny {
-            d = tiny;
+        let numerator = 0.5 * i as f64;
+        d = x + numerator * d;
+        if d.abs() < floor {
+            d = floor;
         }
-        c = b + an / c;
-        if c.abs() < tiny {
-            c = tiny;
+        c = x + numerator / c;
+        if c.abs() < floor {
+            c = floor;
         }
         d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < 1.0e-16 {
+        let step = d * c;
+        fraction *= step;
+        if (step - 1.0).abs() <= 1.0e-16 {
             break;
         }
     }
-    (-z).exp() * x / PI.sqrt() * h
+    (-x * x).exp() / PI.sqrt() * fraction
 }
 
 fn dot(a: Vector3, b: Vector3) -> f64 {
