@@ -365,3 +365,57 @@ fn localize_rejects_bad_neighbors_and_options() {
         Err(WannierError::InvalidInput { .. })
     ));
 }
+
+#[test]
+fn solver_retries_another_gauge_when_diagonal_overlap_vanishes() {
+    let shells = cubic_shells(0.5);
+    let n_k = 2usize;
+    let n_links = shells.n_links();
+    let mut neighbors = Vec::with_capacity(n_k * n_links);
+    for k in 0..n_k {
+        for _ in 0..n_links {
+            neighbors.push(1 - k);
+        }
+    }
+    let swap = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(0.0, 0.0),
+            complex(1.0, 0.0),
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let overlaps = vec![swap; n_k * n_links];
+    let result = localize(
+        &shells,
+        n_k,
+        &overlaps,
+        &neighbors,
+        0,
+        &LocalizationOptions::default(),
+    )
+    .unwrap();
+    assert!(result.converged);
+    assert!(result.spread.total() < 1e-10);
+    for center in &result.centers {
+        for value in center {
+            assert!(value.abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn huge_initial_step_returns_without_hanging() {
+    let (shells, overlaps, neighbors, _taus) = symmetric_problem(2, 0xfeed_beef_u64);
+    let options = LocalizationOptions {
+        max_iterations: 1,
+        gradient_tolerance: 0.0,
+        initial_step: 1.0e200,
+        max_line_search_steps: 2,
+    };
+    let result = localize(&shells, 2, &overlaps, &neighbors, 0, &options).unwrap();
+    assert!(!result.converged);
+}

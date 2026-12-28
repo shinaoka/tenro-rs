@@ -8,7 +8,9 @@
 //! dimension, so this is the localization step of the Wannier solver without
 //! disentanglement.
 
-use tenferro_tensor::Complex64;
+use tenferro_cpu::CpuEngine;
+use tenferro_linalg::LinalgOps;
+use tenferro_tensor::{Complex64, TypedTensor};
 
 use crate::shells::Shells;
 use crate::spread::{Spread, gradient, spread, validate_overlaps};
@@ -141,11 +143,23 @@ fn scale(a: &ComplexMatrix, factor: f64) -> ComplexMatrix {
 }
 
 fn frobenius_norm(a: &ComplexMatrix) -> f64 {
+    let mut max_abs = 0.0_f64;
+    for value in a.data() {
+        max_abs = max_abs.max(value.re.abs()).max(value.im.abs());
+    }
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    if !max_abs.is_finite() {
+        return f64::INFINITY;
+    }
     let mut sum = 0.0_f64;
     for value in a.data() {
-        sum += value.re * value.re + value.im * value.im;
+        let re = value.re / max_abs;
+        let im = value.im / max_abs;
+        sum += re * re + im * im;
     }
-    sum.sqrt()
+    max_abs * sum.sqrt()
 }
 
 /// Inner product `Re Tr(A^dagger B) = sum_ij Re(conj(A_ij) B_ij)`.
@@ -168,13 +182,25 @@ fn inner_product(a: &[ComplexMatrix], b: &[ComplexMatrix]) -> f64 {
 /// series. The result is unitary to rounding.
 fn exp_anti_hermitian(h: &ComplexMatrix) -> ComplexMatrix {
     let order = h.nrows();
-    let mut scaled_norm = frobenius_norm(h);
-    let mut squarings = 0usize;
     let mut scaled = h.clone();
-    while scaled_norm > 0.5 {
+    let mut squarings = 0usize;
+    loop {
+        let norm = frobenius_norm(&scaled);
+        if norm <= 0.5 {
+            break;
+        }
+        if !scaled
+            .data()
+            .iter()
+            .all(|value| value.re.is_finite() && value.im.is_finite())
+        {
+            return identity(order);
+        }
         scaled = scale(&scaled, 0.5);
-        scaled_norm *= 0.5;
         squarings += 1;
+        if squarings > 2000 {
+            return identity(order);
+        }
     }
     let mut result = identity(order);
     let mut term = identity(order);
@@ -186,6 +212,25 @@ fn exp_anti_hermitian(h: &ComplexMatrix) -> ComplexMatrix {
         result = matmul(&result, &result);
     }
     result
+}
+
+fn alternate_unitary(order: usize, attempt: usize) -> Result<ComplexMatrix> {
+    let mut state =
+        0x9e37_79b9_7f4a_7c15_u64 ^ (attempt as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let unit = ((state >> 11) as f64) / ((1_u64 << 53) as f64);
+        2.0 * unit - 1.0
+    };
+    let data: Vec<Complex64> = (0..order * order)
+        .map(|_| Complex64::new(next(), next()))
+        .collect();
+    let tensor = TypedTensor::<Complex64>::from_vec_col_major(vec![order, order], data)?;
+    let mut engine = CpuEngine::serial();
+    let qr = tensor.qr(&mut engine)?;
+    ComplexMatrix::from_col_major(order, order, qr.q.host_data()?.to_vec())
 }
 
 fn gradient_norm(gradient: &[ComplexMatrix], n_k: usize) -> f64 {
@@ -222,7 +267,13 @@ fn transform_overlaps(
 /// link. The solver minimizes the gauge-dependent part of the spread by
 /// nonlinear conjugate gradients with Armijo backtracking, using the same
 /// principal branch of `Im ln M_nn` as [`crate::spread::spread`] and
-/// [`crate::spread::gradient`].
+/// [`crate::spread::gradient`]. Continuous branch tracking from an arbitrary
+/// input gauge can preserve a nonzero phase winding and stall above the
+/// minimum, so the objective stays identical to D1's spread.
+///
+/// If the input has a vanishing diagonal overlap, a few deterministic
+/// alternative gauges at the reported k point are tried before the typed
+/// [`WannierError::ZeroDiagonalOverlap`] is returned.
 ///
 /// # Errors
 ///
@@ -261,14 +312,38 @@ pub fn localize(
     let mut unitaries = vec![identity(n_w); n_k];
     let mut current = overlaps.to_vec();
     let mut centers = vec![[0.0_f64; 3]; n_w];
-    let mut current_spread = spread(shells, n_k, &current, spin, &mut centers)?;
+    let mut alternate_attempts = 0usize;
+    let mut current_spread = loop {
+        match spread(shells, n_k, &current, spin, &mut centers) {
+            Ok(value) => break value,
+            Err(error) => {
+                let zero_k = match &error {
+                    WannierError::ZeroDiagonalOverlap { k, .. } => Some(*k),
+                    _ => None,
+                };
+                if let Some(k) = zero_k
+                    && n_w > 1
+                    && alternate_attempts < 8
+                {
+                    let gauge = alternate_unitary(n_w, alternate_attempts)?;
+                    alternate_attempts += 1;
+                    let mut exponents = vec![identity(n_w); n_k];
+                    exponents[k] = gauge;
+                    current = transform_overlaps(&current, neighbors, &exponents, n_k, n_links);
+                    unitaries[k] = matmul(&unitaries[k], &exponents[k]);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    };
     let mut gradient_matrix = vec![ComplexMatrix::zeros(n_w, n_w); n_k];
     gradient(shells, n_k, &current, spin, &centers, &mut gradient_matrix)?;
     let mut current_gradient_norm = gradient_norm(&gradient_matrix, n_k);
     let mut converged = current_gradient_norm <= options.gradient_tolerance;
     let mut iterations = 0usize;
-    let mut previous_gradient = gradient_matrix.clone();
-    let mut previous_direction = vec![ComplexMatrix::zeros(n_w, n_w); n_k];
+    let mut previous_gradient: Vec<ComplexMatrix> = Vec::new();
+    let mut previous_direction: Vec<ComplexMatrix> = Vec::new();
     let mut have_previous = false;
     let mut step = options.initial_step;
 
@@ -319,9 +394,31 @@ pub fn localize(
         let mut trial_spread = current_spread;
         let mut exponents = vec![ComplexMatrix::zeros(n_w, n_w); n_k];
         for _ in 0..options.max_line_search_steps {
+            let mut finite_step = true;
             for k in 0..n_k {
                 let h = scale(&direction[k], alpha * step_scale);
+                if !h
+                    .data()
+                    .iter()
+                    .all(|value| value.re.is_finite() && value.im.is_finite())
+                {
+                    finite_step = false;
+                    break;
+                }
+                let norm = frobenius_norm(&h);
+                if !norm.is_finite() || norm > 1.0e6 {
+                    finite_step = false;
+                    break;
+                }
                 exponents[k] = exp_anti_hermitian(&h);
+            }
+            if !finite_step {
+                trials += 1;
+                alpha *= 0.5;
+                if alpha < 1.0e-14 {
+                    break;
+                }
+                continue;
             }
             trial_overlaps = transform_overlaps(&current, neighbors, &exponents, n_k, n_links);
             let evaluation = spread(shells, n_k, &trial_overlaps, spin, &mut trial_centers);
@@ -359,14 +456,12 @@ pub fn localize(
             unitaries[k] = matmul(&unitaries[k], &exponents[k]);
         }
         let mut transported_gradient = Vec::with_capacity(n_k);
-        let mut transported_direction = Vec::with_capacity(n_k);
         for k in 0..n_k {
             let left = adjoint(&exponents[k]);
             transported_gradient.push(matmul(&matmul(&left, &gradient_matrix[k]), &exponents[k]));
-            transported_direction.push(matmul(&matmul(&left, &direction[k]), &exponents[k]));
         }
         previous_gradient = transported_gradient;
-        previous_direction = transported_direction;
+        previous_direction = direction;
         have_previous = true;
         current = trial_overlaps;
         centers = trial_centers;
