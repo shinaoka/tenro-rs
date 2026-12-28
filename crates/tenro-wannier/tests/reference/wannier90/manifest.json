@@ -1,0 +1,102 @@
+{
+  "program": "Wannier90",
+  "version": "Wannier90: 3.1.0",
+  "obtained": "conda-forge binary package wannier90-3.1.0-h0652cae_4 (micromamba create -p <slot>/w90-3.1.0 -c conda-forge wannier90=3.1.0); no Wannier90 source was downloaded or read",
+  "binary_sha256": "827440e080022c238eb068f8d0b3381fe01f69709f8b72f31c2579e68d4b12e9",
+  "host": {
+    "hostname": "shinaoka-EVO-X1Pro",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "python": "3.12.3"
+  },
+  "cases": {
+    "isolated": {
+      "commands": [
+        "wannier90.x -pp seed",
+        "wannier90.x seed"
+      ],
+      "files": {
+        "seed.amn": "c557276030577ce3e448b5b8a1feb1b2a4d13190dac057b39f1f7be4ce676f95",
+        "seed.chk": "655a77f71280e33ab35febd8db59d20e744b4be85427eadfb69c6ac9361145d5",
+        "seed.eig": "2fe00ec051649fd2815f57ee5fbb99729b1adbbe49400cafdaafc4371edbc2c2",
+        "seed.mmn": "61db5cdb6332aac32ebc3c62b5789909262e86596a84576ced9d97c22e1e69f5",
+        "seed.nnkp": "a9c2b7ffe43fa7a62366246a65a5ca555940afb6967da7fbee2cb9e35d590fdd",
+        "seed.win": "3f011e946101b60b40faaf41c4888b17048047d3056892d3f1e98b95bc7848e9",
+        "seed.wout": "289543dc031233114b5f44325b0933c7c14479a21be28500d1251fd8c9926e5e",
+        "seed_centres.xyz": "868d178ac17cccc8b1931d1df6fb9472af8825fe56707c8771b96219542d4fcb",
+        "seed_hr.dat": "b4772b45ff0ed387b50bc3c464920b5db2c8b70a8048ad2078cff154967e0ce6",
+        "seed_wsvec.dat": "489f7b3dfda1a591c9a2f0b55385330fbdb2de6e867de78b3b43cb4c9395b7b6",
+        "spreads.json": "e08b7c6e232eddf6a787cf5eb061dd93840e17cd285a258ae34e5a84da2dd491"
+      },
+      "werr_note": "seed.werr is not produced by Wannier90 3.1.0 on a successful run",
+      "spreads": {
+        "case": "isolated",
+        "converged": true,
+        "wannierisation_converged": true,
+        "disentanglement_converged": null,
+        "iterations": 45,
+        "disentanglement_iterations": null,
+        "omega_i": 0.870273896,
+        "omega_d": 0.0,
+        "omega_od": 0.0,
+        "omega_total": 0.870273896,
+        "centers_angstrom": [
+          [
+            0.5,
+            0.5,
+            0.5
+          ],
+          [
+            1.5,
+            1.0,
+            2.0
+          ]
+        ]
+      }
+    },
+    "entangled": {
+      "commands": [
+        "wannier90.x -pp seed",
+        "wannier90.x seed"
+      ],
+      "files": {
+        "seed.amn": "ec54dfcf1057d2f1078d853f0b502b129d97a17a4bd6aea5b0f0672be4d41620",
+        "seed.chk": "7733c8ebe89480e5b1ace0ec17b3292911f5e899b72469fe06d0d192018a207f",
+        "seed.eig": "cd6a137e18fe96808034856c603433590245caab754df103243ae750e1119ef3",
+        "seed.mmn": "e58cef1643858f8af135184183405d864b002d60d54a06720dc31c8c00bbdf3b",
+        "seed.nnkp": "a9c2b7ffe43fa7a62366246a65a5ca555940afb6967da7fbee2cb9e35d590fdd",
+        "seed.win": "129a75b22b3c95ddf90815ee14f7640e1becf7d4ec27a4fad38db2c59fcbffc1",
+        "seed.wout": "41a197072d95d665de35420365338a2e7e545ff8356b5af0d063fe2c97b350bd",
+        "seed_centres.xyz": "241735d6dd7075fe7da50882b6435f69b374a67eff823af02ee455a163b6ad1c",
+        "seed_hr.dat": "76a1eb5487338d1f327b7871a6fb6032801f3b47ac3cdce8f404be716087b575",
+        "seed_wsvec.dat": "8add5dd76d41f7a17b0597e29c1fe59edfbccc25257ec0ff2369dc02c76a2b9f",
+        "spreads.json": "8984dcb3c54998107915c5e6460652a5e1bd71e6e2ad714fb7ca08ec38209942"
+      },
+      "werr_note": "seed.werr is not produced by Wannier90 3.1.0 on a successful run",
+      "spreads": {
+        "case": "entangled",
+        "converged": true,
+        "wannierisation_converged": true,
+        "disentanglement_converged": true,
+        "iterations": 22,
+        "disentanglement_iterations": 200,
+        "omega_i": 1.425902296,
+        "omega_d": 0.002332114,
+        "omega_od": 0.00049747,
+        "omega_total": 1.42873188,
+        "centers_angstrom": [
+          [
+            0.534105,
+            0.5341,
+            0.49878
+          ],
+          [
+            1.499594,
+            1.000731,
+            2.000969
+          ]
+        ]
+      }
+    }
+  }
+}
