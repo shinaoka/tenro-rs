@@ -54,7 +54,7 @@ pub fn read_amn<R: Read>(reader: R) -> Result<Amn> {
         .checked_mul(per_k)
         .ok_or_else(|| parse_error("amn", header_line, ParseErrorKind::InvalidValue))?;
 
-    let mut records: Vec<(usize, usize, usize, Complex64, usize)> = Vec::new();
+    let mut records: Vec<(usize, usize, usize, Complex64)> = Vec::new();
     let mut seen = HashSet::new();
     while let Some((line, line_text)) = next_content_line(&mut lines) {
         let fields = tokens("amn", line, line_text, 5)?;
@@ -78,7 +78,7 @@ pub fn read_amn<R: Read>(reader: R) -> Result<Amn> {
         }
         let re = parse_f64("amn", line, fields[3])?;
         let im = parse_f64("amn", line, fields[4])?;
-        records.push((band, projection, k, Complex64::new(re, im), line));
+        records.push((band, projection, k, Complex64::new(re, im)));
     }
     if records.len() != total {
         return Err(parse_error("amn", 1, ParseErrorKind::MissingEntry));
@@ -88,7 +88,7 @@ pub fn read_amn<R: Read>(reader: R) -> Result<Amn> {
     let mut values: Vec<ComplexMatrix> = (0..num_kpts)
         .map(|_| ComplexMatrix::zeros(num_bands, num_wann))
         .collect();
-    for (band, projection, k, value, _line) in records {
+    for (band, projection, k, value) in records {
         *values[k].get_mut(band, projection) = value;
     }
     Ok(Amn {

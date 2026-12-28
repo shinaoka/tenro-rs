@@ -4,8 +4,9 @@
 //! order of increasing length, their weights solve
 //! `sum_b w_b b_alpha b_beta = delta_{alpha beta}` by least squares, and a
 //! linearly dependent shell is discarded. The defaults below use the singular
-//! value and residual tolerances named in the book (`1e-5`); `max_shells` is a
-//! safety limit of the search rather than a book parameter.
+//! value and residual tolerances named in the book (`1e-5`). The book names the
+//! shell limit `Wannier.MaxShells` with default `12`; the default `36` here is
+//! this crate's choice.
 
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::LinalgOps;
@@ -34,7 +35,8 @@ pub struct Shell {
 /// Options of the automatic shell search.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellSearchOptions {
-    /// Maximum number of candidate shells examined (safety limit of the search).
+    /// Maximum number of candidate shells examined; the book's `Wannier.MaxShells`
+    /// defaults to 12, and 36 is this crate's choice.
     pub max_shells: usize,
     /// Relative tolerance used to group vectors of equal length.
     pub length_tolerance: f64,
@@ -60,6 +62,7 @@ impl Default for ShellSearchOptions {
 pub struct Shells {
     shells: Vec<Shell>,
     links: Vec<Link>,
+    opposite_vector_tolerance: f64,
 }
 
 impl Shells {
@@ -70,6 +73,13 @@ impl Shells {
     /// Rejects an empty shell, a non-finite vector or weight, and a shape
     /// overflow.
     pub fn new(shells: Vec<Shell>) -> Result<Self> {
+        Self::with_opposite_vector_tolerance(shells, ShellSearchOptions::default().length_tolerance)
+    }
+
+    fn with_opposite_vector_tolerance(
+        shells: Vec<Shell>,
+        opposite_vector_tolerance: f64,
+    ) -> Result<Self> {
         let mut links = Vec::new();
         for shell in &shells {
             if shell.vectors.is_empty() {
@@ -94,7 +104,16 @@ impl Shells {
                 });
             }
         }
-        Ok(Self { shells, links })
+        Ok(Self {
+            shells,
+            links,
+            opposite_vector_tolerance,
+        })
+    }
+
+    /// Relative tolerance used to check that a shell contains both `b` and `-b`.
+    pub(crate) fn opposite_vector_tolerance(&self) -> f64 {
+        self.opposite_vector_tolerance
     }
 
     /// The shells in increasing-length order.
@@ -163,10 +182,6 @@ fn shell_column(vectors: &[[f64; 3]]) -> [f64; 6] {
     }
     column
 }
-
-/// Relative tolerance used when checking that a shell contains both `b` and
-/// `-b` in the gradient entry points.
-pub(crate) const OPPOSITE_VECTOR_TOLERANCE: f64 = 1e-8;
 
 /// Returns the first vector whose opposite is absent from `vectors`.
 pub(crate) fn missing_opposite_vector(vectors: &[[f64; 3]], tolerance: f64) -> Option<[f64; 3]> {
@@ -253,12 +268,6 @@ pub fn find_shells(candidate_b: &[[f64; 3]], options: &ShellSearchOptions) -> Re
         groups.push((length, vec![b]));
     }
 
-    for (index, (_, vectors)) in groups.iter().enumerate() {
-        if let Some(b) = missing_opposite_vector(vectors, options.length_tolerance) {
-            return Err(WannierError::MissingOppositeVector { shell: index, b });
-        }
-    }
-
     let mut engine = CpuEngine::serial();
     let q_data = [1.0_f64, 1.0, 1.0, 0.0, 0.0, 0.0];
     let q = TypedTensor::<f64>::from_vec_col_major(vec![6, 1], q_data.to_vec())?;
@@ -267,8 +276,11 @@ pub fn find_shells(candidate_b: &[[f64; 3]], options: &ShellSearchOptions) -> Re
     let mut max_residual = f64::INFINITY;
 
     let mut shells_tried = 0usize;
-    for (_, vectors) in groups.into_iter().take(options.max_shells) {
+    for (index, (_, vectors)) in groups.into_iter().take(options.max_shells).enumerate() {
         shells_tried += 1;
+        if let Some(b) = missing_opposite_vector(&vectors, options.length_tolerance) {
+            return Err(WannierError::MissingOppositeVector { shell: index, b });
+        }
         if accepted_columns.len() >= 6 {
             // A 6-by-N matrix with N > 6 has linearly dependent columns.
             continue;
@@ -314,7 +326,7 @@ pub fn find_shells(candidate_b: &[[f64; 3]], options: &ShellSearchOptions) -> Re
             for (vectors, weight) in accepted_vectors.into_iter().zip(weights.iter().copied()) {
                 shells.push(Shell { vectors, weight });
             }
-            let shells = Shells::new(shells)?;
+            let shells = Shells::with_opposite_vector_tolerance(shells, options.length_tolerance)?;
             shells.check_completeness(options.completeness_tolerance)?;
             return Ok(shells);
         }

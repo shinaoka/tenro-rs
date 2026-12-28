@@ -134,3 +134,16 @@ fn find_shells_rejects_unpaired_vectors() {
         other => panic!("expected MissingOppositeVector, got {other:?}"),
     }
 }
+
+#[test]
+fn stray_farther_vector_beyond_max_shells_is_ignored() {
+    let mut candidates = axes(0.5);
+    candidates.push([2.0, 0.0, 0.0]);
+    let options = ShellSearchOptions {
+        max_shells: 1,
+        ..ShellSearchOptions::default()
+    };
+    let shells = find_shells(&candidates, &options).unwrap();
+    assert_eq!(shells.shells().len(), 1);
+    assert_eq!(shells.n_links(), 6);
+}

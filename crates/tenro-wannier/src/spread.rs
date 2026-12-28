@@ -23,7 +23,7 @@
 
 use tenferro_tensor::Complex64;
 
-use crate::shells::{OPPOSITE_VECTOR_TOLERANCE, Shells, missing_opposite_vector};
+use crate::shells::{Shells, missing_opposite_vector};
 use crate::{ComplexMatrix, Result, WannierError};
 
 /// A diagonal overlap magnitude below this value is treated as vanishing.
@@ -240,7 +240,8 @@ pub fn gradient(
 ) -> Result<()> {
     let n_w = validate_overlaps(shells, n_k, overlaps)?;
     for (index, shell) in shells.shells().iter().enumerate() {
-        if let Some(b) = missing_opposite_vector(&shell.vectors, OPPOSITE_VECTOR_TOLERANCE) {
+        if let Some(b) = missing_opposite_vector(&shell.vectors, shells.opposite_vector_tolerance())
+        {
             return Err(WannierError::MissingOppositeVector { shell: index, b });
         }
     }

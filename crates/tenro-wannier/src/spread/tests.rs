@@ -3,7 +3,7 @@ use tenferro_linalg::LinalgOps;
 use tenferro_tensor::{Complex64, TypedTensor};
 
 use super::{Spread, gradient, spread};
-use crate::shells::{Shell, Shells};
+use crate::shells::{Shell, ShellSearchOptions, Shells, find_shells};
 use crate::{ComplexMatrix, WannierError};
 
 fn cubic_shells() -> Shells {
@@ -360,6 +360,7 @@ fn fixed_input_matches_hand_computed_spread_and_centers() {
     }
     let mut centers = [[0.0; 3]; 2];
     let result = spread(&shells, 1, &overlaps, 0, &mut centers).unwrap();
+    // The negative Omega_I comes from this deliberately unphysical input.
     assert!((result.omega_i + 6.0).abs() < 1e-12);
     assert!((result.omega_d - 6.0).abs() < 1e-12);
     assert!((result.omega_od - 6.0).abs() < 1e-12);
@@ -438,4 +439,27 @@ fn one_band_vanishing_overlap_is_reported() {
         }
         other => panic!("expected ZeroDiagonalOverlap, got {other:?}"),
     }
+}
+
+#[test]
+fn gradient_accepts_rounded_opposite_vectors_from_find_shells() {
+    // Half-shifted 3x3x3 mesh values rounded to 8 decimals: +b and -b differ
+    // by about 3e-8 relative, which is inside the default length tolerance.
+    let positive = [0.33333333_f64; 3];
+    let negative = -0.33333334_f64;
+    let candidates = vec![
+        [positive[0], 0.0, 0.0],
+        [negative, 0.0, 0.0],
+        [0.0, positive[1], 0.0],
+        [0.0, negative, 0.0],
+        [0.0, 0.0, positive[2]],
+        [0.0, 0.0, negative],
+    ];
+    let shells = find_shells(&candidates, &ShellSearchOptions::default()).unwrap();
+    let overlaps = vec![
+        ComplexMatrix::from_col_major(1, 1, vec![complex(1.0, 0.0)]).unwrap();
+        shells.n_links()
+    ];
+    let mut gradients = vec![ComplexMatrix::zeros(1, 1)];
+    gradient(&shells, 1, &overlaps, 0, &[[0.0; 3]], &mut gradients).unwrap();
 }
