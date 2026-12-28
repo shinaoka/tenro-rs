@@ -69,7 +69,8 @@ files, reports missing table entries and checks that the required calculations a
 `python3 scripts/fetch-datasets.py` downloads every file into `$TENRO_DATASET_CACHE`
 (default `$XDG_CACHE_HOME/tenro/datasets`, else `$HOME/.cache/tenro/datasets`), verifies each hash and treats a mismatch as an error.
 Tests locate a cached file with `tenro_atomdata::dataset::test_file`: outside CI it prints a skip message and returns `None` when the
-file is absent, while under CI (pull requests and nightly) the same absence is an error.
+file is absent, while under CI (pull requests and nightly) the same absence is an error. Pull-request CI fetches only the dataset the
+tests use (`--only si-nc-lda`), while nightly fetches all manifest files.
 
 ## Physical checks
 

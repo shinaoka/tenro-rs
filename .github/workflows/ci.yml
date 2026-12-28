@@ -55,7 +55,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch test datasets
         if: matrix.crate == 'tenro-atomdata'
-        run: python3 scripts/fetch-datasets.py
+        run: python3 scripts/fetch-datasets.py --only si-nc-lda
       - run: cargo test -p ${{ matrix.crate }} --profile ci --locked
 
   doc:
@@ -74,7 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
-      - run: python3 scripts/fetch-datasets.py
+      - run: python3 scripts/fetch-datasets.py --only si-nc-lda
       - run: cargo test --workspace --all-targets --profile ci --locked
       - run: cargo test --workspace --doc --profile ci --locked
 
@@ -94,7 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: python3 scripts/fetch-datasets.py
+      - run: python3 scripts/fetch-datasets.py --only si-nc-lda
       - run: cargo test --workspace --all-targets --no-default-features --profile ci --locked
 
   mpi:
