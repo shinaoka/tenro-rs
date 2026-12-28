@@ -52,6 +52,19 @@ pub enum UpfWarning {
         /// Element symbol from `PP_HEADER`.
         element: String,
     },
+    /// The local-potential tail residual
+    /// `delta = |r V_loc + 2 Z_v|` in Ry*bohr is above `1e-6` and at most
+    /// `1e-3` at the checked point (the first grid point `>= 8 bohr`, or the
+    /// last point of a shorter grid). The file is still read; a residual
+    /// above `1e-3` is an error.
+    LocalPotentialTail {
+        /// Element symbol from `PP_HEADER`.
+        element: String,
+        /// `delta = |r V_loc + 2 Z_v|` in Ry*bohr.
+        residual_ry_bohr: f64,
+        /// Radius of the checked grid point in bohr.
+        radius_bohr: f64,
+    },
     /// The integrated `PP_RHOATOM` differs from `z_valence` by more than
     /// `1e-2`. `PP_RHOATOM` is only the start density: a grid truncated before
     /// the density tail (the SG15 ONCV grids end at 6.01 bohr and lose up to
@@ -81,6 +94,14 @@ impl fmt::Display for UpfWarning {
             Self::IgnoredNlcc { element } => write!(
                 formatter,
                 "{element}: PP_NLCC is nonzero but core_correction is false; ignoring PP_NLCC"
+            ),
+            Self::LocalPotentialTail {
+                element,
+                residual_ry_bohr,
+                radius_bohr,
+            } => write!(
+                formatter,
+                "{element}: local potential tail residual |r V_loc + 2 Z_v| = {residual_ry_bohr:.3e} Ry*bohr at r = {radius_bohr:.3} bohr exceeds 1e-6"
             ),
             Self::ValenceChargeMismatch {
                 element,
@@ -1510,26 +1531,33 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     }
     let local_radial: Vec<f64> = local_raw.iter().map(|&value| 0.5 * value).collect();
     let last = grid.len() - 1;
-    // The book checks |r V_loc + 2 Z_v| < 1e-6 in Ry*bohr (equivalently
-    // |r V_loc + Z_v| < 0.5e-6 in Ha*bohr) at r = 8 bohr. It uses the first
-    // grid point >= 8 bohr. A grid that ends before 8 bohr has no point at
-    // 8 bohr, so the same absolute 1e-6 Ry bound is applied to the last grid
-    // point the file has: this is the book's check applied to the grid the
-    // file has, not a looser tolerance.
+    let mut warnings = Vec::new();
+    // Local-potential tail: delta = |r V_loc + 2 Z_v| in Ry*bohr, evaluated at
+    // the first grid point >= 8 bohr, or at the last point when the grid ends
+    // earlier. Above 1e-3 is an error; above 1e-6 is a warning carrying delta;
+    // otherwise the tail is accepted (ab-initio-common-rust-substrate#23).
     let tail_index = grid
         .r()
         .iter()
         .position(|&radius| radius >= 8.0)
         .unwrap_or(last);
-    let tail_residual = grid.r()[tail_index] * local_radial[tail_index] + header.z_valence;
-    let tail_tolerance = 0.5e-6;
-    if tail_residual.abs() > tail_tolerance {
+    let tail_residual_ry_bohr =
+        2.0 * (grid.r()[tail_index] * local_radial[tail_index] + header.z_valence);
+    let tail_magnitude = tail_residual_ry_bohr.abs();
+    if tail_magnitude > 1e-3 {
         return Err(check_failed(
             &element,
             "local potential tail",
-            tail_residual,
-            tail_tolerance,
+            tail_magnitude,
+            1e-3,
         ));
+    }
+    if tail_magnitude > 1e-6 {
+        warnings.push(UpfWarning::LocalPotentialTail {
+            element: element.clone(),
+            residual_ry_bohr: tail_magnitude,
+            radius_bohr: grid.r()[tail_index],
+        });
     }
 
     let rho_el = required_element(text, "PP_RHOATOM", &element)?;
@@ -1546,7 +1574,6 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
         element: element.clone(),
         source: error,
     })?;
-    let mut warnings = Vec::new();
     // A deviation above 1e-2 is a warning rather than an error: PP_RHOATOM is
     // only a start density, and a truncated grid cannot integrate to Z_v
     // (SG15 ONCV stops at 6.01 bohr and loses up to 0.11 electrons); ionic

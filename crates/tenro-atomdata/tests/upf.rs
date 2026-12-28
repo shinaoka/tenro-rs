@@ -1,7 +1,9 @@
 use tenro_atomdata::RadialGrid;
 use tenro_atomdata::dataset;
 use tenro_atomdata::species::{Augmentation, Convention, DatasetKind, Provenance, XcLabel};
-use tenro_atomdata::upf::{UpfError, UpfWarning, from_file_with_warnings, from_str};
+use tenro_atomdata::upf::{
+    UpfError, UpfWarning, from_file_with_warnings, from_str, from_str_with_warnings,
+};
 
 fn format_values(values: &[f64]) -> String {
     values
@@ -46,6 +48,43 @@ fn map_section_numbers(text: &str, tag: &str, map: impl Fn(usize, f64) -> f64) -
         values.join(" "),
         &text[body_end..]
     )
+}
+
+fn assert_local_tail_warning(
+    name: &str,
+    warnings: &[UpfWarning],
+    expected_delta: f64,
+    expected_radius: f64,
+) {
+    let mut found = 0;
+    for warning in warnings {
+        if let UpfWarning::LocalPotentialTail {
+            residual_ry_bohr,
+            radius_bohr,
+            ..
+        } = warning
+        {
+            found += 1;
+            assert!(
+                (*residual_ry_bohr - expected_delta).abs() <= expected_delta * 1e-3 + 1e-12,
+                "{name}: tail residual {residual_ry_bohr:e} != {expected_delta:e}"
+            );
+            assert!(
+                (*radius_bohr - expected_radius).abs() <= 5e-4,
+                "{name}: tail radius {radius_bohr} != {expected_radius}"
+            );
+        }
+    }
+    assert_eq!(found, 1, "{name}: expected one tail warning: {warnings:?}");
+}
+
+fn assert_no_local_tail_warning(name: &str, warnings: &[UpfWarning]) {
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| !matches!(warning, UpfWarning::LocalPotentialTail { .. })),
+        "{name}: unexpected tail warning {warnings:?}"
+    );
 }
 
 fn remove_element(text: &str, tag: &str) -> String {
@@ -786,131 +825,176 @@ fn accepts_legacy_polynomial_tag_alias() {
 }
 
 #[test]
-fn rejects_real_polynomial_ultrasoft_files_at_the_local_tail() {
-    for (name, element) in [("O.pbe-van_ak.UPF", "O"), ("Fe.pbe-sp-van_ak.UPF", "Fe")] {
+fn warns_on_real_polynomial_ultrasoft_files_at_the_local_tail() {
+    for (name, element, expected_r, expected_delta) in [
+        ("O.pbe-van_ak.UPF", "O", 8.085, 9.143e-6),
+        ("Fe.pbe-sp-van_ak.UPF", "Fe", 8.011, 3.674e-6),
+    ] {
         let Some(path) = dataset::test_file(name).expect("lookup") else {
             return;
         };
-        let error = from_file_with_warnings(&path).unwrap_err();
+        let (species, warnings) =
+            from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(species.kind, DatasetKind::Ultrasoft, "{name}");
+        assert_local_tail_warning(name, &warnings, expected_delta, expected_r);
+        let checked = species
+            .grid
+            .r()
+            .iter()
+            .position(|&radius| radius >= 8.0)
+            .unwrap_or(species.grid.r().len() - 1);
+        let residual = 2.0
+            * (species.grid.r()[checked] * species.local.radial[checked] + species.z_valence).abs();
         assert!(
-            matches!(
-                &error,
-                UpfError::CheckFailed {
-                    element: failed,
-                    check: "local potential tail",
-                    ..
-                } if failed == element
-            ),
-            "{name}: {error:?}"
+            (residual - expected_delta).abs() <= expected_delta * 1e-3 + 1e-12,
+            "{name}: {element} tail residual {residual:e} != {expected_delta:e}"
         );
     }
 }
 
 #[test]
-fn reads_or_rejects_all_first_set_reference_files() {
+fn reads_all_first_set_reference_files_with_the_expected_tail_band() {
     let cases = [
-        ("Si.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 4.0, true),
+        (
+            "Si.pbe-n-kjpaw_psl.1.0.0.UPF",
+            DatasetKind::Paw,
+            4.0,
+            8.052,
+            3.691e-7,
+        ),
         (
             "Si.pbe-n-rrkjus_psl.1.0.0.UPF",
             DatasetKind::Ultrasoft,
             4.0,
-            true,
+            8.052,
+            1.977e-7,
         ),
         (
             "Si_ONCV_PBE-1.2.upf",
             DatasetKind::NormConserving,
             4.0,
-            false,
+            6.010,
+            4.211e-6,
         ),
-        ("O.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 6.0, true),
+        (
+            "O.pbe-n-kjpaw_psl.1.0.0.UPF",
+            DatasetKind::Paw,
+            6.0,
+            8.029,
+            6.034e-8,
+        ),
         (
             "O.pbe-n-rrkjus_psl.1.0.0.UPF",
             DatasetKind::Ultrasoft,
             6.0,
-            false,
+            8.029,
+            1.584e-6,
         ),
         (
             "O_ONCV_PBE-1.2.upf",
             DatasetKind::NormConserving,
             6.0,
-            false,
+            6.010,
+            1.079e-5,
         ),
-        ("Al.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 3.0, true),
+        (
+            "Al.pbe-n-kjpaw_psl.1.0.0.UPF",
+            DatasetKind::Paw,
+            3.0,
+            8.045,
+            2.951e-7,
+        ),
         (
             "Al.pbe-n-rrkjus_psl.1.0.0.UPF",
             DatasetKind::Ultrasoft,
             3.0,
-            true,
+            8.045,
+            9.738e-7,
         ),
         (
             "Al_ONCV_PBE-1.2.upf",
             DatasetKind::NormConserving,
             11.0,
-            true,
+            6.010,
+            1.581e-7,
         ),
         (
             "Fe.pbe-spn-kjpaw_psl.1.0.0.UPF",
             DatasetKind::Paw,
             16.0,
-            false,
+            8.100,
+            1.362e-6,
         ),
         (
             "Fe.pbe-spn-rrkjus_psl.1.0.0.UPF",
             DatasetKind::Ultrasoft,
             16.0,
-            false,
+            8.100,
+            4.774e-6,
         ),
         (
             "Fe_ONCV_PBE-1.2.upf",
             DatasetKind::NormConserving,
             16.0,
-            false,
+            6.010,
+            3.468e-5,
         ),
         (
             "Ti.pbe-spn-kjpaw_psl.1.0.0.UPF",
             DatasetKind::Paw,
             12.0,
-            true,
+            8.036,
+            1.949e-7,
         ),
         (
             "Ti.pbe-spn-rrkjus_psl.1.0.0.UPF",
             DatasetKind::Ultrasoft,
             12.0,
-            false,
+            8.036,
+            6.785e-6,
         ),
         (
             "Ti_ONCV_PBE-1.2.upf",
             DatasetKind::NormConserving,
             12.0,
-            false,
+            6.010,
+            3.774e-6,
         ),
     ];
-    for (name, kind, z_valence, reads) in cases {
+    for (name, kind, z_valence, expected_r, expected_delta) in cases {
         let Some(path) = dataset::test_file(name).expect("lookup") else {
             return;
         };
-        if !reads {
-            let error = from_file_with_warnings(&path).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    UpfError::CheckFailed {
-                        check: "local potential tail",
-                        ..
-                    }
-                ),
-                "{name}: {error:?}"
-            );
-            continue;
-        }
         let (species, warnings) =
             from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(species.kind, kind, "{name}");
         assert_eq!(species.z_valence, z_valence, "{name}");
+        let checked = species
+            .grid
+            .r()
+            .iter()
+            .position(|&radius| radius >= 8.0)
+            .unwrap_or(species.grid.r().len() - 1);
+        let checked_r = species.grid.r()[checked];
         assert!(
-            warnings
-                .iter()
-                .all(|warning| matches!(warning, UpfWarning::ValenceChargeMismatch { .. })),
+            (checked_r - expected_r).abs() <= 5e-4,
+            "{name}: check radius {checked_r} != {expected_r}"
+        );
+        let residual = 2.0 * (checked_r * species.local.radial[checked] + species.z_valence).abs();
+        assert!(
+            (residual - expected_delta).abs() <= expected_delta * 1e-3 + 1e-12,
+            "{name}: tail residual {residual:e} != {expected_delta:e}"
+        );
+        if expected_delta > 1e-6 {
+            assert_local_tail_warning(name, &warnings, expected_delta, expected_r);
+        } else {
+            assert_no_local_tail_warning(name, &warnings);
+        }
+        assert!(
+            warnings.iter().all(|warning| matches!(
+                warning,
+                UpfWarning::ValenceChargeMismatch { .. } | UpfWarning::LocalPotentialTail { .. }
+            )),
             "{name}: unexpected warning {warnings:?}"
         );
         for warning in &warnings {
@@ -922,7 +1006,7 @@ fn reads_or_rejects_all_first_set_reference_files() {
                 ..
             } = warning
             else {
-                unreachable!();
+                continue;
             };
             assert_eq!(*warned_z, z_valence, "{name}");
             assert!((*integrated - z_valence).abs() > 1e-2, "{name}");
@@ -936,22 +1020,25 @@ fn reads_or_rejects_all_first_set_reference_files() {
 }
 
 #[test]
-fn rejects_real_relativistic_ultrasoft_file_at_the_local_tail() {
+fn warns_on_real_relativistic_ultrasoft_file_at_the_local_tail() {
     let Some(path) = dataset::test_file("Pt.rel-pbe-n-rrkjus_psl.1.0.0.UPF").expect("lookup")
     else {
         return;
     };
-    let error = from_file_with_warnings(&path).unwrap_err();
+    let (species, warnings) = from_file_with_warnings(&path).expect("read Pt ultrasoft file");
+    assert_eq!(species.kind, DatasetKind::Ultrasoft);
+    assert_local_tail_warning("Pt", &warnings, 7.127e-6, 8.011);
+    let checked = species
+        .grid
+        .r()
+        .iter()
+        .position(|&radius| radius >= 8.0)
+        .unwrap_or(species.grid.r().len() - 1);
+    let residual =
+        2.0 * (species.grid.r()[checked] * species.local.radial[checked] + species.z_valence).abs();
     assert!(
-        matches!(
-            &error,
-            UpfError::CheckFailed {
-                element,
-                check: "local potential tail",
-                ..
-            } if element == "Pt"
-        ),
-        "{error:?}"
+        (residual - 7.127e-6).abs() <= 7.127e-6 * 1e-3 + 1e-12,
+        "Pt tail residual {residual:e}"
     );
 }
 
@@ -1112,20 +1199,25 @@ fn paw_pp_q_and_multipole_checks_fail_when_inconsistent() {
 #[test]
 fn rejects_bad_local_potential_tail() {
     let text = map_section_numbers(&nc_upf(single_channel_nc()), "PP_LOCAL", |_, value| {
-        value + 1e-4
+        value + 1e-2
     });
     let error = from_str(&text).unwrap_err();
-    assert!(matches!(
-        error,
-        UpfError::CheckFailed {
-            check: "local potential tail",
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "local potential tail",
+                value,
+                tolerance,
+                ..
+            } if (value - 4.5e-2).abs() < 1e-9 && tolerance == 1e-3
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
-fn tail_check_uses_the_first_point_at_or_above_eight_bohr_and_the_absolute_limit() {
+fn tail_check_uses_the_first_point_at_or_above_eight_bohr_and_the_three_bands() {
     let (r, rab, _) = linear_grid(21, 0.5, 10.5);
     let mut spec = single_channel_nc();
     spec.header_attrs = base_nc_header("").replace("mesh_size=\"9\"", "mesh_size=\"21\"");
@@ -1139,40 +1231,128 @@ fn tail_check_uses_the_first_point_at_or_above_eight_bohr_and_the_absolute_limit
     )];
     let base = nc_upf(spec);
     let at_eight = r.iter().position(|&radius| radius >= 8.0).unwrap();
+    let below_eight = r.iter().rposition(|&radius| radius < 8.0).unwrap();
     let last = r.len() - 1;
-    // A large error at the last point must not be used when the grid reaches
-    // 8 bohr: the book checks the first point at or above 8 bohr.
+    assert_eq!(r[at_eight], 8.0);
+    // Points before 8 bohr and after the first point >= 8 bohr are ignored,
+    // even with a residual far above the error band.
     let text = map_section_numbers(&base, "PP_LOCAL", |index, value| {
-        if index == last { value + 1e-3 } else { value }
-    });
-    from_str(&text).expect("check must use the first point >= 8 bohr");
-    // In Hartree*bohr the book's 1e-6 Ry*bohr bound is 0.5e-6. Just below it
-    // passes; just above it fails.
-    let just_below = 0.5e-6 * (1.0 - 1e-3);
-    let below = map_section_numbers(&base, "PP_LOCAL", |index, value| {
-        if index == at_eight {
-            value + 2.0 * just_below / r[index]
+        if index == below_eight || index == last {
+            value + 1.0 / r[index]
         } else {
             value
         }
     });
-    from_str(&below).expect("residual just below the absolute limit");
-    let just_above = 0.5e-6 * (1.0 + 1e-3);
-    let above = map_section_numbers(&base, "PP_LOCAL", |index, value| {
-        if index == at_eight {
-            value + 2.0 * just_above / r[index]
-        } else {
-            value
-        }
-    });
-    let error = from_str(&above).unwrap_err();
+    let (_, warnings) = from_str_with_warnings(&text).expect("first point >= 8 bohr");
+    assert_no_local_tail_warning("ignored points", &warnings);
+
+    let with_delta = |delta: f64| {
+        map_section_numbers(&base, "PP_LOCAL", |index, value| {
+            if index == at_eight {
+                value + delta / r[index]
+            } else {
+                value
+            }
+        })
+    };
+
+    let accepted = 1e-6 * (1.0 - 1e-3);
+    let (_, warnings) = from_str_with_warnings(&with_delta(accepted)).expect("accepted band");
+    assert_no_local_tail_warning("just below 1e-6", &warnings);
+
+    let warned_low = 1e-6 * (1.0 + 1e-3);
+    let (_, warnings) =
+        from_str_with_warnings(&with_delta(warned_low)).expect("warning band just above 1e-6");
+    assert_local_tail_warning("just above 1e-6", &warnings, warned_low, r[at_eight]);
+    let warning = warnings
+        .iter()
+        .find(|warning| matches!(warning, UpfWarning::LocalPotentialTail { .. }))
+        .unwrap();
+    assert!(
+        warning.to_string().contains(&format!("{warned_low:.3e}")),
+        "warning does not include delta: {warning}"
+    );
+
+    let warned_high = 1e-3 * (1.0 - 1e-3);
+    let (_, warnings) =
+        from_str_with_warnings(&with_delta(warned_high)).expect("warning band just below 1e-3");
+    assert_local_tail_warning("just below 1e-3", &warnings, warned_high, r[at_eight]);
+
+    let rejected = 1e-3 * (1.0 + 1e-3);
+    let error = from_str(&with_delta(rejected)).unwrap_err();
     assert!(
         matches!(
             error,
             UpfError::CheckFailed {
                 check: "local potential tail",
+                value,
+                tolerance,
                 ..
-            }
+            } if (value - rejected).abs() <= rejected * 1e-6 && tolerance == 1e-3
+        ),
+        "{error:?}"
+    );
+
+    // A warning at the selected point is kept even when a later point would
+    // be an error.
+    let text = map_section_numbers(&base, "PP_LOCAL", |index, value| {
+        if index == at_eight {
+            value + 5e-4 / r[index]
+        } else if index == last {
+            value + 1.0 / r[index]
+        } else {
+            value
+        }
+    });
+    let (_, warnings) = from_str_with_warnings(&text).expect("first >= 8 bohr wins");
+    assert_local_tail_warning("first >= 8 bohr wins", &warnings, 5e-4, r[at_eight]);
+}
+
+#[test]
+fn tail_check_uses_the_last_point_of_a_shorter_grid() {
+    let base = nc_upf(single_channel_nc());
+    let r = linear_grid(9, 0.5, 4.5).0;
+    let last = r.len() - 1;
+    // An earlier point with a residual above the error band is ignored.
+    let text = map_section_numbers(&base, "PP_LOCAL", |index, value| {
+        if index == 0 {
+            value + 1.0 / r[index]
+        } else {
+            value
+        }
+    });
+    let (_, warnings) = from_str_with_warnings(&text).expect("last point of a short grid");
+    assert_no_local_tail_warning("earlier point ignored", &warnings);
+
+    let warning_delta = 5e-4;
+    let text = map_section_numbers(&base, "PP_LOCAL", |index, value| {
+        if index == last {
+            value + warning_delta / r[index]
+        } else {
+            value
+        }
+    });
+    let (_, warnings) = from_str_with_warnings(&text).expect("short grid warning");
+    assert_local_tail_warning("short grid warning", &warnings, warning_delta, r[last]);
+
+    let error_delta = 2e-3;
+    let text = map_section_numbers(&base, "PP_LOCAL", |index, value| {
+        if index == last {
+            value + error_delta / r[index]
+        } else {
+            value
+        }
+    });
+    let error = from_str(&text).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "local potential tail",
+                value,
+                tolerance,
+                ..
+            } if (value - error_delta).abs() <= error_delta * 1e-6 && tolerance == 1e-3
         ),
         "{error:?}"
     );
