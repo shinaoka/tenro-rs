@@ -79,7 +79,7 @@ pub fn spherical_bessel_j(l: usize, x: f64) -> f64 {
 /// ```
 /// use tenro_atomdata::bessel::spherical_bessel_j_derivative;
 ///
-/// assert!((spherical_bessel_j_derivative(0, 2.0) + 2.0_f64.sin() / 2.0).abs() < 1e-12);
+/// assert!((spherical_bessel_j_derivative(0, 2.0) + 2.0_f64.sin() / 4.0 - 2.0_f64.cos() / 2.0).abs() < 1e-12);
 /// assert!((spherical_bessel_j_derivative(1, 0.0) - 1.0 / 3.0).abs() < 1e-15);
 /// ```
 pub fn spherical_bessel_j_derivative(l: usize, x: f64) -> f64 {
@@ -173,7 +173,7 @@ impl From<RadialGridError> for BesselError {
     }
 }
 
-const QUADRATURE_ORDER: usize = 8;
+const SMALL_PHASE: f64 = 0.25;
 const MAX_SEGMENT_PHASE: f64 = 2.0;
 
 /// A radial function represented at Gauss-Legendre nodes for Bessel transforms.
@@ -186,10 +186,8 @@ struct RadialQuadrature {
 impl RadialQuadrature {
     fn new(grid: &RadialGrid, values: &[f64], q_max: f64) -> Result<Self, BesselError> {
         let spline = CubicSpline::new(grid, values)?;
-        let rule =
-            tsci_specials::roots_legendre(QUADRATURE_ORDER).map_err(|_| BesselError::Quadrature)?;
-        let nodes = rule.nodes();
-        let weights = rule.weights();
+        let rule4 = tsci_specials::roots_legendre(4).map_err(|_| BesselError::Quadrature)?;
+        let rule8 = tsci_specials::roots_legendre(8).map_err(|_| BesselError::Quadrature)?;
         let r_grid = grid.r();
         let mut r = Vec::new();
         let mut wr = Vec::new();
@@ -200,11 +198,14 @@ impl RadialQuadrature {
             }
             let x0 = r_grid[segment];
             let width = grid.interval(segment);
-            let phase = q_max * width / MAX_SEGMENT_PHASE;
-            let subdivisions = if phase.is_finite() && phase > 1.0 {
-                phase.ceil() as usize
+            let phase = q_max * width;
+            let (nodes, weights, subdivisions) = if phase <= SMALL_PHASE {
+                (rule4.nodes(), rule4.weights(), 1)
+            } else if phase <= MAX_SEGMENT_PHASE {
+                (rule8.nodes(), rule8.weights(), 1)
             } else {
-                1
+                let subdivisions = (phase / MAX_SEGMENT_PHASE).ceil() as usize;
+                (rule8.nodes(), rule8.weights(), subdivisions)
             };
             let sub_width = width / subdivisions as f64;
             for sub in 0..subdivisions {
@@ -221,6 +222,17 @@ impl RadialQuadrature {
             }
         }
         Ok(Self { r, wr })
+    }
+
+    fn value(&self, l: usize, q: f64) -> f64 {
+        if q == 0.0 {
+            return if l == 0 { self.wr.iter().sum() } else { 0.0 };
+        }
+        let mut value = 0.0;
+        for (&r, &wr) in self.r.iter().zip(&self.wr) {
+            value += wr * spherical_jn(l as i64, q * r);
+        }
+        value
     }
 
     fn value_and_derivative(&self, l: usize, q: f64) -> (f64, f64) {
@@ -274,7 +286,8 @@ impl RadialQuadrature {
 pub struct BesselTransformTable {
     l: usize,
     q_grid: RadialGrid,
-    values: CubicSpline,
+    nodal_values: Vec<f64>,
+    nodal_derivatives: Vec<f64>,
     derivatives: CubicSpline,
 }
 
@@ -320,12 +333,12 @@ impl BesselTransformTable {
             nodal_values.push(value);
             nodal_derivatives.push(derivative);
         }
-        let values = CubicSpline::new(&q_grid, &nodal_values)?;
         let derivatives = CubicSpline::new(&q_grid, &nodal_derivatives)?;
         Ok(Self {
             l,
             q_grid,
-            values,
+            nodal_values,
+            nodal_derivatives,
             derivatives,
         })
     }
@@ -367,12 +380,32 @@ impl BesselTransformTable {
 
     /// Interpolated value `F_l(q)`.
     ///
+    /// Uses cubic Hermite interpolation from the tabulated values and their
+    /// exact derivatives at the `q` knots.
+    ///
     /// # Errors
     ///
     /// Returns [`BesselError::OutOfRange`] if `q` is outside `[0, q_max]`.
     pub fn value(&self, q: f64) -> Result<f64, BesselError> {
         self.check_q(q)?;
-        Ok(self.values.eval(q)?)
+        let dq = self.q_spacing();
+        let last = self.nodal_values.len() - 1;
+        let position = q / dq;
+        if position >= last as f64 {
+            return Ok(self.nodal_values[last]);
+        }
+        let segment = (position.floor() as usize).min(last - 1);
+        let t = position - segment as f64;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        Ok(h00 * self.nodal_values[segment]
+            + h10 * dq * self.nodal_derivatives[segment]
+            + h01 * self.nodal_values[segment + 1]
+            + h11 * dq * self.nodal_derivatives[segment + 1])
     }
 
     /// Interpolated derivative `dF_l(q)/dq`.
@@ -391,8 +424,7 @@ impl BesselTransformTable {
     ///
     /// Returns [`BesselError::OutOfRange`] if `q` is outside `[0, q_max]`.
     pub fn value_and_derivative(&self, q: f64) -> Result<(f64, f64), BesselError> {
-        self.check_q(q)?;
-        Ok((self.values.eval(q)?, self.derivatives.eval(q)?))
+        Ok((self.value(q)?, self.derivative(q)?))
     }
 }
 
@@ -427,7 +459,7 @@ pub fn radial_bessel_transform(
     }
     let q_scale = q.max(1.0);
     let quadrature = RadialQuadrature::new(grid, values, q_scale)?;
-    Ok(quadrature.value_and_derivative(l, q).0)
+    Ok(quadrature.value(l, q))
 }
 
 /// The constant `4 pi` used by the reciprocal-space kernels.
