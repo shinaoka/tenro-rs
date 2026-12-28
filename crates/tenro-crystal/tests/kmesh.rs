@@ -1,6 +1,5 @@
 use tenro_crystal::{
-    FullMesh, KList, KListKind, KMeshError, Path, ReciprocalRotation, Representatives, UniformMesh,
-    WEIGHT_TOL,
+    FullMesh, KList, KMeshError, Path, ReciprocalRotation, Representatives, UniformMesh, WEIGHT_TOL,
 };
 
 fn assert_close(actual: f64, expected: f64, tol: f64) {
@@ -109,7 +108,7 @@ fn classify_explicit_recognizes_shuffled_uniform_mesh() {
     let weights = vec![mesh.weight(); points.len()];
     points.reverse();
     let list = KList::classify_explicit(&points, Some(&weights)).unwrap();
-    assert_eq!(list.kind(), KListKind::FullMesh);
+    assert!(matches!(list, KList::FullMesh(_)));
     assert_eq!(list.len(), 96);
     let KList::FullMesh(full) = list else {
         panic!("expected a full mesh");
@@ -201,7 +200,7 @@ fn explicit_full_list_without_symmetrization_is_allowed_only_when_declared() {
     assert_eq!(full.uniform_mesh(), None);
     assert_close(full.weight_sum(), 1.0, WEIGHT_TOL);
     let list = KList::FullMesh(full);
-    assert_eq!(list.kind(), KListKind::FullMesh);
+    assert!(matches!(list, KList::FullMesh(_)));
 }
 
 #[test]
@@ -216,7 +215,7 @@ fn representatives_validate_weights_and_duplicates() {
     assert_eq!(reps.len(), 4);
     assert_close(reps.weight_sum(), 1.0, WEIGHT_TOL);
     let list = KList::Representatives(reps);
-    assert_eq!(list.kind(), KListKind::Representatives);
+    assert!(matches!(list, KList::Representatives(_)));
     assert_eq!(list.len(), 4);
 
     assert_eq!(Representatives::new(Vec::new()), Err(KMeshError::EmptyList));
@@ -280,10 +279,13 @@ fn path_is_a_distinct_kind_without_weights() {
     let path = Path::new([[0.0, 0.0, 0.0], [-0.25, 0.5, 1.25]]).unwrap();
     assert_eq!(path.len(), 2);
     assert_vec_close(path.points()[0], [0.0, 0.0, 0.0], 1e-15);
-    assert_vec_close(path.points()[1], [0.75, 0.5, 0.25], 1e-15);
+    assert_vec_close(path.points()[1], [-0.25, 0.5, 1.25], 1e-15);
     let list = KList::Path(path);
-    assert_eq!(list.kind(), KListKind::Path);
+    assert!(matches!(list, KList::Path(_)));
     assert_eq!(list.len(), 2);
+    let segment = Path::new([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]).unwrap();
+    assert_vec_close(segment.points()[0], [0.0, 0.0, 0.0], 1e-15);
+    assert_vec_close(segment.points()[1], [1.0, 0.0, 0.0], 1e-15);
     assert_eq!(Path::new(Vec::new()), Err(KMeshError::EmptyList));
     assert_eq!(
         Path::new([[f64::INFINITY, 0.0, 0.0]]),
@@ -298,4 +300,18 @@ fn weights_sum_to_one_for_cubic_and_shifted_meshes() {
         let full = FullMesh::uniform(mesh);
         assert_close(full.weight_sum(), 1.0, WEIGHT_TOL);
     }
+}
+
+#[test]
+fn near_boundary_points_are_not_falsely_merged() {
+    let reps =
+        Representatives::new([([0.8e-9, 0.0, 0.0], 0.5), ([-0.8e-9, 0.0, 0.0], 0.5)]).unwrap();
+    assert_eq!(reps.len(), 2);
+    assert_eq!(
+        Representatives::new([([0.0, 0.0, 0.0], 0.5), ([-0.5e-9, 0.0, 0.0], 0.5)]),
+        Err(KMeshError::DuplicatePoint {
+            first: 0,
+            second: 1
+        })
+    );
 }

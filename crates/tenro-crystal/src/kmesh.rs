@@ -10,6 +10,7 @@
 //! rejected as ambiguous unless the caller explicitly constructs a full list
 //! with [`FullMesh::from_explicit`] (a full list without symmetrization).
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::{COORD_TOL, Vector3, wrap_fractional};
@@ -272,11 +273,17 @@ pub struct Path {
 impl Path {
     /// Builds a path from ordered fractional k points.
     ///
-    /// Coordinates are wrapped into `[0, 1)`. The list must be non-empty.
+    /// Coordinates are preserved as given (not wrapped modulo one), so path
+    /// geometry and endpoints across a reciprocal-lattice vector are retained.
+    /// The list must be non-empty.
     pub fn new(points: impl IntoIterator<Item = Vector3>) -> Result<Self, KMeshError> {
         let mut out = Vec::new();
         for frac in points {
-            out.push(canonical_point(frac)?);
+            if frac.iter().all(|component| component.is_finite()) {
+                out.push(frac);
+            } else {
+                return Err(KMeshError::NonFiniteCoordinate);
+            }
         }
         if out.is_empty() {
             return Err(KMeshError::EmptyList);
@@ -298,17 +305,6 @@ impl Path {
     pub fn is_empty(&self) -> bool {
         false
     }
-}
-
-/// Kind of a k-point list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KListKind {
-    /// Complete list of k points with weights.
-    FullMesh,
-    /// Star representatives with the weights of their stars.
-    Representatives,
-    /// Band path without density weights.
-    Path,
 }
 
 /// A k-point list whose kind is part of its type.
@@ -362,15 +358,6 @@ impl KList {
             points,
             uniform: Some(uniform),
         }))
-    }
-
-    /// Kind of this list.
-    pub fn kind(&self) -> KListKind {
-        match self {
-            Self::FullMesh(_) => KListKind::FullMesh,
-            Self::Representatives(_) => KListKind::Representatives,
-            Self::Path(_) => KListKind::Path,
-        }
     }
 
     /// Number of stored k points (representatives, not expanded points).
@@ -515,11 +502,7 @@ impl std::error::Error for KMeshError {}
 
 fn normalize_shift_component(value: f64) -> f64 {
     let wrapped = value.rem_euclid(1.0);
-    if wrapped <= COORD_TOL || wrapped >= 1.0 - COORD_TOL {
-        0.0
-    } else {
-        wrapped
-    }
+    if wrapped >= 1.0 { 0.0 } else { wrapped }
 }
 
 fn canonical_point(frac: Vector3) -> Result<Vector3, KMeshError> {
@@ -547,6 +530,53 @@ fn ordered_sum(points: &[WeightedKPoint]) -> f64 {
     sum
 }
 
+fn find_duplicate(points: &[WeightedKPoint]) -> Option<(usize, usize)> {
+    const CELL: f64 = 4.0 * COORD_TOL;
+    let n_cells = (1.0 / CELL).ceil() as i64;
+    let mut buckets: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    for (index, point) in points.iter().enumerate() {
+        let cell = [
+            (point.frac[0] / CELL).floor() as i64,
+            (point.frac[1] / CELL).floor() as i64,
+            (point.frac[2] / CELL).floor() as i64,
+        ];
+        let mut earliest: Option<usize> = None;
+        for dx in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dz in -1_i64..=1 {
+                    let neighbor = [
+                        (cell[0] + dx).rem_euclid(n_cells),
+                        (cell[1] + dy).rem_euclid(n_cells),
+                        (cell[2] + dz).rem_euclid(n_cells),
+                    ];
+                    if let Some(bucket) = buckets.get(&neighbor) {
+                        for &other in bucket {
+                            if same_point(points[other].frac, point.frac) {
+                                earliest = Some(match earliest {
+                                    Some(current) => current.min(other),
+                                    None => other,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(first) = earliest {
+            return Some((first, index));
+        }
+        buckets
+            .entry([
+                cell[0].rem_euclid(n_cells),
+                cell[1].rem_euclid(n_cells),
+                cell[2].rem_euclid(n_cells),
+            ])
+            .or_default()
+            .push(index);
+    }
+    None
+}
+
 fn validate_weighted(points: Vec<WeightedKPoint>) -> Result<Vec<WeightedKPoint>, KMeshError> {
     if points.is_empty() {
         return Err(KMeshError::EmptyList);
@@ -568,12 +598,8 @@ fn validate_weighted(points: Vec<WeightedKPoint>) -> Result<Vec<WeightedKPoint>,
             weight: point.weight,
         });
     }
-    for first in 0..normalized.len() {
-        for second in (first + 1)..normalized.len() {
-            if same_point(normalized[first].frac, normalized[second].frac) {
-                return Err(KMeshError::DuplicatePoint { first, second });
-            }
-        }
+    if let Some((first, second)) = find_duplicate(&normalized) {
+        return Err(KMeshError::DuplicatePoint { first, second });
     }
     let sum = ordered_sum(&normalized);
     if (sum - 1.0).abs() > WEIGHT_TOL {
@@ -590,7 +616,17 @@ fn detect_uniform(points: &[WeightedKPoint]) -> Option<UniformMesh> {
 
     let mut axes: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (axis, values) in axes.iter_mut().enumerate() {
-        let mut coords: Vec<f64> = points.iter().map(|point| point.frac[axis]).collect();
+        let mut coords: Vec<f64> = points
+            .iter()
+            .map(|point| {
+                let value = point.frac[axis];
+                if value <= COORD_TOL || value >= 1.0 - COORD_TOL {
+                    0.0
+                } else {
+                    value
+                }
+            })
+            .collect();
         coords.sort_by(f64::total_cmp);
         let mut unique: Vec<f64> = Vec::new();
         for value in coords {
@@ -660,9 +696,5 @@ fn detect_uniform(points: &[WeightedKPoint]) -> Option<UniformMesh> {
         }
         seen[linear] = true;
     }
-    if seen.iter().any(|&present| !present) {
-        return None;
-    }
-
     UniformMesh::new(dims, shifts).ok()
 }

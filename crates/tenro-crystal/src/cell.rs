@@ -62,6 +62,8 @@ pub enum CellError {
     NonFiniteLattice,
     /// The lattice vectors are linearly dependent (or too close to it).
     SingularLattice,
+    /// The derived reciprocal lattice contains a non-finite component.
+    NonFiniteReciprocal,
     /// An atom position component is not finite.
     NonFiniteAtomPosition {
         /// Index of the offending atom.
@@ -90,6 +92,9 @@ impl fmt::Display for CellError {
         match self {
             Self::NonFiniteLattice => write!(f, "lattice contains a non-finite component"),
             Self::SingularLattice => write!(f, "lattice vectors are singular"),
+            Self::NonFiniteReciprocal => {
+                write!(f, "reciprocal lattice contains a non-finite component")
+            }
             Self::NonFiniteAtomPosition { index } => {
                 write!(f, "atom {index} has a non-finite position")
             }
@@ -139,11 +144,10 @@ impl Cell {
 
         let cross20 = cross(a2, a0);
         let cross01 = cross(a0, a1);
-        let factor = 2.0 * std::f64::consts::PI / det;
         let reciprocal = [
-            scale_vector(cross12, factor),
-            scale_vector(cross20, factor),
-            scale_vector(cross01, factor),
+            reciprocal_row(cross12, det)?,
+            reciprocal_row(cross20, det)?,
+            reciprocal_row(cross01, det)?,
         ];
 
         let mut normalized_atoms = Vec::with_capacity(atoms.len());
@@ -299,6 +303,20 @@ impl Cell {
                 .then_with(|| left.shift.cmp(&right.shift))
         });
         Ok(result)
+    }
+}
+
+fn reciprocal_row(cross_product: Vector3, det: f64) -> Result<Vector3, CellError> {
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let row = [
+        (cross_product[0] / det) * two_pi,
+        (cross_product[1] / det) * two_pi,
+        (cross_product[2] / det) * two_pi,
+    ];
+    if row.iter().all(|component| component.is_finite()) {
+        Ok(row)
+    } else {
+        Err(CellError::NonFiniteReciprocal)
     }
 }
 

@@ -229,3 +229,22 @@ fn neighbor_search_rejects_bad_arguments() {
     );
     assert_eq!(cell.neighbors(0, f64::NAN), Err(CellError::NonFiniteCutoff));
 }
+
+#[test]
+fn tiny_lattice_keeps_reciprocal_finite() {
+    let side = 1.0e-105;
+    let cell = Cell::new(
+        [[side, 0.0, 0.0], [0.0, side, 0.0], [0.0, 0.0, side]],
+        Vec::new(),
+    )
+    .unwrap();
+    assert_close(cell.volume(), side.powi(3), 0.0);
+    for row in cell.reciprocal() {
+        for component in row {
+            assert!(component.is_finite());
+        }
+    }
+    let expected = 2.0 * PI / side;
+    let relative = (cell.reciprocal()[0][0] - expected).abs() / expected;
+    assert!(relative <= 1.0e-8, "relative error {relative}");
+}
