@@ -314,6 +314,40 @@ fn zero_vector_is_rejected_and_origin_limit_is_defined() {
 }
 
 #[test]
+fn extreme_directions_normalize_without_overflow() {
+    let huge = [f64::MAX; 3];
+    let huge_values = real_harmonics(1, huge).unwrap();
+    let unit_values = real_harmonics(1, [1.0, 1.0, 1.0]).unwrap();
+    for (a, b) in huge_values.iter().zip(&unit_values) {
+        assert_close(*a, *b, 1e-15, "huge direction");
+    }
+    assert!(huge_values.iter().all(|v| v.is_finite()));
+    let tiny = [1.0e-320, 0.0, 0.0];
+    let tiny_values = real_harmonics(1, tiny).unwrap();
+    assert_close(
+        tiny_values[0],
+        (3.0 / (4.0 * PI)).sqrt(),
+        1e-15,
+        "subnormal direction",
+    );
+    let (_, huge_gradients) = real_harmonics_with_gradients(1, huge).unwrap();
+    assert!(
+        huge_gradients
+            .iter()
+            .all(|g| g.iter().all(|v| v.is_finite()))
+    );
+    assert!(huge_gradients[0][0].abs() > 0.0);
+    assert!(matches!(
+        real_harmonics(usize::MAX, [1.0, 0.0, 0.0]),
+        Err(HarmonicError::UnsupportedL { .. })
+    ));
+    assert!(matches!(
+        real_harmonics_with_gradients(usize::MAX, [1.0, 0.0, 0.0]),
+        Err(HarmonicError::UnsupportedL { .. })
+    ));
+}
+
+#[test]
 fn errors_are_typed() {
     assert!(matches!(
         real_harmonics(9, [1.0, 0.0, 0.0]),

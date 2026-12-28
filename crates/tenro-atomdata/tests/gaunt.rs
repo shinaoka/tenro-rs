@@ -81,6 +81,131 @@ fn real_gaunt_matches_spherical_quadrature_up_to_l3() {
     assert!(worst < 1e-13, "Gaunt quadrature residual {worst:e}");
 }
 
+fn legendre_deriv_test(l: usize, m: usize, z: f64) -> f64 {
+    if m > l {
+        return 0.0;
+    }
+    let mut q_mm = 1.0;
+    for k in 1..=m {
+        q_mm *= (2 * k - 1) as f64;
+    }
+    if l == m {
+        return q_mm;
+    }
+    let mut prev = q_mm;
+    let mut cur = (2 * m + 1) as f64 * z * q_mm;
+    for ll in m + 2..=l {
+        let next = ((2 * ll - 1) as f64 * z * cur - (ll + m - 1) as f64 * prev) / (ll - m) as f64;
+        prev = cur;
+        cur = next;
+    }
+    cur
+}
+
+fn norm_test(l: usize, m: usize) -> f64 {
+    if m == 0 {
+        return ((2 * l + 1) as f64 / (4.0 * PI)).sqrt();
+    }
+    let mut ratio = 1.0;
+    for k in l - m + 1..=l + m {
+        ratio /= k as f64;
+    }
+    ((2 * l + 1) as f64 / (2.0 * PI) * ratio).sqrt()
+}
+
+fn real_ylm_test(l: usize, direction: [f64; 3]) -> Vec<f64> {
+    let radius =
+        (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
+            .sqrt();
+    let [x, y, z] = [
+        direction[0] / radius,
+        direction[1] / radius,
+        direction[2] / radius,
+    ];
+    let mut out = vec![0.0; 2 * l + 1];
+    for (mu, value) in out.iter_mut().enumerate() {
+        let (m, kind) = if l == 0 {
+            (0, 0)
+        } else if l == 1 {
+            match mu {
+                0 => (1, 1),
+                1 => (1, 2),
+                _ => (0, 0),
+            }
+        } else if l == 2 {
+            match mu {
+                0 => (0, 0),
+                1 => (2, 1),
+                2 => (2, 2),
+                3 => (1, 1),
+                _ => (1, 2),
+            }
+        } else if mu == 0 {
+            (0, 0)
+        } else if mu % 2 == 1 {
+            (mu.div_ceil(2), 1)
+        } else {
+            (mu / 2, 2)
+        };
+        let mut c = 1.0;
+        let mut s = 0.0;
+        for _ in 0..m {
+            let next_c = x * c - y * s;
+            let next_s = x * s + y * c;
+            c = next_c;
+            s = next_s;
+        }
+        let angular = match kind {
+            0 => 1.0,
+            1 => c,
+            _ => s,
+        };
+        *value = norm_test(l, m) * legendre_deriv_test(l, m, z) * angular;
+    }
+    out
+}
+
+#[test]
+fn high_l_gaunt_matches_quadrature() {
+    let table = GauntTable::new(8, 8).unwrap();
+    let quadrature = sphere_quadrature(20, 40);
+    for (l1, l2, big_l) in [(8usize, 8usize, 16usize), (5, 6, 11)] {
+        let by_point = |l: usize| -> Vec<Vec<f64>> {
+            quadrature
+                .iter()
+                .map(|&(direction, _)| real_ylm_test(l, direction))
+                .collect()
+        };
+        let transpose = |values: &[Vec<f64>]| -> Vec<Vec<f64>> {
+            let n = values[0].len();
+            (0..n)
+                .map(|component| values.iter().map(|row| row[component]).collect())
+                .collect()
+        };
+        let y1 = transpose(&by_point(l1));
+        let y2 = transpose(&by_point(l2));
+        let yl = transpose(&by_point(big_l));
+        let mut worst = 0.0_f64;
+        for (mu1, y1_mu) in y1.iter().enumerate() {
+            for (mu2, y2_mu) in y2.iter().enumerate() {
+                for (lambda, yl_lambda) in yl.iter().enumerate() {
+                    let quad: f64 = quadrature
+                        .iter()
+                        .enumerate()
+                        .map(|(q, &(_, weight))| weight * y1_mu[q] * y2_mu[q] * yl_lambda[q])
+                        .sum();
+                    let got = table.coefficient(l1, mu1, l2, mu2, big_l, lambda).unwrap();
+                    worst = worst.max((got - quad).abs());
+                }
+            }
+        }
+        assert!(
+            worst < 1e-13,
+            "({l1},{l2},{big_l}) quadrature residual {worst:e}"
+        );
+    }
+}
+
 #[test]
 fn table_shape_selection_rules_and_errors() {
     let table = GauntTable::new(2, 2).unwrap();

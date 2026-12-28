@@ -55,7 +55,6 @@ impl std::error::Error for LebedevError {}
 /// ```
 #[derive(Clone, Debug)]
 pub struct LebedevRule {
-    n_points: usize,
     algebraic_degree: usize,
     /// Unit direction vectors `û_a = [x, y, z]`.
     points: Vec<[f64; 3]>,
@@ -103,12 +102,12 @@ impl LebedevRule {
 
     /// Number of angular points `N_leb`.
     pub fn len(&self) -> usize {
-        self.n_points
+        self.points.len()
     }
 
     /// Always `false` for valid rules.
     pub fn is_empty(&self) -> bool {
-        self.n_points == 0
+        self.points.is_empty()
     }
 
     /// Exact polynomial / spherical-harmonic degree `L` of this rule.
@@ -244,7 +243,6 @@ fn expand_orbits(spec: &OrbitSpec) -> LebedevRule {
 
     debug_assert_eq!(points.len(), spec.n_points);
     LebedevRule {
-        n_points: spec.n_points,
         algebraic_degree: spec.algebraic_degree,
         points,
         weights,

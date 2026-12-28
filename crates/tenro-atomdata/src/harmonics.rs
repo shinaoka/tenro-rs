@@ -320,18 +320,26 @@ fn validate_position(position: [f64; 3]) -> Result<(), HarmonicError> {
 
 fn normalize_position(position: [f64; 3]) -> Result<([f64; 3], f64), HarmonicError> {
     validate_position(position)?;
-    let radius = position[0].hypot(position[1]).hypot(position[2]);
-    if radius == 0.0 {
+    let max_abs = position[0]
+        .abs()
+        .max(position[1].abs())
+        .max(position[2].abs());
+    if max_abs == 0.0 {
         return Err(HarmonicError::ZeroVector);
     }
-    Ok((
-        [
-            position[0] / radius,
-            position[1] / radius,
-            position[2] / radius,
-        ],
-        radius,
-    ))
+    let scaled = [
+        position[0] / max_abs,
+        position[1] / max_abs,
+        position[2] / max_abs,
+    ];
+    let scaled_radius = scaled[0].hypot(scaled[1]).hypot(scaled[2]);
+    let unit = [
+        scaled[0] / scaled_radius,
+        scaled[1] / scaled_radius,
+        scaled[2] / scaled_radius,
+    ];
+    let inverse_radius = (1.0 / max_abs) / scaled_radius;
+    Ok((unit, inverse_radius))
 }
 
 /// Writes `S_{l,mu}(direction)` for `mu = 0..2l+1` into `out`.
@@ -390,6 +398,7 @@ pub fn real_harmonics_into(
 /// assert!((p[2] - (3.0 / (4.0 * std::f64::consts::PI)).sqrt()).abs() < 1e-15);
 /// ```
 pub fn real_harmonics(l: usize, direction: [f64; 3]) -> Result<Vec<f64>, HarmonicError> {
+    validate_l(l)?;
     let mut out = vec![0.0; 2 * l + 1];
     real_harmonics_into(l, direction, &mut out)?;
     Ok(out)
@@ -441,14 +450,14 @@ pub fn real_harmonics_with_gradients_into(
             actual: gradients.len(),
         });
     }
-    let (u, radius) = normalize_position(position)?;
+    let (u, inverse_radius) = normalize_position(position)?;
     core_into(l, u, values, Some(gradients));
     for g in gradients.iter_mut() {
         let radial = g[0] * u[0] + g[1] * u[1] + g[2] * u[2];
         *g = [
-            (g[0] - radial * u[0]) / radius,
-            (g[1] - radial * u[1]) / radius,
-            (g[2] - radial * u[2]) / radius,
+            (g[0] - radial * u[0]) * inverse_radius,
+            (g[1] - radial * u[1]) * inverse_radius,
+            (g[2] - radial * u[2]) * inverse_radius,
         ];
     }
     Ok(())
@@ -475,6 +484,7 @@ pub fn real_harmonics_with_gradients(
     l: usize,
     position: [f64; 3],
 ) -> Result<(Vec<f64>, Vec<[f64; 3]>), HarmonicError> {
+    validate_l(l)?;
     let mut values = vec![0.0; 2 * l + 1];
     let mut gradients = vec![[0.0; 3]; 2 * l + 1];
     real_harmonics_with_gradients_into(l, position, &mut values, &mut gradients)?;
@@ -520,23 +530,37 @@ pub fn solid_harmonics_into(
         });
     }
     validate_position(position)?;
-    let radius = position[0].hypot(position[1]).hypot(position[2]);
-    if radius == 0.0 {
+    let max_abs = position[0]
+        .abs()
+        .max(position[1].abs())
+        .max(position[2].abs());
+    if max_abs == 0.0 {
         out.fill(0.0);
         if l == 0 {
             out[0] = INV_SQRT_4PI;
         }
         return Ok(());
     }
-    let u = [
-        position[0] / radius,
-        position[1] / radius,
-        position[2] / radius,
+    let scaled = [
+        position[0] / max_abs,
+        position[1] / max_abs,
+        position[2] / max_abs,
     ];
-    core_into(l, u, out, None);
-    let scale = radius.powi(l as i32);
-    for value in out.iter_mut() {
-        *value *= scale;
+    let scaled_radius = scaled[0].hypot(scaled[1]).hypot(scaled[2]);
+    let unit = [
+        scaled[0] / scaled_radius,
+        scaled[1] / scaled_radius,
+        scaled[2] / scaled_radius,
+    ];
+    core_into(l, unit, out, None);
+    if l > 0 {
+        let direction_scale = scaled_radius.powi(l as i32);
+        let radial_scale = max_abs.powi(l as i32);
+        for value in out.iter_mut() {
+            if *value != 0.0 {
+                *value = (*value * direction_scale) * radial_scale;
+            }
+        }
     }
     Ok(())
 }
@@ -570,15 +594,6 @@ pub fn radial_harmonic_into(
     radial_over_r_l: f64,
     out: &mut [f64],
 ) -> Result<(), HarmonicError> {
-    validate_l(l)?;
-    let expected = 2 * l + 1;
-    if out.len() != expected {
-        return Err(HarmonicError::ValuesLengthMismatch {
-            expected,
-            actual: out.len(),
-        });
-    }
-    validate_position(position)?;
     if !radial_over_r_l.is_finite() {
         return Err(HarmonicError::NonFiniteInput { index: 0 });
     }

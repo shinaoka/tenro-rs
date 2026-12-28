@@ -229,8 +229,8 @@ impl GauntTable {
     /// # Errors
     ///
     /// Returns [`GauntError::OutOfRange`] if `l1` or `l2` is outside the
-    /// range built into the table, or if `mu1`, `mu2`, `lambda` is outside its
-    /// shell.
+    /// range built into the table, and [`GauntError::InvalidComponent`] if
+    /// `mu1`, `mu2` or `lambda` is outside its shell.
     pub fn coefficient(
         &self,
         l1: usize,
@@ -240,6 +240,7 @@ impl GauntTable {
         big_l: usize,
         lambda: usize,
     ) -> Result<f64, GauntError> {
+        self.check_query(l1, l2)?;
         if mu1 > 2 * l1 {
             return Err(GauntError::InvalidComponent {
                 l: l1,
@@ -254,11 +255,12 @@ impl GauntTable {
                 expected: 2 * l2 + 1,
             });
         }
-        if lambda > 2 * big_l {
+        let expected_lambda = big_l.saturating_mul(2).saturating_add(1);
+        if lambda >= expected_lambda {
             return Err(GauntError::InvalidComponent {
                 l: big_l,
                 index: lambda,
-                expected: 2 * big_l + 1,
+                expected: expected_lambda,
             });
         }
         let entries = self.entries(l1, l2, big_l)?;
