@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use num_complex::Complex64;
 use tenro_bench_fft::{
-    Comm, FftBackendKind, GDistributedLayout, GSphere, SerialComm, SimulatedComm, SkipMode,
-    ThreadingMode, VariantAConfig, VariantAPlan, WaveBlockG, reference::apply_v_loc_dense,
-    synthetic_coeff, synthetic_potential,
+    Comm, DurationSummary, FftBackendKind, FftBenchError, GDistributedLayout, GSphere,
+    RoundTripTiming, SerialComm, SimulatedComm, SkipMode, ThreadingMode, VariantAConfig,
+    VariantAPlan, WaveBlockG, reference::apply_v_loc_dense, synthetic_coeff, synthetic_potential,
 };
 
 fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex64> {
@@ -227,24 +227,26 @@ fn threading_modes_and_auto_rule_match_dense_reference() {
             ThreadingMode::Auto,
         ] {
             for skip_mode in SkipMode::ALL {
-                let cfg = VariantAConfig {
-                    skip_mode,
-                    threading,
-                    n_threads: 4,
-                    batch_size: 2,
-                    backend: FftBackendKind::RustFft,
-                };
-                let mut plan =
-                    VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();
-                if threading == ThreadingMode::Auto {
-                    assert_eq!(plan.effective_threading(), expected_auto);
+                for batch_size in [1usize, 2] {
+                    let cfg = VariantAConfig {
+                        skip_mode,
+                        threading,
+                        n_threads: 4,
+                        batch_size,
+                        backend: FftBackendKind::RustFft,
+                    };
+                    let mut plan =
+                        VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();
+                    if threading == ThreadingMode::Auto {
+                        assert_eq!(plan.effective_threading(), expected_auto);
+                    }
+                    plan.apply_timed(&comm, &psi, &mut out).unwrap();
+                    let err = max_diff_against_global(&layout, &out, &ref_global);
+                    assert!(
+                        err < 1e-12,
+                        "n_bands={n_bands} threading={threading:?} skip={skip_mode:?} batch={batch_size}: err {err:.3e}"
+                    );
                 }
-                plan.apply_timed(&comm, &psi, &mut out).unwrap();
-                let err = max_diff_against_global(&layout, &out, &ref_global);
-                assert!(
-                    err < 1e-12,
-                    "n_bands={n_bands} threading={threading:?} skip={skip_mode:?}: err {err:.3e}"
-                );
             }
         }
     }
@@ -360,13 +362,16 @@ fn bitwise_reproducibility_and_plan_cache_reuse_and_benchmark_timings() {
                     let mut plan =
                         VariantAPlan::new(sphere.clone(), layout.clone(), v_real, cfg).unwrap();
 
-                    // Warmup + benchmark reports separate transpose and local FFT timings.
+                    // Warmup + benchmark reports separate transpose, local FFT,
+                    // and load-imbalance timings.
                     let report = plan.benchmark(&comm, &psi, &mut out1, 1, 3).unwrap();
                     assert_eq!(report.samples.len(), 3);
                     assert!(report.total.min_s <= report.total.median_s);
                     assert!(report.total.median_s <= report.total.max_s);
                     assert!(report.transpose.min_s <= report.transpose.median_s);
                     assert!(report.local_fft.min_s <= report.local_fft.median_s);
+                    assert!(report.load_imbalance.min_s <= report.load_imbalance.median_s);
+                    assert!(report.load_imbalance.median_s <= report.load_imbalance.max_s);
 
                     // Plan cache entries stabilize after warmup.
                     let cached_before = plan.cached_plan_entries();
@@ -384,4 +389,228 @@ fn bitwise_reproducibility_and_plan_cache_reuse_and_benchmark_timings() {
     for (r, (o1, o2)) in outputs.iter().enumerate() {
         assert_eq!(o1, o2, "rank {r}: repeated run was not bitwise identical");
     }
+}
+
+#[test]
+fn load_imbalance_wait_is_reported_separately_from_transpose_when_nranks_exceeds_bands() {
+    let box_dims = [24, 24, 24];
+    let sphere = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let v_real = synthetic_potential(box_dims, 141);
+    let nranks = 2;
+    let n_bands = 1;
+    let iters = 5;
+
+    let comms = SimulatedComm::group(nranks).unwrap();
+    let per_rank: Vec<(
+        usize,
+        Vec<RoundTripTiming>,
+        tenro_bench_fft::BenchmarkReport,
+    )> = std::thread::scope(|s| {
+        let handles: Vec<_> = comms
+            .into_iter()
+            .map(|comm| {
+                let sphere = sphere.clone();
+                let v_real = &v_real;
+                s.spawn(move || {
+                    let rank = comm.rank();
+                    let layout = GDistributedLayout::new(&sphere, n_bands, nranks, rank).unwrap();
+                    let psi = WaveBlockG::synthetic(&sphere, &layout, 141);
+                    let mut out = WaveBlockG::zeros(&layout);
+                    let cfg = VariantAConfig {
+                        skip_mode: SkipMode::FirstTwoAxes,
+                        threading: ThreadingMode::OverBands,
+                        n_threads: 1,
+                        batch_size: 1,
+                        backend: FftBackendKind::RustFft,
+                    };
+                    let mut plan = VariantAPlan::new(sphere.clone(), layout, v_real, cfg).unwrap();
+                    let n_bands_local = plan.band_distribution().n_bands_local();
+
+                    // Warm up plan caches before collecting per-rank timings.
+                    plan.apply_timed(&comm, &psi, &mut out).unwrap();
+
+                    let mut local_timings = Vec::with_capacity(iters);
+                    for _ in 0..iters {
+                        comm.barrier().unwrap();
+                        local_timings.push(plan.apply_timed(&comm, &psi, &mut out).unwrap());
+                    }
+
+                    let report = plan.benchmark(&comm, &psi, &mut out, 1, iters).unwrap();
+                    (n_bands_local, local_timings, report)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let (r0_bands, _, _) = &per_rank[0];
+    let (r1_bands, r1_timings, report) = &per_rank[1];
+    assert_eq!(*r0_bands, 1);
+    assert_eq!(*r1_bands, 0);
+
+    // On the idle rank (0 local bands), the wait for rank 0's local FFT must
+    // appear in `load_imbalance`, not in `transpose_backward` or `transpose_total`,
+    // and must still be included in `total`.
+    for t in r1_timings {
+        assert!(
+            t.total >= t.load_imbalance,
+            "total ({:?}) must include load_imbalance ({:?})",
+            t.total,
+            t.load_imbalance
+        );
+    }
+    let r1_imb_med = DurationSummary::from_secs(
+        &r1_timings
+            .iter()
+            .map(|t| t.load_imbalance.as_secs_f64())
+            .collect::<Vec<_>>(),
+    )
+    .median_s;
+    let r1_fft_med = DurationSummary::from_secs(
+        &r1_timings
+            .iter()
+            .map(|t| t.local_fft.as_secs_f64())
+            .collect::<Vec<_>>(),
+    )
+    .median_s;
+    let r1_tr_bwd_med = DurationSummary::from_secs(
+        &r1_timings
+            .iter()
+            .map(|t| t.transpose_backward.as_secs_f64())
+            .collect::<Vec<_>>(),
+    )
+    .median_s;
+    let r1_tr_tot_med = DurationSummary::from_secs(
+        &r1_timings
+            .iter()
+            .map(|t| t.transpose_total().as_secs_f64())
+            .collect::<Vec<_>>(),
+    )
+    .median_s;
+
+    assert!(
+        r1_imb_med > r1_fft_med,
+        "idle rank should report wait as load_imbalance ({r1_imb_med:.3e}s) > local_fft ({r1_fft_med:.3e}s)"
+    );
+    assert!(
+        r1_imb_med > r1_tr_bwd_med,
+        "idle rank wait must be in load_imbalance ({r1_imb_med:.3e}s), not transpose_backward ({r1_tr_bwd_med:.3e}s)"
+    );
+    assert!(
+        r1_imb_med > r1_tr_tot_med,
+        "idle rank wait must be in load_imbalance ({r1_imb_med:.3e}s), not transpose_total ({r1_tr_tot_med:.3e}s)"
+    );
+    assert!(
+        report.load_imbalance.median_s > report.transpose.median_s,
+        "synchronized report load_imbalance ({:.3e}s) should exceed transpose ({:.3e}s) when nranks > n_bands",
+        report.load_imbalance.median_s,
+        report.transpose.median_s
+    );
+    assert!(
+        report.total.median_s >= report.load_imbalance.median_s,
+        "synchronized total ({:.3e}s) must include load_imbalance ({:.3e}s)",
+        report.total.median_s,
+        report.load_imbalance.median_s
+    );
+}
+
+#[test]
+fn auto_threading_resolves_uniformly_across_ranks_with_uneven_bands() {
+    let box_dims = [8, 8, 8];
+    let sphere = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let v_real = synthetic_potential(box_dims, 151);
+    let nranks = 2;
+    let n_threads = 4;
+
+    // 7 bands across 2 ranks -> rank 0 has 4 bands, rank 1 has 3 bands:
+    // ceil(7 / 2) = 4 >= 4 -> all ranks uniformly choose OverBands.
+    // 5 bands across 2 ranks -> rank 0 has 3 bands, rank 1 has 2 bands:
+    // ceil(5 / 2) = 3 < 4 -> all ranks uniformly choose InsideFft.
+    for (n_bands, expected_mode) in [
+        (7usize, ThreadingMode::OverBands),
+        (5usize, ThreadingMode::InsideFft),
+    ] {
+        let psi_global = build_global_psi(&sphere, n_bands, 151);
+        let ref_global = apply_v_loc_dense(&sphere, &v_real, &psi_global, n_bands).unwrap();
+        let comms = SimulatedComm::group(nranks).unwrap();
+        let results: Vec<(GDistributedLayout, WaveBlockG, ThreadingMode)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = comms
+                    .into_iter()
+                    .map(|comm| {
+                        let sphere = sphere.clone();
+                        let v_real = &v_real;
+                        s.spawn(move || {
+                            let rank = comm.rank();
+                            let layout =
+                                GDistributedLayout::new(&sphere, n_bands, nranks, rank).unwrap();
+                            let psi = WaveBlockG::synthetic(&sphere, &layout, 151);
+                            let mut out = WaveBlockG::zeros(&layout);
+                            let cfg = VariantAConfig {
+                                skip_mode: SkipMode::FirstTwoAxes,
+                                threading: ThreadingMode::Auto,
+                                n_threads,
+                                batch_size: 2,
+                                backend: FftBackendKind::RustFft,
+                            };
+                            let mut plan =
+                                VariantAPlan::new(sphere.clone(), layout.clone(), v_real, cfg)
+                                    .unwrap();
+                            let effective = plan.effective_threading();
+                            plan.apply_timed(&comm, &psi, &mut out).unwrap();
+                            (layout, out, effective)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+        for (layout, out, effective) in &results {
+            assert_eq!(
+                *effective,
+                expected_mode,
+                "nranks={nranks} n_bands={n_bands} rank={}: expected uniform {expected_mode:?}, got {effective:?}",
+                layout.rank()
+            );
+            let err = max_diff_against_global(layout, out, &ref_global);
+            assert!(
+                err < 1e-12,
+                "nranks={nranks} n_bands={n_bands} rank={}: err {err:.3e}",
+                layout.rank()
+            );
+        }
+    }
+}
+
+#[test]
+fn simulated_comm_count_mismatch_returns_error_without_hanging() {
+    let comms = SimulatedComm::group(2).unwrap();
+    let results: Vec<Result<(), FftBenchError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = comms
+            .into_iter()
+            .map(|comm| {
+                s.spawn(move || {
+                    if comm.rank() == 0 {
+                        let send = vec![Complex64::new(1.0, 0.0); 2];
+                        let mut recv = vec![Complex64::new(0.0, 0.0); 1];
+                        // Sends 2 elements to rank 1, expects 1 from rank 1.
+                        comm.all_to_all_v(&send, &[0, 2], &[0, 0], &mut recv, &[0, 1], &[0, 0])
+                    } else {
+                        let send = vec![Complex64::new(2.0, 0.0); 1];
+                        let mut recv = vec![Complex64::new(0.0, 0.0); 3];
+                        // Sends 1 element to rank 0, but wrongly expects 3 from rank 0.
+                        comm.all_to_all_v(&send, &[1, 0], &[0, 0], &mut recv, &[3, 0], &[0, 0])
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    assert!(results[0].is_ok(), "rank 0 should complete cleanly");
+    assert!(
+        matches!(results[1], Err(FftBenchError::Mpi(_))),
+        "rank 1 should report count mismatch error, got {:?}",
+        results[1]
+    );
 }

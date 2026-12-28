@@ -249,6 +249,11 @@ impl BandDistribution {
     pub fn n_bands_local(&self) -> usize {
         self.band_ranges[self.rank].len()
     }
+
+    /// Maximum number of bands owned by any rank (`ceil(n_bands / nranks)`).
+    pub const fn max_bands_local(&self) -> usize {
+        self.n_bands.div_ceil(self.nranks)
+    }
 }
 
 /// Wavefunction block stored in the common G-distributed layout `[n_g_local, n_bands]`

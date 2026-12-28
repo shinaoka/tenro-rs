@@ -252,13 +252,14 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
     if comm.rank() == 0 {
         println!();
         println!(
-            "{:<16} {:<11} {:>12} {:>21} {:>12} {:>12}",
+            "{:<16} {:<11} {:>12} {:>21} {:>12} {:>12} {:>12}",
             "skip_mode",
             "threading",
             "total_med_ms",
             "total_min..max_ms",
             "transp_med_ms",
-            "fft_med_ms"
+            "fft_med_ms",
+            "imbal_med_ms"
         );
     }
 
@@ -274,7 +275,7 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
         let report = plan.benchmark(comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
         if comm.rank() == 0 {
             println!(
-                "{:<16} {:<11} {:>12.3} {:>9.3}..{:<9.3} {:>12.3} {:>12.3}",
+                "{:<16} {:<11} {:>12.3} {:>9.3}..{:<9.3} {:>12.3} {:>12.3} {:>12.3}",
                 mode.as_str(),
                 report.effective_threading.as_str(),
                 report.total.median_s * 1e3,
@@ -282,6 +283,7 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
                 report.total.max_s * 1e3,
                 report.transpose.median_s * 1e3,
                 report.local_fft.median_s * 1e3,
+                report.load_imbalance.median_s * 1e3,
             );
         }
     }

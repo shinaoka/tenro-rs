@@ -182,6 +182,9 @@ impl Comm for SimulatedComm {
         self.state.barrier.wait();
 
         // Phase 2: pull incoming chunks from every source rank.
+        // Record any count mismatch and still reach the second barrier so
+        // sibling simulated ranks never hang waiting on this thread.
+        let mut mismatch_err: Option<FftBenchError> = None;
         for src in 0..p {
             let count = recv_counts[src];
             let displ = recv_displs[src];
@@ -189,17 +192,25 @@ impl Comm for SimulatedComm {
                 .lock()
                 .map_err(|_| FftBenchError::Mpi("simulated mailbox mutex poisoned".into()))?;
             if slot.len() != count {
-                return Err(FftBenchError::Mpi(format!(
-                    "SimulatedComm rank {} expected {} elements from rank {}, got {}",
-                    self.rank,
-                    count,
-                    src,
-                    slot.len()
-                )));
+                if mismatch_err.is_none() {
+                    mismatch_err = Some(FftBenchError::Mpi(format!(
+                        "SimulatedComm rank {} expected {} elements from rank {}, got {}",
+                        self.rank,
+                        count,
+                        src,
+                        slot.len()
+                    )));
+                }
+                continue;
             }
-            recv[displ..displ + count].copy_from_slice(&slot);
+            if mismatch_err.is_none() {
+                recv[displ..displ + count].copy_from_slice(&slot);
+            }
         }
         self.state.barrier.wait();
+        if let Some(err) = mismatch_err {
+            return Err(err);
+        }
         Ok(())
     }
 

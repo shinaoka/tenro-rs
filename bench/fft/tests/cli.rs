@@ -28,6 +28,10 @@ fn cli_reports_exact_line_counts_and_rejects_aliasing_boundary() {
         stdout.contains("transp_med_ms"),
         "missing separate transpose timing header:\n{stdout}"
     );
+    assert!(
+        stdout.contains("imbal_med_ms"),
+        "missing separate load-imbalance timing header:\n{stdout}"
+    );
 
     let boundary = Command::new(bin)
         .args(["--box", "48", "--radius", "12.0", "--line-counts-only"])
