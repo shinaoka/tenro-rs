@@ -48,7 +48,7 @@ parallel, and what must be shown before the next stage starts. If the two differ
 | 0.12 | T0.4 | subspace loop with a count of allocations; the two best variants of 0.10 in H and S for the small cell, the slab and the large Γ cell; timing against SIRIUS |
 | 0.13 | T0.5 | decision, final signatures, task issues of stage 2 |
 
-Order: 0.1 → 0.2; 0.1 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.1 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; 0.6 and 0.10 → 0.12; all → 0.13.
+Order: 0.1 → 0.2 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.2 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; 0.6 and 0.10 → 0.12; all → 0.13.
 Steps 0.7, 0.10 and the timing of 0.12 wait for the reference machine; everything else can be written and tested on any machine.
 
 **Gate.** Decision 14 closed with numbers for at least one node; the time of H and S meets the target of `performance.md`. If it does
@@ -56,7 +56,7 @@ not, the gate is not passed; the maintainer can go on with a recorded exception 
 
 ## Stage 1: independent libraries
 
-Four lanes, one per crate. They start after step 0.1.
+Four lanes, one per crate. They start when T0.1 is closed (steps 0.1 and 0.2).
 
 | Step | Task | Content |
 |---|---|---|
@@ -78,7 +78,7 @@ Four lanes, one per crate. They start after step 0.1.
 | D4 | T1.5 | interpolation, cell images, `hr.dat` |
 | D5 | T1.5 | reference runs of Wannier90 and comparison |
 
-Order: A1 → A3; A2 → A3; A1 → A4 → A5 → A6; A3 → A6. B1 → B2; B1 → B3 → B4. C1 and C2 are independent. B1 → D1 → D2 → D3 → D5; D2 → D4.
+Order: A1 → A3; A2 → A3; A1 → A4 → A5 → A6; A3 → A6. B1 → B2; B1 → B3 → B4. C1 and C2 are independent. D1 → D2 → D3 → D5; D2 → D4. D1 starts with plain lists of points; the k meshes of B1 are connected later.
 
 **Gate.** Each crate passes its tests alone and without MPI. `atomdata` reads every file of the test set, and its transforms agree with the
 stored values of SIRIUS where these exist.
@@ -126,8 +126,8 @@ Order: 2b.1 → 2b.2, 2b.3; 2b.3 → 2b.4; 2b.7 → 2b.8 → 2b.9 → 2b.11; 2b.
 serial steps and 2b.14 → 2b.15. Each MPI step is tested first with simulated ranks, then with real ones. Steps 2b.12 to 2b.14 need only stage 1
 and can start together with 2a.
 
-**Gate.** The replay of one stored SCF step of SIRIUS (0.6), with density **and** occupation matrices as input, gives the same D, eigenvalues and
-output density for one norm-conserving, one ultrasoft and one PAW (LDA) case, within the component tolerances of `testing.md`. The speed gate of H and S holds on the CPU.
+**Gate.** T2.1 to T2.7 are closed, including the tests with several ranks. The replay of one stored SCF step of SIRIUS (0.6), with density **and** occupation matrices as input, gives the same D, eigenvalues, output
+density and output occupation matrices for one norm-conserving, one ultrasoft and one PAW (LDA) case, within the component tolerances of `testing.md`. The speed gate of H and S holds on the CPU.
 
 ## Stage 3: total energy and derivatives
 
@@ -152,7 +152,7 @@ of the code and can start with stage 2.
 
 The nightly set of difficult metals and magnets starts with 3.5.
 
-**Gate.** All cases of the first set agree with QE in energy, forces and stress; forces and stress agree with finite differences; the CPU gates of
+**Gate.** T3.1 to T3.8 are closed; in particular `relax` and `vc-relax` end with a verified fresh SCF from the written files (T3.7). All cases of the first set agree with QE in energy, forces and stress; forces and stress agree with finite differences; the CPU gates of
 `performance.md` hold for one node. From here the program is useful, and a first release is possible.
 
 ## Stage 4: Wannier functions
