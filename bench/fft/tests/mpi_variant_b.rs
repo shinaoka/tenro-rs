@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use num_complex::Complex64;
 use tenro_bench_fft::{
     Comm, FftBackendKind, GDistributedLayout, GSphere, MpiComm, SkipMode, VariantBConfig,
@@ -18,6 +19,19 @@ fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex6
         }
     }
     psi
+}
+
+fn total_audit<C: mpi::traits::Communicator>(world: &C, audit: [[usize; 3]; 2]) -> [[usize; 3]; 2] {
+    let mut out = [[0usize; 3]; 2];
+    for (dir_out, dir_audit) in out.iter_mut().zip(audit.iter()) {
+        let local = dir_audit.map(|v| v as u64);
+        let mut sum = [0u64; 3];
+        world.all_reduce_into(&local, &mut sum, SystemOperation::sum());
+        for (slot, value) in dir_out.iter_mut().zip(sum.iter()) {
+            *slot = *value as usize;
+        }
+    }
+    out
 }
 
 fn check_local_output(
@@ -79,11 +93,12 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
                     per_axis_full[1] * n_bands,
                     per_axis_full[2] * n_bands,
                 ];
+                let sum = total_audit(&world, audit);
                 assert_eq!(
-                    audit[0], expected,
-                    "variant b full n_bands={n_bands} batch={batch_size}: fwd audit"
+                    sum[0], expected,
+                    "variant b full n_bands={n_bands} batch={batch_size}: fwd audit sum"
                 );
-                assert_eq!(audit[1], expected, "variant b full bwd audit");
+                assert_eq!(sum[1], expected, "variant b full bwd audit sum");
                 check_local_output(
                     &layout,
                     &out,
@@ -144,11 +159,12 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
                 per_axis_full[1] * lanes,
                 per_axis_full[2] * lanes,
             ];
+            let sum = total_audit(&world, audit);
             assert_eq!(
-                audit[0], expected,
-                "variant b gamma n_bands={n_bands} batch={batch_size}: fwd audit"
+                sum[0], expected,
+                "variant b gamma n_bands={n_bands} batch={batch_size}: fwd audit sum"
             );
-            assert_eq!(audit[1], expected, "variant b gamma bwd audit");
+            assert_eq!(sum[1], expected, "variant b gamma bwd audit sum");
 
             for band in 0..n_bands {
                 for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {

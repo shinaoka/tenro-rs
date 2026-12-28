@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use num_complex::Complex64;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
@@ -190,6 +191,7 @@ pub struct VariantBPlan {
     n_lanes_total: usize,
     full_batch_size: usize,
     g_decomp: GDecompInfo,
+    local_line_per_lane: [usize; 3],
     v_local: Vec<f64>,
     full_batch: Box<PencilBatch>,
     rem_batch: Option<Box<PencilBatch>>,
@@ -242,17 +244,21 @@ impl VariantBPlan {
 
         let topology = MpiTopology::<1>::new(world, [nranks])
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
-        let mut engine = build_pencil_engine(config.n_threads, config.backend)?;
+        let mut engine =
+            agree_result(world, build_pencil_engine(config.n_threads, config.backend))?;
 
         let [n0, n1, n2] = full.box_dims();
         let n_bands = g_layout.n_bands();
         let n_lanes_total = config.mode.n_lanes(n_bands);
         let full_batch_size = config.batch_size.min(n_lanes_total);
-        let mut full_batch = Box::new(PencilBatch::new(
-            Arc::clone(&topology),
-            [n0, n1, n2],
-            full_batch_size,
-            &mut engine,
+        let mut full_batch = Box::new(agree_result(
+            world,
+            PencilBatch::new(
+                Arc::clone(&topology),
+                [n0, n1, n2],
+                full_batch_size,
+                &mut engine,
+            ),
         )?);
 
         let output_pencil = full_batch.plan.output_pencil().clone();
@@ -290,11 +296,9 @@ impl VariantBPlan {
 
         let rem_lanes = n_lanes_total % full_batch_size;
         let rem_batch = if rem_lanes > 0 {
-            let mut rem = Box::new(PencilBatch::new(
-                Arc::clone(&topology),
-                [n0, n1, n2],
-                rem_lanes,
-                &mut engine,
+            let mut rem = Box::new(agree_result(
+                world,
+                PencilBatch::new(Arc::clone(&topology), [n0, n1, n2], rem_lanes, &mut engine),
             )?);
             rem.build_exchange(&map, &g_layout, &g_decomp)?;
             Some(rem)
@@ -303,8 +307,10 @@ impl VariantBPlan {
         };
 
         let input_pencil = full_batch.plan.input_pencil().clone();
+        let n2_local = input_pencil.local_shape_logical()[2];
+        let n1_local = output_pencil.local_shape_logical()[1];
+        let local_line_per_lane = [n1 * n2_local, n0 * n2_local, n0 * n1_local];
         let r2_range = input_pencil.local_ranges()[2].clone();
-        let n2_local = r2_range.len();
         let spatial_len = n0 * n1 * n2_local;
         let mut v_local = vec![0.0_f64; spatial_len];
         for i2_local in 0..n2_local {
@@ -327,10 +333,32 @@ impl VariantBPlan {
             n_lanes_total,
             full_batch_size,
             g_decomp,
+            local_line_per_lane,
             v_local,
             full_batch,
             rem_batch,
         })
+    }
+}
+
+fn agree_result<T, C: mpi::traits::Communicator>(
+    world: &C,
+    local: Result<T, FftBenchError>,
+) -> Result<T, FftBenchError> {
+    let ok = u64::from(local.is_ok());
+    let mut min_ok = 0u64;
+    let mut max_ok = 0u64;
+    world.all_reduce_into(&ok, &mut min_ok, SystemOperation::min());
+    world.all_reduce_into(&ok, &mut max_ok, SystemOperation::max());
+    if min_ok == 1 && max_ok == 1 {
+        local
+    } else {
+        match local {
+            Err(err) => Err(err),
+            Ok(_) => Err(FftBenchError::Mpi(
+                "pencil-rs setup failed on another rank".into(),
+            )),
+        }
     }
 }
 
@@ -579,6 +607,9 @@ fn unpack_reverse_recv(
 }
 
 fn multiply_potential(r_slice: &mut [Complex64], spatial_len: usize, v_local: &[f64]) {
+    if spatial_len == 0 {
+        return;
+    }
     for lane_block in r_slice.chunks_exact_mut(spatial_len) {
         for (cell, &v) in lane_block.iter_mut().zip(v_local.iter()) {
             *cell *= v;
@@ -784,19 +815,12 @@ impl VariantBPlan {
             lane_start += n_lanes;
         }
 
-        let per_axis = self.map.line_counts(SkipMode::None).active_per_axis;
-        let line_counts = [
-            [
-                per_axis[0] * self.n_lanes_total,
-                per_axis[1] * self.n_lanes_total,
-                per_axis[2] * self.n_lanes_total,
-            ],
-            [
-                per_axis[0] * self.n_lanes_total,
-                per_axis[1] * self.n_lanes_total,
-                per_axis[2] * self.n_lanes_total,
-            ],
+        let local_lines = [
+            self.local_line_per_lane[0] * self.n_lanes_total,
+            self.local_line_per_lane[1] * self.n_lanes_total,
+            self.local_line_per_lane[2] * self.n_lanes_total,
         ];
+        let line_counts = [local_lines, local_lines];
         let total = total_start.elapsed();
         Ok((
             RoundTripTiming {

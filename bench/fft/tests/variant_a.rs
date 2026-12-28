@@ -662,21 +662,7 @@ fn real_gamma_half_sphere_matches_full_sphere_dense_reference() {
             let per_axis = full.line_counts(skip_mode).active_per_axis;
             for batch_size in [1usize, 2, 4] {
                 for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
-                    let expected_lanes = match threading {
-                        ThreadingMode::InsideFft => n_bands.div_ceil(2),
-                        ThreadingMode::OverBands => {
-                            let workers = 2usize.min(n_bands);
-                            let base = n_bands / workers;
-                            let rem = n_bands % workers;
-                            (0..workers)
-                                .map(|w| {
-                                    let count = base + usize::from(w < rem);
-                                    count.div_ceil(2)
-                                })
-                                .sum()
-                        }
-                        ThreadingMode::Auto => unreachable!(),
-                    };
+                    let expected_lanes = n_bands.div_ceil(2);
                     let expected = [
                         per_axis[0] * expected_lanes,
                         per_axis[1] * expected_lanes,
@@ -793,6 +779,52 @@ fn multi_rank_real_gamma_matches_dense_reference() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn auto_threading_at_gamma_uses_packed_lane_count() {
+    let box_dims = [8, 8, 8];
+    let full = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let half = full.real_gamma_half().unwrap();
+    let v_real = synthetic_potential(box_dims, 157);
+    let nranks = 2;
+    let n_threads = 4;
+
+    // 7 bands -> max 4 local bands -> 2 packed lanes < 4 threads: InsideFft.
+    // 13 bands -> max 7 local bands -> 4 packed lanes >= 4 threads: OverBands.
+    for (n_bands, expected_mode) in [
+        (7usize, ThreadingMode::InsideFft),
+        (13usize, ThreadingMode::OverBands),
+    ] {
+        let comms = SimulatedComm::group(nranks).unwrap();
+        let effective: Vec<ThreadingMode> = std::thread::scope(|s| {
+            let handles: Vec<_> = comms
+                .into_iter()
+                .map(|comm| {
+                    let half = half.clone();
+                    let v_real = &v_real;
+                    s.spawn(move || {
+                        let rank = comm.rank();
+                        let layout = GDistributedLayout::new(&half, n_bands, nranks, rank).unwrap();
+                        let cfg = VariantAConfig {
+                            skip_mode: SkipMode::FirstTwoAxes,
+                            threading: ThreadingMode::Auto,
+                            n_threads,
+                            batch_size: 2,
+                            backend: FftBackendKind::RustFft,
+                            mode: WavefunctionMode::RealGamma,
+                        };
+                        let plan = VariantAPlan::new(half.clone(), layout, v_real, cfg).unwrap();
+                        plan.effective_threading()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for mode in effective {
+            assert_eq!(mode, expected_mode, "n_bands={n_bands}");
         }
     }
 }

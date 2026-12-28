@@ -480,7 +480,11 @@ impl VariantAPlan {
             ThreadingMode::OverBands => ThreadingMode::OverBands,
             ThreadingMode::InsideFft => ThreadingMode::InsideFft,
             ThreadingMode::Auto => {
-                if band_dist.max_bands_local() >= config.n_threads {
+                let max_lanes_local = match config.mode {
+                    WavefunctionMode::Full => band_dist.max_bands_local(),
+                    WavefunctionMode::RealGamma => band_dist.max_bands_local().div_ceil(2),
+                };
+                if max_lanes_local >= config.n_threads {
                     ThreadingMode::OverBands
                 } else {
                     ThreadingMode::InsideFft
@@ -553,21 +557,29 @@ impl VariantAPlan {
 
         let (mut over_bands_pool, mut workers) = match effective_threading {
             ThreadingMode::OverBands => {
-                let active_workers = config.n_threads.min(n_bands_local.max(1));
+                let n_local_lanes = config.mode.n_lanes(n_bands_local);
+                let active_workers = config.n_threads.min(n_local_lanes.max(1));
                 let pool = if config.n_threads > 1 && n_bands_local > 0 {
                     Some(OverBandsPool::build(config.n_threads)?)
                 } else {
                     None
                 };
-                let base = n_bands_local / active_workers;
-                let rem = n_bands_local % active_workers;
+                let base = n_local_lanes / active_workers;
+                let rem = n_local_lanes % active_workers;
                 let mut workers = Vec::with_capacity(active_workers);
-                let mut start = 0usize;
+                let mut lane_start = 0usize;
                 for w in 0..active_workers {
-                    let count = base + usize::from(w < rem);
+                    let lane_count = base + usize::from(w < rem);
+                    let (band_start, band_end) = match config.mode {
+                        WavefunctionMode::Full => (lane_start, lane_start + lane_count),
+                        WavefunctionMode::RealGamma => (
+                            2 * lane_start,
+                            (2 * (lane_start + lane_count)).min(n_bands_local),
+                        ),
+                    };
                     let engine = build_cpu_engine(1, config.backend)?;
-                    workers.push(WorkerState::new_unallocated(start..start + count, engine));
-                    start += count;
+                    workers.push(WorkerState::new_unallocated(band_start..band_end, engine));
+                    lane_start += lane_count;
                 }
                 (pool, workers)
             }

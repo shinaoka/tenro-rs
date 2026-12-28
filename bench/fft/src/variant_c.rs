@@ -598,7 +598,6 @@ impl VariantCPlan {
                 mode,
                 n0,
                 n_local_sticks,
-                lane_start,
                 n_g_local,
                 &self.local_plus_stick,
                 &self.local_plus_i0,
@@ -766,7 +765,6 @@ fn gather_sticks_to_output(
     mode: WavefunctionMode,
     n0: usize,
     n_local_sticks: usize,
-    lane_start: usize,
     n_g_local: usize,
     local_plus_stick: &[usize],
     local_plus_i0: &[usize],
@@ -779,7 +777,6 @@ fn gather_sticks_to_output(
         return Ok(());
     }
     let lane_block = n0 * n_local_sticks;
-    let _ = lane_start;
     for_chunks_mut_on_engine(engine, out_batch, n_g_local, 1, |band_start, chunk| {
         let bands = chunk.len() / n_g_local;
         for local_band in 0..bands {

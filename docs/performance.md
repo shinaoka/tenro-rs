@@ -146,7 +146,7 @@ For **wavefunctions** only a sphere of coefficients is nonzero. For a box that h
 | 1D transforms (full box = 1), empty lines skipped along the first axis only | 0.73 | 1 | — |
 | the same, skipped along the first and second axis | 0.57 | — | 0.57 |
 | Scales to more ranks than bands | no | yes | yes, up to the number of planes |
-| State | local FFT; zero columns to be added | available | missing |
+| State | benchmark in `bench/fft`; skipping empty columns in `tenferro-fft` missing | available in pencil-rs | benchmark in `bench/fft`; distributed sphere plan missing in pencil-rs |
 
 The counts are for an ideal sphere in a cubic box: $(\pi/16+1/2+1)/3$ and $(\pi/16+1+1)/3$. Exchanges are counted per direction. The numbers are operation counts, not timings. Latency, message sizes and cache use can reverse the order. **Task T0.3 measures all three**
 for small and large boxes and rank counts, including at least two nodes for the large box, as complete round trips that start and end in the same G layout; the result decides whether a sphere plan is written. If it is, it belongs in pencil-rs, because it needs only a set of
