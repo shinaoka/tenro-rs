@@ -1,0 +1,742 @@
+// Portions of this file are adapted from Wannier.jl
+// (`src/tightbinding/Rspace_scheme.jl`, `src/tightbinding/construction.jl`,
+// `src/interpolation/fourier_kernel.jl`, `src/tightbinding/Rspace_domain.jl`)
+// at commit 873c02d74fb5f4991832208faf3eb0bd6842da70.
+// Copyright (c) 2018 Antoine Levitt, Sami Siraj-Dine
+// Copyright (c) 2021 Junfeng Qiao
+// SPDX-License-Identifier: MIT
+//!
+//! Hamiltonian in the Wannier basis, cell images, interpolated bands and
+//! velocities.
+//!
+//! The formulas follow the *After localization* section of the PAW Wannier
+//! chapter and the notation section of the LCAO Wannier chapter of the book:
+//!
+//! ```text
+//! H_W(k) = U(k)^dagger eps(k) U(k)
+//! H(R)   = 1/N_k sum_k e^{-i k.R} H_W(k)
+//! H(k)   = sum_R e^{i k.R} H(R) / degeneracy(R)
+//! ```
+//!
+//! On a shifted mesh `k = k0 + q`, moving a hopping to an equivalent image
+//! `R + T` multiplies it by `e^{-i k0.T}`; the direct transform above already
+//! has this property. Boundary ties of the Wigner-Seitz supercell are kept as
+//! separate images, each divided by its degeneracy, so the interpolated
+//! Hamiltonian is Hermitian off the mesh. The cell-image selection and
+//! degeneracy convention follow Wannier.jl (and therefore Wannier90's
+//! documented `hr.dat` convention).
+//!
+//! `k` is in fractional reciprocal coordinates, `R` is an integer lattice
+//! vector, and the lattice is stored as rows in the same length unit as the
+//! caller (bohr for [`tenro_crystal::Cell`]). Energies keep the caller's unit.
+//! Velocities are `d eps / d k_cart`, in energy times the lattice length unit.
+
+use std::collections::HashSet;
+
+use tenferro_cpu::CpuEngine;
+use tenferro_linalg::LinalgOps;
+use tenferro_tensor::{Complex64, TypedTensor};
+use tenro_crystal::{Cell, Matrix3, UniformMesh};
+
+use crate::files::HrDat;
+use crate::{ComplexMatrix, Result, WannierError};
+
+const TAU: f64 = std::f64::consts::TAU;
+
+/// Options of the Wigner-Seitz cell-image selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageOptions {
+    /// Supercell translations searched in each direction (`ws_search_size` in
+    /// Wannier90; Wannier.jl's default is 3).
+    pub max_cell: usize,
+    /// Tolerance for equidistant images, in the length unit of the lattice
+    /// (Wannier90's `ws_distance_tol`; default `1e-5`).
+    pub distance_tolerance: f64,
+}
+
+impl Default for ImageOptions {
+    fn default() -> Self {
+        Self {
+            max_cell: 3,
+            distance_tolerance: 1.0e-5,
+        }
+    }
+}
+
+/// Cell images of a k-point mesh in the Wigner-Seitz supercell.
+///
+/// Every image `R` in the Wigner-Seitz cell of the supercell lattice is kept,
+/// including all boundary ties. Its degeneracy is the number of equivalent
+/// shortest supercell images; interpolation divides the hopping of `R` by
+/// this degeneracy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellImages {
+    r_vectors: Vec<[i32; 3]>,
+    degeneracies: Vec<u32>,
+}
+
+impl CellImages {
+    /// Builds cell images from explicit vectors and degeneracies.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty input, mismatched lengths, zero degeneracies and duplicate
+    /// vectors.
+    pub fn new(r_vectors: Vec<[i32; 3]>, degeneracies: Vec<u32>) -> Result<Self> {
+        if r_vectors.is_empty() {
+            return Err(WannierError::InvalidInput {
+                context: "cell images must not be empty",
+            });
+        }
+        if degeneracies.len() != r_vectors.len() {
+            return Err(WannierError::DimensionMismatch {
+                context: "cell image degeneracies",
+                expected: r_vectors.len(),
+                actual: degeneracies.len(),
+            });
+        }
+        if degeneracies.iter().any(|&value| value == 0) {
+            return Err(WannierError::InvalidInput {
+                context: "cell image degeneracy must be positive",
+            });
+        }
+        let mut seen = HashSet::with_capacity(r_vectors.len());
+        for r in &r_vectors {
+            if !seen.insert(*r) {
+                return Err(WannierError::InvalidInput {
+                    context: "duplicate cell image",
+                });
+            }
+        }
+        Ok(Self {
+            r_vectors,
+            degeneracies,
+        })
+    }
+
+    /// Selects the Wigner-Seitz images of a uniform mesh.
+    ///
+    /// `lattice` holds the primitive lattice vectors as rows; `dims` are the
+    /// numbers of k points along the three reciprocal axes. The supercell
+    /// translations are `T = (n0*dims[0], n1*dims[1], n2*dims[2])` in integer
+    /// primitive lattice coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid lattice or mesh, invalid options, and an index
+    /// overflow.
+    pub fn wigner_seitz(
+        lattice: Matrix3,
+        dims: [usize; 3],
+        options: &ImageOptions,
+    ) -> Result<Self> {
+        validate_lattice(lattice)?;
+        if dims.contains(&0) {
+            return Err(WannierError::InvalidInput {
+                context: "mesh dimension must be positive",
+            });
+        }
+        if options.max_cell == 0 {
+            return Err(WannierError::InvalidInput {
+                context: "max_cell must be positive",
+            });
+        }
+        if !options.distance_tolerance.is_finite() || options.distance_tolerance <= 0.0 {
+            return Err(WannierError::InvalidInput {
+                context: "invalid image distance tolerance",
+            });
+        }
+        dims[0]
+            .checked_mul(dims[1])
+            .and_then(|value| value.checked_mul(dims[2]))
+            .ok_or(WannierError::InvalidInput {
+                context: "mesh size overflow",
+            })?;
+
+        let dims_i64 = [
+            i64::try_from(dims[0]).map_err(|_| WannierError::InvalidInput {
+                context: "mesh dimension too large",
+            })?,
+            i64::try_from(dims[1]).map_err(|_| WannierError::InvalidInput {
+                context: "mesh dimension too large",
+            })?,
+            i64::try_from(dims[2]).map_err(|_| WannierError::InvalidInput {
+                context: "mesh dimension too large",
+            })?,
+        ];
+        let max_cell = i64::try_from(options.max_cell).map_err(|_| WannierError::InvalidInput {
+            context: "max_cell too large",
+        })?;
+        if max_cell
+            .checked_mul(dims_i64.iter().copied().max().unwrap_or(1))
+            .is_none()
+        {
+            return Err(WannierError::InvalidInput {
+                context: "cell image index overflow",
+            });
+        }
+
+        let mut translations = Vec::new();
+        let side = 2 * options.max_cell + 1;
+        translations.reserve(
+            side.checked_mul(side)
+                .and_then(|value| value.checked_mul(side))
+                .ok_or(WannierError::InvalidInput {
+                    context: "cell image search overflow",
+                })?,
+        );
+        for t0 in -max_cell..=max_cell {
+            for t1 in -max_cell..=max_cell {
+                for t2 in -max_cell..=max_cell {
+                    translations.push(lattice_cartesian(
+                        lattice,
+                        [t0 * dims_i64[0], t1 * dims_i64[1], t2 * dims_i64[2]],
+                    ));
+                }
+            }
+        }
+
+        let tolerance = options.distance_tolerance;
+        let mut included: Vec<([i32; 3], u32)> = Vec::new();
+        for q0 in 0..dims_i64[0] {
+            for q1 in 0..dims_i64[1] {
+                for q2 in 0..dims_i64[2] {
+                    for t0 in -max_cell..=max_cell {
+                        for t1 in -max_cell..=max_cell {
+                            for t2 in -max_cell..=max_cell {
+                                let r = [
+                                    q0 + t0 * dims_i64[0],
+                                    q1 + t1 * dims_i64[1],
+                                    q2 + t2 * dims_i64[2],
+                                ];
+                                let r_cart = lattice_cartesian(lattice, r);
+                                let norm_sq = dot(r_cart, r_cart);
+                                let mut min_sq = f64::INFINITY;
+                                for translation in &translations {
+                                    let d = [
+                                        r_cart[0] - translation[0],
+                                        r_cart[1] - translation[1],
+                                        r_cart[2] - translation[2],
+                                    ];
+                                    let distance_sq = dot(d, d);
+                                    if distance_sq < min_sq {
+                                        min_sq = distance_sq;
+                                    }
+                                }
+                                let min_distance = min_sq.sqrt();
+                                let origin_distance = norm_sq.sqrt();
+                                if origin_distance - min_distance >= tolerance {
+                                    continue;
+                                }
+                                let mut degeneracy = 0_u32;
+                                for translation in &translations {
+                                    let d = [
+                                        r_cart[0] - translation[0],
+                                        r_cart[1] - translation[1],
+                                        r_cart[2] - translation[2],
+                                    ];
+                                    let distance = dot(d, d).sqrt();
+                                    if (distance - min_distance).abs() < tolerance {
+                                        degeneracy += 1;
+                                    }
+                                }
+                                let r32 = [
+                                    i32::try_from(r[0]).map_err(|_| {
+                                        WannierError::InvalidInput {
+                                            context: "cell image index overflow",
+                                        }
+                                    })?,
+                                    i32::try_from(r[1]).map_err(|_| {
+                                        WannierError::InvalidInput {
+                                            context: "cell image index overflow",
+                                        }
+                                    })?,
+                                    i32::try_from(r[2]).map_err(|_| {
+                                        WannierError::InvalidInput {
+                                            context: "cell image index overflow",
+                                        }
+                                    })?,
+                                ];
+                                included.push((r32, degeneracy));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        included.sort_by_key(|(r, _)| (r[0], r[1], r[2]));
+        let (r_vectors, degeneracies): (Vec<_>, Vec<_>) = included.into_iter().unzip();
+        Self::new(r_vectors, degeneracies)
+    }
+
+    /// Integer lattice vectors of the images, sorted lexicographically.
+    pub fn r_vectors(&self) -> &[[i32; 3]] {
+        &self.r_vectors
+    }
+
+    /// Degeneracy of each image.
+    pub fn degeneracies(&self) -> &[u32] {
+        &self.degeneracies
+    }
+
+    /// Number of images.
+    pub fn len(&self) -> usize {
+        self.r_vectors.len()
+    }
+
+    /// Always false: a cell-image set has at least one image.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+/// Wannier-basis Hamiltonian on the cell images of a k-point mesh.
+///
+/// `hoppings[r]` is the Wannier90 `H_mn(R)` in the caller's energy unit,
+/// before division by the degeneracy of `R`. Interpolation uses
+/// `H(k) = sum_R e^{2 pi i k.R} H(R) / degeneracy(R)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WannierHamiltonian {
+    lattice: Matrix3,
+    images: CellImages,
+    hoppings: Vec<ComplexMatrix>,
+}
+
+impl WannierHamiltonian {
+    /// Builds the Wannier Hamiltonian from eigenvalues and gauge matrices.
+    ///
+    /// `mesh` supplies the actual k points (including a possible shift) in
+    /// mesh order. `eigenvalues` is in eV or any caller unit, stored as
+    /// `eigenvalues[k * num_bands + band]`. `gauge[k]` is the `num_bands` by
+    /// `num_wann` matrix `U(k)` from localization/disentanglement (isolated
+    /// bands have `num_bands == num_wann`).
+    ///
+    /// # Errors
+    ///
+    /// Rejects inconsistent shapes, non-finite values, an invalid lattice and
+    /// cell-image selection errors.
+    pub fn from_gauge(
+        lattice: Matrix3,
+        mesh: &UniformMesh,
+        eigenvalues: &[f64],
+        gauge: &[ComplexMatrix],
+        options: &ImageOptions,
+    ) -> Result<Self> {
+        validate_lattice(lattice)?;
+        let n_k = mesh.len();
+        if gauge.len() != n_k {
+            return Err(WannierError::DimensionMismatch {
+                context: "gauge matrices",
+                expected: n_k,
+                actual: gauge.len(),
+            });
+        }
+        let first = &gauge[0];
+        let num_bands = first.nrows();
+        let num_wann = first.ncols();
+        if num_bands == 0 || num_wann == 0 {
+            return Err(WannierError::InvalidInput {
+                context: "gauge matrix must not be empty",
+            });
+        }
+        let expected_eigenvalues =
+            n_k.checked_mul(num_bands)
+                .ok_or(WannierError::InvalidInput {
+                    context: "eigenvalue count overflow",
+                })?;
+        if eigenvalues.len() != expected_eigenvalues {
+            return Err(WannierError::DimensionMismatch {
+                context: "eigenvalues",
+                expected: expected_eigenvalues,
+                actual: eigenvalues.len(),
+            });
+        }
+        for matrix in gauge {
+            if matrix.nrows() != num_bands || matrix.ncols() != num_wann {
+                return Err(WannierError::DimensionMismatch {
+                    context: "gauge matrix shape",
+                    expected: num_bands * num_wann,
+                    actual: matrix.nrows() * matrix.ncols(),
+                });
+            }
+            for value in matrix.data() {
+                if !value.re.is_finite() || !value.im.is_finite() {
+                    return Err(WannierError::NonFinite {
+                        context: "gauge matrix",
+                    });
+                }
+            }
+        }
+        for value in eigenvalues {
+            if !value.is_finite() {
+                return Err(WannierError::NonFinite {
+                    context: "eigenvalues",
+                });
+            }
+        }
+
+        let images = CellImages::wigner_seitz(lattice, mesh.dims(), options)?;
+        let kpoints: Vec<[f64; 3]> = mesh.points().collect();
+        let inv_nk = 1.0 / n_k as f64;
+
+        // H_W(k) = U(k)^dagger diag(eps(k)) U(k). The matrices are small; the
+        // scalar loops avoid constructing and dispatching a tensor per k point
+        // and involve no factorization. The eigensolver calls below go through
+        // tenferro.
+        let mut bloch = Vec::with_capacity(n_k);
+        for k in 0..n_k {
+            let mut h = ComplexMatrix::zeros(num_wann, num_wann);
+            let u = &gauge[k];
+            for band in 0..num_bands {
+                let energy = eigenvalues[k * num_bands + band];
+                for col in 0..num_wann {
+                    let factor = u.get(band, col) * energy;
+                    for row in 0..num_wann {
+                        *h.get_mut(row, col) += u.get(band, row).conj() * factor;
+                    }
+                }
+            }
+            bloch.push(h);
+        }
+
+        let mut hoppings = Vec::with_capacity(images.len());
+        for r in images.r_vectors() {
+            let mut hopping = ComplexMatrix::zeros(num_wann, num_wann);
+            for (k_index, k) in kpoints.iter().enumerate() {
+                let angle = -TAU * dot_frac(*k, *r);
+                let (sin, cos) = angle.sin_cos();
+                let phase = Complex64::new(cos * inv_nk, sin * inv_nk);
+                let h = &bloch[k_index];
+                for (target, value) in hopping.data_mut().iter_mut().zip(h.data()) {
+                    *target += *value * phase;
+                }
+            }
+            hoppings.push(hopping);
+        }
+
+        Ok(Self {
+            lattice,
+            images,
+            hoppings,
+        })
+    }
+
+    /// Builds a Wannier Hamiltonian from `hr.dat` data and a lattice.
+    ///
+    /// The lattice rows are in the same length unit as the caller; the hopping
+    /// matrices keep the file's eV unit.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid lattice, inconsistent dimensions, non-finite values
+    /// and duplicate or zero-degeneracy cell images.
+    pub fn from_hr_dat(data: &HrDat, lattice: Matrix3) -> Result<Self> {
+        validate_lattice(lattice)?;
+        if data.num_wann == 0 {
+            return Err(WannierError::InvalidInput {
+                context: "hr.dat num_wann must be positive",
+            });
+        }
+        let images = CellImages::new(data.r_vectors.clone(), data.degeneracies.clone())?;
+        if data.hoppings.len() != images.len() {
+            return Err(WannierError::DimensionMismatch {
+                context: "hr.dat hopping matrices",
+                expected: images.len(),
+                actual: data.hoppings.len(),
+            });
+        }
+        for matrix in &data.hoppings {
+            if matrix.nrows() != data.num_wann || matrix.ncols() != data.num_wann {
+                return Err(WannierError::DimensionMismatch {
+                    context: "hr.dat hopping matrix",
+                    expected: data.num_wann * data.num_wann,
+                    actual: matrix.nrows() * matrix.ncols(),
+                });
+            }
+            for value in matrix.data() {
+                if !value.re.is_finite() || !value.im.is_finite() {
+                    return Err(WannierError::NonFinite {
+                        context: "hr.dat hopping matrix",
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            lattice,
+            images,
+            hoppings: data.hoppings.clone(),
+        })
+    }
+
+    /// Converts the Hamiltonian to Wannier90 `hr.dat` data.
+    ///
+    /// `energy_scale` multiplies the stored energy unit to eV (use `1.0` when
+    /// the Hamiltonian is already in eV).
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-finite or zero scale.
+    pub fn to_hr_dat(&self, header: impl Into<String>, energy_scale: f64) -> Result<HrDat> {
+        if !energy_scale.is_finite() || energy_scale == 0.0 {
+            return Err(WannierError::InvalidInput {
+                context: "energy scale must be finite and nonzero",
+            });
+        }
+        let hoppings = self
+            .hoppings
+            .iter()
+            .map(|matrix| {
+                let mut scaled = matrix.clone();
+                for value in scaled.data_mut() {
+                    *value *= energy_scale;
+                }
+                scaled
+            })
+            .collect();
+        Ok(HrDat {
+            header: header.into(),
+            num_wann: self.num_wann(),
+            r_vectors: self.images.r_vectors().to_vec(),
+            degeneracies: self.images.degeneracies().to_vec(),
+            hoppings,
+        })
+    }
+
+    /// Lattice vectors (rows) in the caller's length unit.
+    pub fn lattice(&self) -> &Matrix3 {
+        &self.lattice
+    }
+
+    /// Cell images of the Hamiltonian.
+    pub fn images(&self) -> &CellImages {
+        &self.images
+    }
+
+    /// Number of Wannier functions.
+    pub fn num_wann(&self) -> usize {
+        self.hoppings[0].nrows()
+    }
+
+    /// `H_mn(R)` matrices before division by the degeneracy.
+    pub fn hoppings(&self) -> &[ComplexMatrix] {
+        &self.hoppings
+    }
+
+    /// Evaluates the interpolated Hamiltonian `H(k)` at fractional `k`.
+    ///
+    /// `out` is overwritten. No allocation is done in the loop over images.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-finite `k` or a wrong `out` shape.
+    pub fn hamiltonian_at(&self, k_frac: [f64; 3], out: &mut ComplexMatrix) -> Result<()> {
+        if !k_frac.iter().all(|value| value.is_finite()) {
+            return Err(WannierError::NonFinite { context: "k point" });
+        }
+        let n_w = self.num_wann();
+        if out.nrows() != n_w || out.ncols() != n_w {
+            return Err(WannierError::DimensionMismatch {
+                context: "interpolated Hamiltonian",
+                expected: n_w * n_w,
+                actual: out.nrows() * out.ncols(),
+            });
+        }
+        out.data_mut().fill(Complex64::new(0.0, 0.0));
+        for (index, r) in self.images.r_vectors().iter().enumerate() {
+            let inv_degeneracy = 1.0 / self.images.degeneracies()[index] as f64;
+            let angle = TAU * dot_frac(k_frac, *r);
+            let (sin, cos) = angle.sin_cos();
+            let phase = Complex64::new(cos * inv_degeneracy, sin * inv_degeneracy);
+            let hopping = &self.hoppings[index];
+            for (target, value) in out.data_mut().iter_mut().zip(hopping.data()) {
+                *target += *value * phase;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates `dH/dk_alpha` for the three Cartesian components of `k`.
+    ///
+    /// The derivative is with respect to Cartesian `k` in inverse lattice
+    /// length, so the result has energy times lattice length. `out[alpha]` is
+    /// overwritten. No allocation is done in the loop over images.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-finite `k` or wrong matrix shapes.
+    pub fn hamiltonian_gradient_at(
+        &self,
+        k_frac: [f64; 3],
+        out: &mut [ComplexMatrix; 3],
+    ) -> Result<()> {
+        if !k_frac.iter().all(|value| value.is_finite()) {
+            return Err(WannierError::NonFinite { context: "k point" });
+        }
+        let n_w = self.num_wann();
+        for matrix in out.iter_mut() {
+            if matrix.nrows() != n_w || matrix.ncols() != n_w {
+                return Err(WannierError::DimensionMismatch {
+                    context: "Hamiltonian gradient matrix",
+                    expected: n_w * n_w,
+                    actual: matrix.nrows() * matrix.ncols(),
+                });
+            }
+            matrix.data_mut().fill(Complex64::new(0.0, 0.0));
+        }
+        for (index, r) in self.images.r_vectors().iter().enumerate() {
+            let inv_degeneracy = 1.0 / self.images.degeneracies()[index] as f64;
+            let r_cart = lattice_cartesian(self.lattice, [r[0] as i64, r[1] as i64, r[2] as i64]);
+            let angle = TAU * dot_frac(k_frac, *r);
+            let (sin, cos) = angle.sin_cos();
+            let phase = Complex64::new(cos * inv_degeneracy, sin * inv_degeneracy);
+            let hopping = &self.hoppings[index];
+            for alpha in 0..3 {
+                let factor = Complex64::new(0.0, r_cart[alpha]) * phase;
+                for (target, value) in out[alpha].data_mut().iter_mut().zip(hopping.data()) {
+                    *target += *value * factor;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates the interpolated band energies at fractional `k`.
+    ///
+    /// `energies` is overwritten with ascending eigenvalues. The
+    /// diagonalization goes through tenferro.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a wrong buffer length, a non-finite `k` or a linear algebra
+    /// failure.
+    pub fn bands_at(&self, k_frac: [f64; 3], energies: &mut [f64]) -> Result<()> {
+        let n_w = self.num_wann();
+        if energies.len() != n_w {
+            return Err(WannierError::DimensionMismatch {
+                context: "band energies",
+                expected: n_w,
+                actual: energies.len(),
+            });
+        }
+        let mut h = ComplexMatrix::zeros(n_w, n_w);
+        self.hamiltonian_at(k_frac, &mut h)?;
+        let tensor =
+            TypedTensor::<Complex64>::from_vec_col_major(vec![n_w, n_w], h.data().to_vec())?;
+        let mut engine = CpuEngine::serial();
+        let eigh = tensor.eigh(&mut engine)?;
+        let values = eigh.values.host_data()?;
+        energies.copy_from_slice(values);
+        Ok(())
+    }
+
+    /// Evaluates the band velocities `d eps_n / d k_cart` at fractional `k`.
+    ///
+    /// `velocities[band][alpha]` is overwritten, in energy times lattice
+    /// length. At an exact degeneracy individual diagonal velocities depend on
+    /// the eigenvector basis inside the degenerate subspace.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a wrong buffer length, a non-finite `k` or a linear algebra
+    /// failure.
+    pub fn velocities_at(&self, k_frac: [f64; 3], velocities: &mut [[f64; 3]]) -> Result<()> {
+        let n_w = self.num_wann();
+        if velocities.len() != n_w {
+            return Err(WannierError::DimensionMismatch {
+                context: "band velocities",
+                expected: n_w,
+                actual: velocities.len(),
+            });
+        }
+        let mut h = ComplexMatrix::zeros(n_w, n_w);
+        self.hamiltonian_at(k_frac, &mut h)?;
+        let mut gradient = [
+            ComplexMatrix::zeros(n_w, n_w),
+            ComplexMatrix::zeros(n_w, n_w),
+            ComplexMatrix::zeros(n_w, n_w),
+        ];
+        self.hamiltonian_gradient_at(k_frac, &mut gradient)?;
+        let tensor =
+            TypedTensor::<Complex64>::from_vec_col_major(vec![n_w, n_w], h.data().to_vec())?;
+        let mut engine = CpuEngine::serial();
+        let eigh = tensor.eigh(&mut engine)?;
+        let vectors = eigh.vectors.host_data()?;
+        for band in 0..n_w {
+            for alpha in 0..3 {
+                let mut sum = Complex64::new(0.0, 0.0);
+                for col in 0..n_w {
+                    let v_col = vectors[band * n_w + col];
+                    for row in 0..n_w {
+                        let v_row = vectors[band * n_w + row];
+                        sum += v_row.conj() * gradient[alpha].get(row, col) * v_col;
+                    }
+                }
+                velocities[band][alpha] = sum.re;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates interpolated band energies at several fractional k points.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::bands_at`] errors.
+    pub fn interpolated_bands(&self, kpoints: &[[f64; 3]]) -> Result<Vec<Vec<f64>>> {
+        let mut result = Vec::with_capacity(kpoints.len());
+        for &k in kpoints {
+            let mut energies = vec![0.0_f64; self.num_wann()];
+            self.bands_at(k, &mut energies)?;
+            result.push(energies);
+        }
+        Ok(result)
+    }
+
+    /// Evaluates interpolated band velocities at several fractional k points.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::velocities_at`] errors.
+    pub fn interpolated_velocities(&self, kpoints: &[[f64; 3]]) -> Result<Vec<Vec<[f64; 3]>>> {
+        let mut result = Vec::with_capacity(kpoints.len());
+        for &k in kpoints {
+            let mut velocities = vec![[0.0_f64; 3]; self.num_wann()];
+            self.velocities_at(k, &mut velocities)?;
+            result.push(velocities);
+        }
+        Ok(result)
+    }
+}
+
+fn validate_lattice(lattice: Matrix3) -> Result<()> {
+    if !lattice
+        .iter()
+        .all(|row| row.iter().all(|value| value.is_finite()))
+    {
+        return Err(WannierError::NonFinite { context: "lattice" });
+    }
+    Cell::new(lattice, Vec::new()).map_err(|_| WannierError::InvalidInput {
+        context: "singular lattice",
+    })?;
+    Ok(())
+}
+
+fn lattice_cartesian(lattice: Matrix3, vector: [i64; 3]) -> [f64; 3] {
+    let f = [vector[0] as f64, vector[1] as f64, vector[2] as f64];
+    [
+        lattice[0][0] * f[0] + lattice[1][0] * f[1] + lattice[2][0] * f[2],
+        lattice[0][1] * f[0] + lattice[1][1] * f[1] + lattice[2][1] * f[2],
+        lattice[0][2] * f[0] + lattice[1][2] * f[1] + lattice[2][2] * f[2],
+    ]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn dot_frac(k: [f64; 3], r: [i32; 3]) -> f64 {
+    k[0] * r[0] as f64 + k[1] * r[1] as f64 + k[2] * r[2] as f64
+}
+
+#[cfg(test)]
+mod tests;

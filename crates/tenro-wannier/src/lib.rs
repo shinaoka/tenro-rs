@@ -9,6 +9,7 @@
 mod dense;
 mod error;
 pub mod files;
+pub mod interpolation;
 pub mod localization;
 pub mod shells;
 pub mod spread;
