@@ -1,12 +1,13 @@
 //! Cell, k mesh, symmetry, Ewald energy, forces, and stress.
 //!
 //! This crate provides the cell and k-mesh foundation (B1), Ewald sums (B2),
-//! and symmetry operations and k-mesh reduction (B3) of task T1.3. G-vector
-//! actions (B4) are a separate step.
+//! symmetry operations and k-mesh reduction (B3), and G-vector actions,
+//! phases and symmetrization of vectors and tensors (B4) of task T1.3.
 
 mod cell;
 mod ewald;
 mod kmesh;
+mod symmetrize;
 mod symmetry;
 
 pub use cell::{Atom, Cell, CellError, Matrix3, Neighbor, Vector3};

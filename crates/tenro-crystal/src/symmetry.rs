@@ -679,6 +679,13 @@ pub enum SymmetryError {
         /// Number of points produced by the expansion.
         got: usize,
     },
+    /// The number of force vectors differs from the number of atoms.
+    ForceCountMismatch {
+        /// Number of atoms in the symmetry group.
+        atoms: usize,
+        /// Number of force vectors supplied.
+        forces: usize,
+    },
 }
 
 impl fmt::Display for SymmetryError {
@@ -751,6 +758,9 @@ impl fmt::Display for SymmetryError {
                 f,
                 "expanded representatives give {got} points, expected {expected} from the source mesh"
             ),
+            Self::ForceCountMismatch { atoms, forces } => {
+                write!(f, "got {forces} force vectors for {atoms} atoms")
+            }
         }
     }
 }
