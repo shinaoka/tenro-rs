@@ -81,7 +81,8 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 | Data | Owner | Read-only copies |
 |---|---|---|
 | Coefficients $c_{G n}$ of a block | in the group, one rank per G vector (layout of GEMM). For whole FFTs the block is moved to one rank per band and back | — |
-| Subspace matrices, Ritz values, band norms | result of a sum over the group | identical on all ranks of the group |
+| Ritz values, band norms | result of a sum over the group | identical on all ranks of the group |
+| Subspace matrices | small: result of a sum over the group. Large: one rank per tile, reduced directly to it; solved by dlinalg-rs, and the rotation goes back to the G layout tile by tile | small: all ranks of the group. Large: none |
 | Projector amplitudes $P=\beta^\dagger\psi$ | result of a sum over the group | identical on all ranks of the group |
 | Occupations, chemical potential | one global calculation from all eigenvalues | all ranks |
 | Dense fields: density, magnetization, potentials, in real space and G space | one rank per part of the grid, among the **grid ranks**: a chosen subset of all ranks, up to all. For small cells it is smaller | none on the dense grid |
@@ -148,7 +149,7 @@ For **wavefunctions** only a sphere of coefficients is nonzero. For a box that h
 | State | local FFT; zero columns to be added | available | missing |
 
 The counts are for an ideal sphere in a cubic box: $(\pi/16+1/2+1)/3$ and $(\pi/16+1+1)/3$. Exchanges are counted per direction. The numbers are operation counts, not timings. Latency, message sizes and cache use can reverse the order. **Task T0.3 measures all three**
-for small and large boxes and rank counts, as complete round trips that start and end in the same G layout; the result decides whether a sphere plan is written. If it is, it belongs in pencil-rs, because it needs only a set of
+for small and large boxes and rank counts, including at least two nodes for the large box, as complete round trips that start and end in the same G layout; the result decides whether a sphere plan is written. If it is, it belongs in pencil-rs, because it needs only a set of
 columns and no physics. The first candidate also defines the single-node and the GPU case.
 
 ## One GPU
@@ -171,7 +172,7 @@ over the real type.
 ## Gates
 
 Same dataset, cutoffs, k points, accuracy and hardware; the median of repeated runs is recorded. The programs use different convergence criteria, so equal thresholds are not equal accuracy: for each case a tightly
-converged run of each program gives its end point, and the loosest settings are used with which energy, forces and (for magnets) the moment are within a fixed distance of it. tenro is qualified in the same way. Peak memory is the sum over all processes of the job of their maximum resident
+converged run of each program gives its end point, and the loosest settings are used with which energy, forces and (for magnets) the moment are within a fixed distance of it. The forces for this test are computed outside the timing (for GPU runs on the CPU, from the same end point). tenro is qualified in the same way. Peak memory is the sum over all processes of the job of their maximum resident
 size (on a GPU: the maximum device memory), measured in the same way and with the same ranks for all programs.
 
 | Gate | CPU | One GPU |

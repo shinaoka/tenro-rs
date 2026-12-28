@@ -56,7 +56,7 @@ modules, so it can leave later.
 
 | Lifetime | Examples | Rebuilt when |
 |---|---|---|
-| Species | radial tables, Gaunt data, on-site tensors | never |
+| Species | radial tables, Gaunt data, on-site tensors | never; the q range of a table is extended when a cell needs it, before the cell is evaluated |
 | Basis | integer G lists of the spheres, FFT plans, layout over ranks | a new cutoff or an explicit new basis. **Not** when the cell changes during a relaxation: energy and stress belong to a fixed set of plane waves |
 | Cell | Cartesian k + G, kinetic energies, radial tables at the new lengths, volume factors | the cell changes |
 | Atoms | phases, projector blocks, Q(G), V_loc(G), Ewald terms | the atoms or the cell move |
@@ -94,7 +94,8 @@ pub enum GSphere { Full, RealGamma }         // performance.md, "Full sphere and
 pub struct WaveBlock<T> {
     data: Tensor<Complex<T>>, sphere: GSphere,
     slots: Vec<KsId>,        // which k and spin each slot holds
-    n_g: Vec<usize>,         // true length per slot
+    n_g: Vec<usize>,         // rows on this rank per slot; the rest is padding
+    dim: Vec<usize>,         // independent coefficients over all ranks per slot
     n_band: Vec<usize>,      // active bands per slot
 }
 
@@ -105,7 +106,8 @@ pub struct OnsiteBatch { species: SpeciesId, data: Tensor<Complex64> /* f64 wher
 /// Inner products over all plane waves of a k group: weights of the sphere mode and the sum over ranks
 /// are inside. `eigen` never forms a product, a norm or a decision from local rows.
 pub trait BlockMetric<T> {
-    /// A^† B per slot, equal on every rank of the group.
+    /// A^† B per slot. `out` is either replicated on the group (small problems) or distributed in
+    /// tiles (large ones); then no rank ever holds the whole matrix.
     fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()>;
     /// [band, slot], on the device of the block.
     fn norms_sq(&self, a: &WaveBlock<T>, out: &mut Tensor<T>) -> Result<()>;
@@ -135,7 +137,8 @@ linear combination and preconditioner; `tenro` implements it for `ScfState`.
 The loop belongs to `tenro`, not to a shared framework. Only its parts are shared (`tenro-scf-tools`).
 
 ```rust
-pub struct ScfState { density: GField, onsite: Vec<OnsiteBatch>, waves: Vec<WaveBlock<f64>>, mixer: MixerState, step: usize }
+pub struct ScfState { density: GField, onsite: Vec<OnsiteBatch>, waves: Vec<WaveBlock<f64>>, mixer: MixerState, step: usize,
+    bands: BandData /* per KsId: eigenvalues, f, F; chemical potential or highest occupied level */ }
 pub struct StepReport { energy: EnergyTerms, energy_error: f64, residuals: Vec<f64>, timings: Timings }
 
 impl Scf<'_> {
@@ -145,6 +148,7 @@ impl Scf<'_> {
 
 - A caller can run single steps, change the mixing, stop, write the state and continue. A restart gives the same result as an uninterrupted run.
 - `step` takes the state by value and returns it; buffers are moved, not copied.
+- `bands` belongs to `waves`. Forces and stress use it, and non-self-consistent runs take the reference energy from it.
 - The energies are reported term by term, because this is what is compared with other programs.
 - `tenro-cli` parses input, builds the typed structures, calls the drivers and writes files. It holds no physics.
 
