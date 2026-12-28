@@ -18,7 +18,7 @@ documentation (`INPUT_PW`), not from its source.
 | `&SYSTEM` | `ibrav` = 0; `nat`, `ntyp`, `ecutwfc`, `ecutrho`, `nbnd`, `occupations`, `smearing`, `degauss`, `nspin` = 1, 2, `starting_magnetization`, `nosym`, `noinv`, `nr1`–`nr3`, `nr1s`–`nr3s` |
 | `&ELECTRONS` | `conv_thr`, `electron_maxstep`, `mixing_beta`, `mixing_ndim`, `diagonalization` = `david` |
 | `&IONS`, `&CELL` | presence accepted; own optimizer; `press` (kbar; the cell minimizes F + pΩ), `cell_dofree` = `all` |
-| Cards | `ATOMIC_SPECIES`, `ATOMIC_POSITIONS`, `K_POINTS` (`automatic`, `gamma`, explicit lists, band paths), `CELL_PARAMETERS` |
+| Cards | `ATOMIC_SPECIES`, `ATOMIC_POSITIONS`, `K_POINTS` (`automatic`, `gamma`, band paths; explicit lists for SCF only if they form a full mesh or complete representatives of one, which is checked), `CELL_PARAMETERS` |
 | Later | other `ibrav` values, `tot_charge` other than 0 (needs a stated background convention), `noncolin`, `lspinorb`, the `HUBBARD` card, hybrid functionals |
 
 ## Output

@@ -119,7 +119,7 @@ stored. This is a different rule from that of the Γ mode of wavefunctions. Test
 | | on-site terms | the owner of the atom |
 | | total | one global sum over these contributions; then forces and stress are symmetrized with the group of the k reduction |
 | Wannier overlaps | $M(\mathbf k,\mathbf b)$ | the group of k owns the link. It receives the coefficients of k + b, matched by the identity of G **including the shift** by a reciprocal vector, never by row number, and the amplitudes P of k + b. Smooth part: sum over the group; atom part: one rank per atom |
-| | $A(\mathbf k)$ | inside the group of k: smooth part summed over the group, atom part from one rank per atom |
+| | $A(\mathbf k)$ | SCDM points: selected once per spin in one group and sent to all; the rest is inside the group of k: smooth part summed over the group, atom part from one rank per atom |
 | | localization | M, A and eigenvalues to all ranks or to one; first version: one process |
 
 The two boxes differ if `ecutrho` > 4 `ecutwfc`. The sum over P in every application belongs to the kernel and is part of T0.4 and T2.3.
@@ -155,7 +155,8 @@ columns and no physics. The first candidate also defines the single-node and the
 ## One GPU
 
 - Everything from ψ to H ψ, S ψ, residuals, subspace matrices and density stays on the device. Host copies happen only for I/O and
-  for steps shown to be faster on the CPU. Forces and stress follow in T5.4. Overlaps for Wannier functions run on the host at first, after one copy of the states.
+  for steps shown to be faster on the CPU. This holds for the **active** k blocks. The states of all k points are needed again for the density, after the chemical potential is known; if they do not fit into the
+  memory gate, finished blocks wait in host memory. These two transfers count in the SCF time. Peak memory is measured for a growing number of k points. Forces and stress follow in T5.4. Overlaps for Wannier functions run on the host at first, after one copy of the states.
 - **Batch the FFT over bands and k points.** In `Local_operator::apply_h` SIRIUS transforms one band at a time. cuFFT accepts
   batches; the batch size is chosen from the free memory. The gain is to be measured.
 - Multiply by the potential, scatter and gather are small fused kernels, not chains of tensor operations.
@@ -184,6 +185,9 @@ size (on a GPU: the maximum device memory), measured in the same way and with th
 
 QE is compared only by complete SCF runs: its printed kernel timers cover a different amount of work. SIRIUS and QE are run as unmodified programs, each with
 its best thread and rank settings for the time; memory is measured in separate runs with a fixed number of ranks.
+
+The CPU gates are judged separately for one node and for several nodes (at least one fixed allocation of two nodes or more with G vectors distributed, all programs on the same nodes). Without such hardware the gate
+for several nodes stays open.
 
 Cases: Si (small, many k points), Al or Cu (metal, dense k mesh), a transition-metal oxide (hard projectors), a slab, and a cell of several
 hundred atoms at Γ. A change that breaks a gate is not merged without a recorded decision. Fast matrix-multiplication algorithms of

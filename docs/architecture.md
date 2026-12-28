@@ -63,7 +63,8 @@ modules, so it can leave later.
 | SCF step | V_eff, D, wavefunctions, density | every step |
 
 During a run with a fixed basis and changing cell only operations are used that map every retained G list onto the list of the image k point. A strain can make the cell more symmetric than the basis.
-The first version uses the group of the start structure, minus operations that are lost, and never adds one.
+The first version uses the group of the start structure and never adds an operation. When a strain or a displacement removes one, stars of k points split: the run then continues on the full mesh, whose G lists
+are derived from the start structure.
 
 SIRIUS keeps all of them in one `Simulation_context`. Here they are separate types, so the borrow checker prevents use of stale data.
 
@@ -175,6 +176,8 @@ orbit parameters; `sphaira-grid` (MIT/Apache-2.0) has such an implementation. Be
 
 Some comments in SIRIUS refer to the code of QE (GPL). Such parts are written new from published formulas, without using the SIRIUS text. Known at commit 035af6f: the Methfessel–Paxton entropy in
 `dft/smearing.cpp` (names `w1gauss.f90`), the spin–orbit case in `hamiltonian/non_local_operator.cpp`, the preconditioner in `multi_cg/multi_cg.hpp`. Before a file is ported, it is searched for such comments.
+
+The first port also adds the complete licence text of its source to the package of the crate and to the released binaries (BSD-3 condition 2).
 
 Each ported file starts with the origin (file, commit), the copyright line and `SPDX-License-Identifier: BSD-3-Clause`. A crate with such files has the licence
 `(MIT OR Apache-2.0) AND BSD-3-Clause`.
