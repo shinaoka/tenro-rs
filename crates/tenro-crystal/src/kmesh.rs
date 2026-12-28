@@ -257,14 +257,15 @@ impl FullMesh {
 
 /// Star representatives of a k mesh with the weights of their stars.
 ///
-/// A list produced by symmetry reduction remembers the uniform mesh it came
-/// from, so that it can be expanded and validated against the same mesh
-/// subgroup later. Two representative lists compare equal when their points
-/// and weights agree; the remembered source mesh is not part of equality.
+/// A list produced by symmetry reduction remembers the full weighted mesh it
+/// came from, so that it can be expanded and validated against the same
+/// weighted subgroup later. Two representative lists compare equal when their
+/// points and weights agree; the remembered source mesh is not part of
+/// equality.
 #[derive(Debug, Clone)]
 pub struct Representatives {
     points: Vec<WeightedKPoint>,
-    source_mesh: Option<UniformMesh>,
+    source_full: Option<FullMesh>,
 }
 
 impl PartialEq for Representatives {
@@ -309,20 +310,26 @@ impl Representatives {
         let points = validate_weighted(weighted)?;
         Ok(Self {
             points,
-            source_mesh: None,
+            source_full: None,
         })
     }
 
-    /// Records the uniform mesh from which a reduced representative list was
-    /// produced.
-    pub(crate) fn set_source_mesh(&mut self, mesh: UniformMesh) {
-        self.source_mesh = Some(mesh);
+    /// Records the weighted full mesh from which a reduced representative list
+    /// was produced.
+    pub(crate) fn set_source_full(&mut self, full: FullMesh) {
+        self.source_full = Some(full);
     }
 
-    /// Uniform mesh from which this list was reduced, if it was produced by
-    /// [`crate::Symmetry::reduce_uniform_mesh`].
+    /// Full weighted mesh from which this list was reduced.
+    pub(crate) fn source_full(&self) -> Option<&FullMesh> {
+        self.source_full.as_ref()
+    }
+
+    /// Uniform mesh descriptor of the mesh from which this list was reduced,
+    /// if it was produced by [`crate::Symmetry::reduce_uniform_mesh`] or from
+    /// a uniform-descriptor full list.
     pub fn source_mesh(&self) -> Option<&UniformMesh> {
-        self.source_mesh.as_ref()
+        self.source_full.as_ref().and_then(FullMesh::uniform_mesh)
     }
 
     /// Representatives with their star weights.

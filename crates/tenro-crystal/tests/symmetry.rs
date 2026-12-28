@@ -665,6 +665,57 @@ fn full_mesh_filter_checks_supplied_weights() {
     };
     assert_eq!(reduced.len(), 4);
     assert_close(reduced.weight_sum(), 1.0, WEIGHT_TOL);
+
+    let expanded = symmetry.expand_representatives(&reduced).unwrap();
+    assert_eq!(expanded.len(), 4);
+    for (point, &weight) in points.iter().zip(unequal_weights.iter()) {
+        let found = expanded
+            .points()
+            .iter()
+            .find(|candidate| {
+                (0..3).all(|axis| circular_diff(candidate.frac[axis], point[axis]) <= 1e-9)
+            })
+            .unwrap();
+        assert_close(found.weight, weight, 1e-14);
+    }
+}
+
+#[test]
+fn representative_reduction_preserves_supplied_weights() {
+    let cell = simple_cubic();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let plus = 3.0 / 8.0 + 2.25e-9;
+    let minus = 3.0 / 8.0 - 2.25e-9;
+    let representatives = Representatives::new([
+        ([0.0, 0.0, 0.0], 1.0 / 8.0),
+        ([0.5, 0.0, 0.0], plus),
+        ([0.5, 0.5, 0.0], minus),
+        ([0.5, 0.5, 0.5], 1.0 / 8.0),
+    ])
+    .unwrap();
+
+    let reduced = symmetry
+        .reduce_k_list(&KList::Representatives(representatives))
+        .unwrap();
+    let KList::Representatives(reduced) = reduced else {
+        panic!("expected representatives");
+    };
+    assert_eq!(reduced.len(), 4);
+    let mut saw_plus = false;
+    let mut saw_minus = false;
+    for point in reduced.points() {
+        if (point.weight - plus).abs() <= 1e-12 {
+            saw_plus = true;
+        }
+        if (point.weight - minus).abs() <= 1e-12 {
+            saw_minus = true;
+        }
+    }
+    assert!(saw_plus && saw_minus);
+    assert_close(reduced.weight_sum(), 1.0, WEIGHT_TOL);
+
+    let expanded = symmetry.expand_representatives(&reduced).unwrap();
+    assert_eq!(expanded.len(), 8);
 }
 
 #[test]

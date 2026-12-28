@@ -208,8 +208,10 @@ impl Symmetry {
     /// [`SymmetryError::SpeciesOutOfRange`] if a species index does not fit
     /// in `i32`, [`SymmetryError::Moyo`] if moyo fails,
     /// [`SymmetryError::InvalidRotationDeterminant`] if moyo returns a
-    /// non-unimodular rotation, and [`SymmetryError::AtomMappingFailed`] if
-    /// an operation does not map the atoms onto themselves within `symprec`.
+    /// non-unimodular rotation, [`SymmetryError::AtomMappingFailed`] if an
+    /// operation does not map the atoms onto themselves within `symprec`, and
+    /// [`SymmetryError::NotClosed`] if the tolerance-selected operations are
+    /// not closed under composition.
     ///
     /// # Examples
     ///
@@ -433,7 +435,7 @@ impl Symmetry {
     ) -> Result<Representatives, SymmetryError> {
         let filtered = self.filter_for_uniform_mesh(mesh)?;
         let full = FullMesh::uniform(mesh.clone());
-        reduce_full_mesh(&filtered.reciprocal_rotations, &full, Some(mesh.clone()))
+        reduce_full_mesh(&filtered.reciprocal_rotations, &full)
     }
 
     /// Expands star representatives under the group (and time reversal when
@@ -455,10 +457,10 @@ impl Symmetry {
         &self,
         representatives: &Representatives,
     ) -> Result<FullMesh, SymmetryError> {
-        let (rotations, source_mesh) = match representatives.source_mesh() {
-            Some(mesh) => {
-                let filtered = self.filter_for_uniform_mesh(mesh)?;
-                (filtered.reciprocal_rotations, Some(mesh.clone()))
+        let (rotations, source_full) = match representatives.source_full() {
+            Some(full) => {
+                let filtered = self.filter_for_full_mesh(full)?;
+                (filtered.reciprocal_rotations, Some(full))
             }
             None => (self.reciprocal_rotations(), None),
         };
@@ -467,8 +469,7 @@ impl Symmetry {
         for rotation in &rotations {
             rotation_preserves_weighted_mesh(rotation.matrix(), expanded.points(), &lookup)?;
         }
-        if let Some(mesh) = source_mesh {
-            let source = FullMesh::uniform(mesh);
+        if let Some(source) = source_full {
             if expanded.len() != source.len() {
                 return Err(SymmetryError::IncompleteExpansion {
                     expected: source.len(),
@@ -505,10 +506,9 @@ impl Symmetry {
     pub fn reduce_k_list(&self, list: &KList) -> Result<KList, SymmetryError> {
         match list {
             KList::FullMesh(full) => match full.uniform_mesh() {
-                Some(mesh) => {
+                Some(_) => {
                     let filtered = self.filter_for_full_mesh(full)?;
-                    let reduced =
-                        reduce_full_mesh(&filtered.reciprocal_rotations, full, Some(mesh.clone()))?;
+                    let reduced = reduce_full_mesh(&filtered.reciprocal_rotations, full)?;
                     Ok(KList::Representatives(reduced))
                 }
                 None => Ok(KList::FullMesh(full.clone())),
@@ -516,7 +516,11 @@ impl Symmetry {
             KList::Representatives(representatives) => {
                 let expanded = self.expand_representatives(representatives)?;
                 match expanded.uniform_mesh() {
-                    Some(mesh) => Ok(KList::Representatives(self.reduce_uniform_mesh(mesh)?)),
+                    Some(_) => {
+                        let filtered = self.filter_for_full_mesh(&expanded)?;
+                        let reduced = reduce_full_mesh(&filtered.reciprocal_rotations, &expanded)?;
+                        Ok(KList::Representatives(reduced))
+                    }
                     None => Ok(KList::Representatives(representatives.clone())),
                 }
             }
@@ -736,13 +740,7 @@ fn completed_reciprocal_rotations(
     operations: &[SymmetryOperation],
     time_reversal: bool,
 ) -> Vec<ReciprocalRotation> {
-    let mut rotations: Vec<ReciprocalRotation> = Vec::new();
-    for operation in operations {
-        let rotation = operation.reciprocal_rotation();
-        if !rotations.contains(&rotation) {
-            rotations.push(rotation);
-        }
-    }
+    let mut rotations = reciprocal_rotations_from_operations(operations);
     if time_reversal {
         let base = rotations.clone();
         for rotation in base {
@@ -805,7 +803,6 @@ where
 fn reduce_full_mesh(
     rotations: &[ReciprocalRotation],
     full: &FullMesh,
-    source_mesh: Option<UniformMesh>,
 ) -> Result<Representatives, SymmetryError> {
     let points = full.points();
     let lookup = PointLookup::new(points);
@@ -834,13 +831,19 @@ fn reduce_full_mesh(
             }
         }
         orbit.sort_unstable();
-        let weight: f64 = orbit.iter().map(|&index| points[index].weight).sum();
+        let first_weight = points[orbit[0]].weight;
+        let weight = if orbit
+            .iter()
+            .all(|&index| points[index].weight == first_weight)
+        {
+            first_weight * orbit.len() as f64
+        } else {
+            orbit.iter().map(|&index| points[index].weight).sum()
+        };
         representatives.push((points[orbit[0]].frac, weight));
     }
     let mut reduced = Representatives::new(representatives).map_err(SymmetryError::from)?;
-    if let Some(mesh) = source_mesh {
-        reduced.set_source_mesh(mesh);
-    }
+    reduced.set_source_full(full.clone());
     Ok(reduced)
 }
 
@@ -894,6 +897,11 @@ fn first_nonclosed_pair(
     None
 }
 
+// The fixed-size 3x3 crystallographic matrix helpers below (integer
+// multiplication, determinant/inverse/cofactor, matrix-vector products and
+// fractional application) are exact exceptions to the tenferro
+// linear-algebra rule: routing these tiny coordinate operations through tensor
+// machinery would add overhead and lose exact integer arithmetic.
 fn mat_mul_integer(a: [[i32; 3]; 3], b: [[i32; 3]; 3]) -> [[i32; 3]; 3] {
     let mut out = [[0_i32; 3]; 3];
     for (row, out_row) in out.iter_mut().enumerate() {
