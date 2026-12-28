@@ -123,7 +123,7 @@ pub trait BlockOperator<T> {
     /// Writes H psi and S psi for a block. `s` is None when S = 1 for all species.
     /// The k points and spins are those of `psi.slots`; the outputs must have the same slots.
     fn apply(&mut self, psi: &WaveBlock<T>, h: &mut WaveBlock<T>, s: Option<&mut WaveBlock<T>>) -> Result<()>;
-    /// Diagonals of H and S for the slots of `slots`, [G_max, spinor, slot], on the device of the block.
+    /// Diagonals of H and S for the preconditioner (at Γ with real wavefunctions one common value for cosine and sine) for the slots of `slots`, [G_max, spinor, slot], on the device of the block.
     /// Written into buffers of the caller; needed again only when the slots or the potential change.
     fn diagonals(&self, slots: &[KsId], h: &mut Tensor<T>, s: Option<&mut Tensor<T>>) -> Result<()>;
 }
@@ -174,7 +174,7 @@ the kernels. Therefore functions are ported and the structure is not.
 | `onsite` | `potential/paw_potential.cpp` | Coulomb part by precomputed tensors; XC batched over atoms |
 | `scf-tools` | `mixer` (stabilized Anderson) | a trait for the vector space; no fields inside |
 | `planewave::forces` | `geometry` | one function per term |
-| `tenro` (relaxation) | `vcsqnm` | check its own notice first |
+| `tenro` (relaxation) | `vcsqnm` | check its own notice first; the gradient of the atomic coordinates is wrong under shear (see the book, forces and stress) and is replaced |
 
 `lebedev_grids.hpp` is third-party code distributed through CCL, whose header asks for a citation and states no licence. It is not ported. The Gaunt routine in `core/sht/sht.hpp` calls the GNU Scientific Library (GPL); the coefficients are computed from the
 published formula or by quadrature, and GSL is linked only to the reference build of SIRIUS. Lebedev rules are generated from published
