@@ -181,7 +181,7 @@ published formula or by quadrature, and GSL is linked only to the reference buil
 orbit parameters; `sphaira-grid` (MIT/Apache-2.0) has such an implementation. Before porting any file, check that its own header does not name another origin.
 
 Some comments in SIRIUS refer to the code of QE (GPL). Such parts are written new from published formulas, without using the SIRIUS text. Known at commit 035af6f: the Methfessel–Paxton entropy in
-`dft/smearing.cpp` (names `w1gauss.f90`), the spin–orbit case in `hamiltonian/non_local_operator.cpp`, the preconditioner in `multi_cg/multi_cg.hpp`. Before a file is ported, it is searched for such comments.
+`dft/smearing.cpp` (names `w1gauss.f90`), the spin–orbit case in `hamiltonian/non_local_operator.cpp`, the preconditioner in `multi_cg/multi_cg.hpp`, the local-potential (V_loc) integral in `radial_integrals.cpp` (line 278), whose comment names QE as its origin. Before a file is ported, it is searched for such comments.
 
 The first port also adds the complete licence text of its source to the package of the crate and to the released binaries (BSD-3 condition 2).
 
