@@ -747,7 +747,7 @@ fn same_point(a: Vector3, b: Vector3) -> bool {
 }
 
 fn circular_diff(a: f64, b: f64) -> f64 {
-    let diff = (a - b).abs();
+    let diff = (a - b).rem_euclid(1.0);
     diff.min(1.0 - diff)
 }
 
@@ -759,31 +759,58 @@ fn ordered_sum(points: &[WeightedKPoint]) -> f64 {
     sum
 }
 
-fn find_duplicate(points: &[WeightedKPoint]) -> Option<(usize, usize)> {
-    const CELL: f64 = 4.0 * COORD_TOL;
-    let n_cells = (1.0 / CELL).ceil() as i64;
-    let mut buckets: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
-    for (index, point) in points.iter().enumerate() {
-        let cell = [
-            (point.frac[0] / CELL).floor() as i64,
-            (point.frac[1] / CELL).floor() as i64,
-            (point.frac[2] / CELL).floor() as i64,
+pub(crate) struct PointLookup<'a> {
+    points: &'a [WeightedKPoint],
+    buckets: HashMap<[i64; 3], Vec<usize>>,
+    cells: i64,
+}
+
+impl<'a> PointLookup<'a> {
+    pub(crate) fn new(points: &'a [WeightedKPoint]) -> Self {
+        const CELL: f64 = 4.0 * COORD_TOL;
+        let cells = (1.0 / CELL).ceil() as i64;
+        let mut buckets: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        for (index, point) in points.iter().enumerate() {
+            let key = [
+                ((point.frac[0] / CELL).floor() as i64).rem_euclid(cells),
+                ((point.frac[1] / CELL).floor() as i64).rem_euclid(cells),
+                ((point.frac[2] / CELL).floor() as i64).rem_euclid(cells),
+            ];
+            buckets.entry(key).or_default().push(index);
+        }
+        Self {
+            points,
+            buckets,
+            cells,
+        }
+    }
+
+    pub(crate) fn find(&self, frac: Vector3) -> Option<usize> {
+        self.find_with(frac, None)
+    }
+
+    fn find_with(&self, frac: Vector3, skip: Option<usize>) -> Option<usize> {
+        const CELL: f64 = 4.0 * COORD_TOL;
+        let key = [
+            (frac[0] / CELL).floor() as i64,
+            (frac[1] / CELL).floor() as i64,
+            (frac[2] / CELL).floor() as i64,
         ];
         let mut earliest: Option<usize> = None;
         for dx in -1_i64..=1 {
             for dy in -1_i64..=1 {
                 for dz in -1_i64..=1 {
                     let neighbor = [
-                        (cell[0] + dx).rem_euclid(n_cells),
-                        (cell[1] + dy).rem_euclid(n_cells),
-                        (cell[2] + dz).rem_euclid(n_cells),
+                        (key[0] + dx).rem_euclid(self.cells),
+                        (key[1] + dy).rem_euclid(self.cells),
+                        (key[2] + dz).rem_euclid(self.cells),
                     ];
-                    if let Some(bucket) = buckets.get(&neighbor) {
-                        for &other in bucket {
-                            if same_point(points[other].frac, point.frac) {
+                    if let Some(bucket) = self.buckets.get(&neighbor) {
+                        for &index in bucket {
+                            if Some(index) != skip && same_point(self.points[index].frac, frac) {
                                 earliest = Some(match earliest {
-                                    Some(current) => current.min(other),
-                                    None => other,
+                                    Some(current) => current.min(index),
+                                    None => index,
                                 });
                             }
                         }
@@ -791,17 +818,18 @@ fn find_duplicate(points: &[WeightedKPoint]) -> Option<(usize, usize)> {
                 }
             }
         }
-        if let Some(first) = earliest {
+        earliest
+    }
+}
+
+fn find_duplicate(points: &[WeightedKPoint]) -> Option<(usize, usize)> {
+    let lookup = PointLookup::new(points);
+    for (index, point) in points.iter().enumerate() {
+        if let Some(first) = lookup.find_with(point.frac, Some(index))
+            && first < index
+        {
             return Some((first, index));
         }
-        buckets
-            .entry([
-                cell[0].rem_euclid(n_cells),
-                cell[1].rem_euclid(n_cells),
-                cell[2].rem_euclid(n_cells),
-            ])
-            .or_default()
-            .push(index);
     }
     None
 }

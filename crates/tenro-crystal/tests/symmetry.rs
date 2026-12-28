@@ -540,11 +540,12 @@ fn combined_time_reversal_and_rotation_can_preserve_a_shifted_mesh() {
     let mesh = UniformMesh::new([4, 4, 4], [0.25, 0.75, 0.0]).unwrap();
     let inversion = tenro_crystal::ReciprocalRotation::new([[-1, 0, 0], [0, -1, 0], [0, 0, -1]]);
     assert!(!rotation_maps_mesh(&inversion, &mesh));
-    let filtered = symmetry.filter_for_uniform_mesh(&mesh);
+    let filtered = symmetry.filter_for_uniform_mesh(&mesh).unwrap();
     let filtered_rotations = filtered.reciprocal_rotations();
     for operation in filtered.operations() {
-        assert!(filtered_rotations.contains(&operation.reciprocal_rotation()));
-        assert!(rotation_maps_mesh(&operation.reciprocal_rotation(), &mesh));
+        let effective = operation.effective_reciprocal_rotation();
+        assert!(filtered_rotations.contains(&effective));
+        assert!(rotation_maps_mesh(&effective, &mesh));
     }
     let mut found_combined = false;
     for operation in symmetry.operations() {
@@ -554,6 +555,11 @@ fn combined_time_reversal_and_rotation_can_preserve_a_shifted_mesh() {
             found_combined = true;
             assert!(!filtered_rotations.contains(&rotation));
             assert!(filtered_rotations.contains(&negated));
+            assert!(filtered.operations().iter().any(|accepted| {
+                accepted.time_reversal()
+                    && accepted.reciprocal_rotation() == rotation
+                    && accepted.effective_reciprocal_rotation() == negated
+            }));
         }
     }
     assert!(
@@ -588,6 +594,129 @@ fn nonclosed_magnetic_tolerance_selection_is_rejected() {
 }
 
 #[test]
+fn nonclosed_mesh_filter_is_rejected() {
+    let cell = simple_cubic();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let mesh = UniformMesh::new([4, 4, 4], [0.0, 3e-9, 6e-9]).unwrap();
+    assert!(matches!(
+        symmetry.filter_for_uniform_mesh(&mesh),
+        Err(SymmetryError::NotClosed { .. })
+    ));
+    assert!(matches!(
+        symmetry.reduce_uniform_mesh(&mesh),
+        Err(SymmetryError::NotClosed { .. })
+    ));
+}
+
+#[test]
+fn incomplete_expansion_under_weaker_group_is_rejected() {
+    let cell = zincblende();
+    let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
+    let options = SymmetryOptions::new(1e-5);
+    let nonmagnetic = Symmetry::new(&cell, &options).unwrap();
+    let representatives = nonmagnetic.reduce_uniform_mesh(&mesh).unwrap();
+
+    let mut magnetic_options = options;
+    magnetic_options.magnetic_moments = Some(vec![1.0, 1.0]);
+    let magnetic = Symmetry::new(&cell, &magnetic_options).unwrap();
+    assert!(!magnetic.time_reversal());
+    assert!(matches!(
+        magnetic.expand_representatives(&representatives),
+        Err(SymmetryError::IncompleteExpansion { .. })
+    ));
+}
+
+#[test]
+fn full_mesh_filter_checks_supplied_weights() {
+    let cell = simple_cubic();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let points = [
+        [0.0, 0.0, 0.0],
+        [0.25, 0.0, 0.0],
+        [0.5, 0.0, 0.0],
+        [0.75, 0.0, 0.0],
+    ];
+    let inversion = tenro_crystal::ReciprocalRotation::new([[-1, 0, 0], [0, -1, 0], [0, 0, -1]]);
+
+    let equal = FullMesh::from_explicit(&points, &[0.25; 4]).unwrap();
+    assert!(equal.uniform_mesh().is_some());
+    assert!(
+        symmetry
+            .filter_for_full_mesh(&equal)
+            .unwrap()
+            .reciprocal_rotations()
+            .contains(&inversion)
+    );
+
+    let unequal_weights = [0.25, 0.25 + 0.75e-9, 0.25, 0.25 - 0.75e-9];
+    let unequal = FullMesh::from_explicit(&points, &unequal_weights).unwrap();
+    assert!(unequal.uniform_mesh().is_some());
+    assert!(
+        !symmetry
+            .filter_for_full_mesh(&unequal)
+            .unwrap()
+            .reciprocal_rotations()
+            .contains(&inversion)
+    );
+    let KList::Representatives(reduced) =
+        symmetry.reduce_k_list(&KList::FullMesh(unequal)).unwrap()
+    else {
+        panic!("expected representatives");
+    };
+    assert_eq!(reduced.len(), 4);
+    assert_close(reduced.weight_sum(), 1.0, WEIGHT_TOL);
+}
+
+#[test]
+fn inverse_atom_map_holds_with_nonzero_translations() {
+    let cell = Cell::new(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        vec![
+            Atom::new([0.0, 0.0, 0.0], 0).unwrap(),
+            Atom::new([0.25, 0.25, 0.25], 0).unwrap(),
+        ],
+    )
+    .unwrap();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let mut found_nonzero = false;
+    for operation in symmetry.operations() {
+        if operation
+            .translation()
+            .iter()
+            .any(|&value| circular_diff(value, 0.0) > 1e-8)
+        {
+            found_nonzero = true;
+        }
+        let inverse_rotation = transpose_int(operation.reciprocal_rotation_matrix());
+        let inverse_translation =
+            apply_int(inverse_rotation, operation.translation()).map(|value| -value);
+        for atom in 0..cell.atoms().len() {
+            let image = operation.atom_map()[atom];
+            assert_eq!(operation.inverse_atom_map()[image], atom);
+            let rotated_shift = mat_vec_int(inverse_rotation, operation.atom_shifts()[atom]);
+            assert_eq!(
+                operation.inverse_atom_shifts()[image],
+                [-rotated_shift[0], -rotated_shift[1], -rotated_shift[2]]
+            );
+            let rotated = apply_int(inverse_rotation, cell.atoms()[atom].position);
+            let transformed = [
+                rotated[0] + inverse_translation[0],
+                rotated[1] + inverse_translation[1],
+                rotated[2] + inverse_translation[2],
+            ];
+            let shift = operation.inverse_atom_shifts()[atom];
+            let target = [
+                cell.atoms()[image].position[0] + f64::from(shift[0]),
+                cell.atoms()[image].position[1] + f64::from(shift[1]),
+                cell.atoms()[image].position[2] + f64::from(shift[2]),
+            ];
+            assert_vec_close(transformed, target, 1e-10);
+        }
+    }
+    assert!(found_nonzero);
+}
+
+#[test]
 fn reduced_mesh_matches_full_mesh_for_cubic_4x6x4_and_shifted() {
     let cell = simple_cubic();
     let options = SymmetryOptions::new(1e-5);
@@ -604,10 +733,10 @@ fn reduced_mesh_matches_full_mesh_for_cubic_4x6x4_and_shifted() {
     }
 
     let mesh_464 = UniformMesh::new([4, 6, 4], [0.0; 3]).unwrap();
-    let filtered_464 = symmetry.filter_for_uniform_mesh(&mesh_464);
+    let filtered_464 = symmetry.filter_for_uniform_mesh(&mesh_464).unwrap();
     assert!(filtered_464.len() < symmetry.len());
     let mesh_shifted = UniformMesh::new([4, 4, 4], [0.5, 0.0, 0.0]).unwrap();
-    let filtered_shifted = symmetry.filter_for_uniform_mesh(&mesh_shifted);
+    let filtered_shifted = symmetry.filter_for_uniform_mesh(&mesh_shifted).unwrap();
     assert!(filtered_shifted.len() < symmetry.len());
 
     for (mesh, filtered) in [(mesh_464, filtered_464), (mesh_shifted, filtered_shifted)] {
@@ -634,6 +763,7 @@ fn reduced_mesh_matches_full_mesh_for_cubic_4x6x4_and_shifted() {
         assert_eq!(
             filtered
                 .filter_for_full_mesh(&FullMesh::uniform(mesh.clone()))
+                .unwrap()
                 .len(),
             filtered.len()
         );
@@ -656,7 +786,7 @@ fn reduced_mesh_works_for_shifted_464_meshes() {
     for shift in [[0.5, 0.5, 0.5], [0.5, 0.0, 0.5]] {
         let mesh = UniformMesh::new([4, 6, 4], shift).unwrap();
         assert_reduced_sum_matches_full(&mesh, &symmetry);
-        let filtered = symmetry.filter_for_uniform_mesh(&mesh);
+        let filtered = symmetry.filter_for_uniform_mesh(&mesh).unwrap();
         let representatives = symmetry.reduce_uniform_mesh(&mesh).unwrap();
         let expanded = representatives
             .expand(&filtered.reciprocal_rotations())
