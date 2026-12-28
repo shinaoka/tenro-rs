@@ -95,7 +95,7 @@ impl CellImages {
                 actual: degeneracies.len(),
             });
         }
-        if degeneracies.iter().any(|&value| value == 0) {
+        if degeneracies.contains(&0) {
             return Err(WannierError::InvalidInput {
                 context: "cell image degeneracy must be positive",
             });

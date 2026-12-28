@@ -49,10 +49,10 @@ fn random_unitary(rng: &mut Lcg, order: usize, engine: &mut CpuEngine) -> Comple
 fn rotated_diagonal(energies: &[f64], u: &ComplexMatrix) -> ComplexMatrix {
     let n_w = u.ncols();
     let mut h = ComplexMatrix::zeros(n_w, n_w);
-    for band in 0..u.nrows() {
+    for (band, &energy) in energies.iter().enumerate().take(u.nrows()) {
         for row in 0..n_w {
             for col in 0..n_w {
-                *h.get_mut(row, col) += u.get(band, row).conj() * energies[band] * u.get(band, col);
+                *h.get_mut(row, col) += u.get(band, row).conj() * energy * u.get(band, col);
             }
         }
     }
@@ -173,7 +173,9 @@ fn from_gauge_reproduces_hamiltonian_on_gamma_and_shifted_meshes() {
 #[test]
 fn hr_dat_round_trip_reproduces_hamiltonian_on_half_shifted_mesh() {
     let lattice = cubic_lattice(2.0);
-    let mesh = UniformMesh::new([2, 2, 2], [0.5, 0.0, 0.0]).unwrap();
+    // 4x4x4 has interior images and tied boundary images at |R_i| = 2, so the
+    // hopping crosses the supercell boundary on a shifted mesh.
+    let mesh = UniformMesh::new([4, 4, 4], [0.5, 0.0, 0.0]).unwrap();
     let (eigenvalues, gauge, expected) = sample_gauge(&mesh, 2, 0x9e37_79b9_u64);
     let original =
         WannierHamiltonian::from_gauge(lattice, &mesh, &eigenvalues, &gauge, &fast_images())
@@ -308,6 +310,49 @@ fn velocities_match_finite_difference_of_interpolated_bands() {
                 velocities[band][alpha]
             );
         }
+    }
+}
+
+#[test]
+fn rectangular_gauge_interpolates_u_dagger_eps_u() {
+    let lattice = cubic_lattice(2.0);
+    let mesh = UniformMesh::new([2, 2, 2], [0.5, 0.5, 0.0]).unwrap();
+    let num_bands = 3;
+    let num_wann = 2;
+    let n_k = mesh.len();
+    let mut rng = Lcg(0x5151_aaaa_u64);
+    let gauge: Vec<ComplexMatrix> = (0..n_k)
+        .map(|_| {
+            let data: Vec<Complex64> = (0..num_bands * num_wann)
+                .map(|_| complex(rng.next_f64(), rng.next_f64()))
+                .collect();
+            ComplexMatrix::from_col_major(num_bands, num_wann, data).unwrap()
+        })
+        .collect();
+    let mut eigenvalues = Vec::with_capacity(n_k * num_bands);
+    for k_index in 0..n_k {
+        for band in 0..num_bands {
+            eigenvalues.push(-1.0 + band as f64 + 0.1 * k_index as f64);
+        }
+    }
+    let hamiltonian =
+        WannierHamiltonian::from_gauge(lattice, &mesh, &eigenvalues, &gauge, &fast_images())
+            .unwrap();
+    let mut out = ComplexMatrix::zeros(num_wann, num_wann);
+    for (k_index, k) in mesh.points().enumerate() {
+        let energies = &eigenvalues[k_index * num_bands..(k_index + 1) * num_bands];
+        let mut expected = ComplexMatrix::zeros(num_wann, num_wann);
+        for (band, &energy) in energies.iter().enumerate() {
+            for row in 0..num_wann {
+                for col in 0..num_wann {
+                    *expected.get_mut(row, col) += gauge[k_index].get(band, row).conj()
+                        * energy
+                        * gauge[k_index].get(band, col);
+                }
+            }
+        }
+        hamiltonian.hamiltonian_at(k, &mut out).unwrap();
+        assert!(max_matrix_difference(&out, &expected) < 1.0e-11);
     }
 }
 
