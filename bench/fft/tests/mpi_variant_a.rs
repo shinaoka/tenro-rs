@@ -3,8 +3,8 @@
 use num_complex::Complex64;
 use tenro_bench_fft::{
     Comm, FftBackendKind, GDistributedLayout, GSphere, MpiComm, SkipMode, ThreadingMode,
-    VariantAConfig, VariantAPlan, WaveBlockG, reference::apply_v_loc_dense, synthetic_coeff,
-    synthetic_potential,
+    VariantAConfig, VariantAPlan, WaveBlockG, WavefunctionMode, reference::apply_v_loc_dense,
+    synthetic_coeff, synthetic_potential,
 };
 
 fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex64> {
@@ -47,6 +47,7 @@ fn mpi_variant_a_matches_dense_reference() {
                     n_threads: 2,
                     batch_size: 2,
                     backend: FftBackendKind::RustFft,
+                    mode: WavefunctionMode::Full,
                 };
                 let mut plan =
                     VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();

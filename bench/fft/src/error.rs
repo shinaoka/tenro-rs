@@ -56,6 +56,15 @@ pub enum FftBenchError {
     #[error("rank count must be at least 1, got {0}")]
     InvalidRankCount(usize),
 
+    /// The communicator has more ranks than there are planes along axis 0.
+    #[error("rank count {nranks} exceeds the number of axis-0 planes {planes}")]
+    PlaneCountExceeded {
+        /// Number of ranks.
+        nranks: usize,
+        /// Number of planes along axis 0.
+        planes: usize,
+    },
+
     /// Rank index is out of range for the communicator size.
     #[error("rank {rank} is out of range for {nranks} ranks")]
     InvalidRank {
@@ -113,6 +122,10 @@ pub enum FftBenchError {
     /// MPI collective or count-conversion error.
     #[error("MPI error: {0}")]
     Mpi(String),
+
+    /// `pencil-rs` plan, array, or distributed-FFT error.
+    #[error("pencil-rs error: {0}")]
+    Pencil(String),
 
     /// Command-line argument parsing error.
     #[error("CLI error: {0}")]
