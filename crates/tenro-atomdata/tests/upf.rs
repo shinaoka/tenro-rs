@@ -53,18 +53,21 @@ fn map_section_numbers(text: &str, tag: &str, map: impl Fn(usize, f64) -> f64) -
 fn assert_local_tail_warning(
     name: &str,
     warnings: &[UpfWarning],
+    expected_file: &str,
     expected_delta: f64,
     expected_radius: f64,
 ) {
     let mut found = 0;
     for warning in warnings {
         if let UpfWarning::LocalPotentialTail {
+            file,
             residual_ry_bohr,
             radius_bohr,
             ..
         } = warning
         {
             found += 1;
+            assert_eq!(file, expected_file, "{name}: tail warning file");
             assert!(
                 (*residual_ry_bohr - expected_delta).abs() <= expected_delta * 1e-3 + 1e-12,
                 "{name}: tail residual {residual_ry_bohr:e} != {expected_delta:e}"
@@ -836,7 +839,35 @@ fn warns_on_real_polynomial_ultrasoft_files_at_the_local_tail() {
         let (species, warnings) =
             from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(species.kind, DatasetKind::Ultrasoft, "{name}");
-        assert_local_tail_warning(name, &warnings, expected_delta, expected_r);
+        assert_eq!(species.xc, XcLabel::Pbe, "{name}");
+        assert!(
+            matches!(species.augmentation, Some(Augmentation::Pairwise { .. })),
+            "{name}"
+        );
+        assert_local_tail_warning(name, &warnings, name, expected_delta, expected_r);
+        if element == "Fe" {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| matches!(warning, UpfWarning::ValenceChargeMismatch { .. })),
+                "{name}: expected a valence-charge warning, got {warnings:?}"
+            );
+            assert!(
+                warnings.iter().all(|warning| matches!(
+                    warning,
+                    UpfWarning::ValenceChargeMismatch { .. }
+                        | UpfWarning::LocalPotentialTail { .. }
+                )),
+                "{name}: unexpected warning {warnings:?}"
+            );
+        } else {
+            assert!(
+                warnings
+                    .iter()
+                    .all(|warning| matches!(warning, UpfWarning::LocalPotentialTail { .. })),
+                "{name}: unexpected warning {warnings:?}"
+            );
+        }
         let checked = species
             .grid
             .r()
@@ -986,7 +1017,7 @@ fn reads_all_first_set_reference_files_with_the_expected_tail_band() {
             "{name}: tail residual {residual:e} != {expected_delta:e}"
         );
         if expected_delta > 1e-6 {
-            assert_local_tail_warning(name, &warnings, expected_delta, expected_r);
+            assert_local_tail_warning(name, &warnings, name, expected_delta, expected_r);
         } else {
             assert_no_local_tail_warning(name, &warnings);
         }
@@ -1027,7 +1058,23 @@ fn warns_on_real_relativistic_ultrasoft_file_at_the_local_tail() {
     };
     let (species, warnings) = from_file_with_warnings(&path).expect("read Pt ultrasoft file");
     assert_eq!(species.kind, DatasetKind::Ultrasoft);
-    assert_local_tail_warning("Pt", &warnings, 7.127e-6, 8.011);
+    assert_eq!(species.projectors.len(), 10);
+    assert!(species.projectors.iter().all(|channel| channel.j.is_some()));
+    assert_eq!(species.atomic.orbitals.len(), 5);
+    assert_eq!(species.xc, XcLabel::Pbe);
+    assert_local_tail_warning(
+        "Pt",
+        &warnings,
+        "Pt.rel-pbe-n-rrkjus_psl.1.0.0.UPF",
+        7.127e-6,
+        8.011,
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| matches!(warning, UpfWarning::LocalPotentialTail { .. })),
+        "unexpected warning {warnings:?}"
+    );
     let checked = species
         .grid
         .r()
@@ -1263,7 +1310,13 @@ fn tail_check_uses_the_first_point_at_or_above_eight_bohr_and_the_three_bands() 
     let warned_low = 1e-6 * (1.0 + 1e-3);
     let (_, warnings) =
         from_str_with_warnings(&with_delta(warned_low)).expect("warning band just above 1e-6");
-    assert_local_tail_warning("just above 1e-6", &warnings, warned_low, r[at_eight]);
+    assert_local_tail_warning(
+        "just above 1e-6",
+        &warnings,
+        "<memory>",
+        warned_low,
+        r[at_eight],
+    );
     let warning = warnings
         .iter()
         .find(|warning| matches!(warning, UpfWarning::LocalPotentialTail { .. }))
@@ -1272,11 +1325,21 @@ fn tail_check_uses_the_first_point_at_or_above_eight_bohr_and_the_three_bands() 
         warning.to_string().contains(&format!("{warned_low:.3e}")),
         "warning does not include delta: {warning}"
     );
+    assert!(
+        warning.to_string().contains("<memory>"),
+        "warning does not include the file: {warning}"
+    );
 
     let warned_high = 1e-3 * (1.0 - 1e-3);
     let (_, warnings) =
         from_str_with_warnings(&with_delta(warned_high)).expect("warning band just below 1e-3");
-    assert_local_tail_warning("just below 1e-3", &warnings, warned_high, r[at_eight]);
+    assert_local_tail_warning(
+        "just below 1e-3",
+        &warnings,
+        "<memory>",
+        warned_high,
+        r[at_eight],
+    );
 
     let rejected = 1e-3 * (1.0 + 1e-3);
     let error = from_str(&with_delta(rejected)).unwrap_err();
@@ -1305,7 +1368,13 @@ fn tail_check_uses_the_first_point_at_or_above_eight_bohr_and_the_three_bands() 
         }
     });
     let (_, warnings) = from_str_with_warnings(&text).expect("first >= 8 bohr wins");
-    assert_local_tail_warning("first >= 8 bohr wins", &warnings, 5e-4, r[at_eight]);
+    assert_local_tail_warning(
+        "first >= 8 bohr wins",
+        &warnings,
+        "<memory>",
+        5e-4,
+        r[at_eight],
+    );
 }
 
 #[test]
@@ -1333,7 +1402,13 @@ fn tail_check_uses_the_last_point_of_a_shorter_grid() {
         }
     });
     let (_, warnings) = from_str_with_warnings(&text).expect("short grid warning");
-    assert_local_tail_warning("short grid warning", &warnings, warning_delta, r[last]);
+    assert_local_tail_warning(
+        "short grid warning",
+        &warnings,
+        "<memory>",
+        warning_delta,
+        r[last],
+    );
 
     let error_delta = 2e-3;
     let text = map_section_numbers(&base, "PP_LOCAL", |index, value| {

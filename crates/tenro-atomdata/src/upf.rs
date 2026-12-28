@@ -58,6 +58,8 @@ pub enum UpfWarning {
     /// last point of a shorter grid). The file is still read; a residual
     /// above `1e-3` is an error.
     LocalPotentialTail {
+        /// Name of the file the dataset was read from (`<memory>` for strings).
+        file: String,
         /// Element symbol from `PP_HEADER`.
         element: String,
         /// `delta = |r V_loc + 2 Z_v|` in Ry*bohr.
@@ -96,12 +98,13 @@ impl fmt::Display for UpfWarning {
                 "{element}: PP_NLCC is nonzero but core_correction is false; ignoring PP_NLCC"
             ),
             Self::LocalPotentialTail {
+                file,
                 element,
                 residual_ry_bohr,
                 radius_bohr,
             } => write!(
                 formatter,
-                "{element}: local potential tail residual |r V_loc + 2 Z_v| = {residual_ry_bohr:.3e} Ry*bohr at r = {radius_bohr:.3} bohr exceeds 1e-6"
+                "{file}: {element}: local potential tail residual |r V_loc + 2 Z_v| = {residual_ry_bohr:.3e} Ry*bohr at r = {radius_bohr:.3} bohr exceeds 1e-6"
             ),
             Self::ValenceChargeMismatch {
                 element,
@@ -1554,6 +1557,7 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     }
     if tail_magnitude > 1e-6 {
         warnings.push(UpfWarning::LocalPotentialTail {
+            file: name.to_owned(),
             element: element.clone(),
             residual_ry_bohr: tail_magnitude,
             radius_bohr: grid.r()[tail_index],
