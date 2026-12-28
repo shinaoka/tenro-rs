@@ -1,0 +1,18 @@
+[package]
+name = "tenro-onsite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "On-site energies, derivatives, and precomputed tensors for PAW species."
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+tenro-atomdata = { path = "../tenro-atomdata" }
+
+[lints]
+workspace = true

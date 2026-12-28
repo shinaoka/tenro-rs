@@ -1,0 +1,11 @@
+[package]
+name = "tenro-crystal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cell, k mesh, symmetry, Ewald energy, forces, and stress."
+
+[lints]
+workspace = true

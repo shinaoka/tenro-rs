@@ -1,0 +1,20 @@
+[package]
+name = "tenro-planewave"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Everything that touches the plane-wave layout."
+
+[features]
+default = []
+mpi = []
+cuda = []
+
+[dependencies]
+tenro-atomdata = { path = "../tenro-atomdata" }
+tenro-crystal = { path = "../tenro-crystal" }
+
+[lints]
+workspace = true
