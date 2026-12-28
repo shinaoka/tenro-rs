@@ -163,6 +163,7 @@ impl SymmetryOperation {
 pub struct Symmetry {
     operations: Vec<SymmetryOperation>,
     time_reversal: bool,
+    reciprocal_rotations: Vec<ReciprocalRotation>,
 }
 
 impl Symmetry {
@@ -316,9 +317,16 @@ impl Symmetry {
                 .all(|moment| moment.abs() <= options.magnetic_tolerance);
         }
 
+        let closure_tolerance = translation_tolerance(cell, options.symprec);
+        if let Some((left, right)) = first_nonclosed_pair(&operations, closure_tolerance) {
+            return Err(SymmetryError::NotClosed { left, right });
+        }
+        let reciprocal_rotations = completed_reciprocal_rotations(&operations, time_reversal);
+
         Ok(Self {
             operations,
             time_reversal,
+            reciprocal_rotations,
         })
     }
 
@@ -345,45 +353,69 @@ impl Symmetry {
     /// Returns the subgroup of operations whose reciprocal rotation maps the
     /// shifted uniform k mesh onto itself, with time reversal retained only
     /// if it also maps the mesh onto itself.
+    ///
+    /// When time reversal is a symmetry, the completed candidates `Q` and
+    /// `-Q` are tested individually against the mesh; an operation whose
+    /// combined time-reversed rotation maps the mesh is kept even if `Q`
+    /// alone and pure time reversal alone do not.
     pub fn filter_for_uniform_mesh(&self, mesh: &UniformMesh) -> Self {
-        let operations = self
-            .operations
+        let reciprocal_rotations: Vec<ReciprocalRotation> = self
+            .reciprocal_rotations
             .iter()
-            .filter(|operation| {
-                reciprocal_rotation_maps_uniform_mesh(operation.reciprocal_rotation, mesh)
-            })
-            .cloned()
+            .copied()
+            .filter(|rotation| reciprocal_rotation_maps_uniform_mesh(rotation.matrix(), mesh))
             .collect();
-        let time_reversal =
-            self.time_reversal && reciprocal_rotation_maps_uniform_mesh(INVERSION, mesh);
-        Self {
-            operations,
-            time_reversal,
-        }
-    }
-
-    /// Returns the subgroup of operations whose reciprocal rotation maps the
-    /// weighted full k mesh onto itself with its weights.
-    pub fn filter_for_full_mesh(&self, full: &FullMesh) -> Self {
-        let lookup = PointLookup::new(full.points());
         let operations = self
             .operations
             .iter()
             .filter(|operation| {
-                rotation_preserves_weighted_mesh(
-                    operation.reciprocal_rotation,
-                    full.points(),
-                    &lookup,
-                )
-                .is_ok()
+                let rotation = operation.reciprocal_rotation();
+                let negated = ReciprocalRotation::new(negate_matrix(rotation.matrix()));
+                reciprocal_rotations.contains(&rotation)
+                    || (self.time_reversal && reciprocal_rotations.contains(&negated))
             })
             .cloned()
             .collect();
         let time_reversal = self.time_reversal
-            && rotation_preserves_weighted_mesh(INVERSION, full.points(), &lookup).is_ok();
+            && reciprocal_rotations.contains(&ReciprocalRotation::new(INVERSION));
         Self {
             operations,
             time_reversal,
+            reciprocal_rotations,
+        }
+    }
+
+    /// Returns the subgroup of operations whose reciprocal rotation maps the
+    /// weighted full k mesh onto itself with its weights. Combined
+    /// time-reversed candidates are tested individually, as in
+    /// [`Symmetry::filter_for_uniform_mesh`].
+    pub fn filter_for_full_mesh(&self, full: &FullMesh) -> Self {
+        let lookup = PointLookup::new(full.points());
+        let reciprocal_rotations: Vec<ReciprocalRotation> = self
+            .reciprocal_rotations
+            .iter()
+            .copied()
+            .filter(|rotation| {
+                rotation_preserves_weighted_mesh(rotation.matrix(), full.points(), &lookup).is_ok()
+            })
+            .collect();
+        let operations = self
+            .operations
+            .iter()
+            .filter(|operation| {
+                let rotation = operation.reciprocal_rotation();
+                let negated = ReciprocalRotation::new(negate_matrix(rotation.matrix()));
+                reciprocal_rotations.contains(&rotation)
+                    || (self.time_reversal && reciprocal_rotations.contains(&negated))
+            })
+            .cloned()
+            .collect();
+        let time_reversal = self.time_reversal
+            && reciprocal_rotations.contains(&ReciprocalRotation::new(INVERSION));
+        Self {
+            operations,
+            time_reversal,
+            reciprocal_rotations,
         }
     }
 
@@ -406,19 +438,7 @@ impl Symmetry {
         mesh: &UniformMesh,
     ) -> Result<Representatives, SymmetryError> {
         let filtered = self.filter_for_uniform_mesh(mesh);
-        let mut rotations: Vec<ReciprocalRotation> = Vec::new();
-        for operation in &filtered.operations {
-            let rotation = operation.reciprocal_rotation();
-            if !rotations.contains(&rotation) {
-                rotations.push(rotation);
-            }
-        }
-        if filtered.time_reversal {
-            let inversion = ReciprocalRotation::new(INVERSION);
-            if !rotations.contains(&inversion) {
-                rotations.push(inversion);
-            }
-        }
+        let rotations = filtered.reciprocal_rotations;
 
         let points: Vec<Vector3> = mesh.points().collect();
         let count = points.len();
@@ -447,7 +467,9 @@ impl Symmetry {
             }
             representatives.push((points[start], orbit_size as f64 / count as f64));
         }
-        Representatives::new(representatives).map_err(SymmetryError::from)
+        let mut reduced = Representatives::new(representatives).map_err(SymmetryError::from)?;
+        reduced.set_source_mesh(mesh.clone());
+        Ok(reduced)
     }
 
     /// Expands star representatives under the group (and time reversal when
@@ -465,7 +487,10 @@ impl Symmetry {
         &self,
         representatives: &Representatives,
     ) -> Result<FullMesh, SymmetryError> {
-        let rotations = self.reciprocal_rotations();
+        let rotations = match representatives.source_mesh() {
+            Some(mesh) => self.filter_for_uniform_mesh(mesh).reciprocal_rotations,
+            None => self.reciprocal_rotations(),
+        };
         let expanded = representatives.expand(&rotations)?;
         let lookup = PointLookup::new(expanded.points());
         for rotation in &rotations {
@@ -504,23 +529,10 @@ impl Symmetry {
         }
     }
 
-    /// All distinct reciprocal rotations of the group, including inversion
-    /// for time reversal when allowed.
+    /// All distinct reciprocal rotations of the group. When time reversal is
+    /// a symmetry, this is the completed set `{Q} U {-Q}`.
     pub fn reciprocal_rotations(&self) -> Vec<ReciprocalRotation> {
-        let mut rotations: Vec<ReciprocalRotation> = Vec::new();
-        for operation in &self.operations {
-            let rotation = operation.reciprocal_rotation();
-            if !rotations.contains(&rotation) {
-                rotations.push(rotation);
-            }
-        }
-        if self.time_reversal {
-            let inversion = ReciprocalRotation::new(INVERSION);
-            if !rotations.contains(&inversion) {
-                rotations.push(inversion);
-            }
-        }
-        rotations
+        self.reciprocal_rotations.clone()
     }
 }
 
@@ -588,6 +600,13 @@ pub enum SymmetryError {
         operation: usize,
         /// Index of the atom whose image was not found.
         atom: usize,
+    },
+    /// The selected operations are not closed under composition.
+    NotClosed {
+        /// Index of the left factor.
+        left: usize,
+        /// Index of the right factor.
+        right: usize,
     },
     /// A reciprocal rotation could not be mapped back to the k mesh.
     KPointMappingFailed {
@@ -657,6 +676,10 @@ impl fmt::Display for SymmetryError {
                 f,
                 "symmetry operation {operation} does not map atom {atom} to an atom of the same species"
             ),
+            Self::NotClosed { left, right } => write!(
+                f,
+                "composition of symmetry operations {left} and {right} is not in the selected group"
+            ),
             Self::KPointMappingFailed { point } => {
                 write!(
                     f,
@@ -674,7 +697,15 @@ impl fmt::Display for SymmetryError {
     }
 }
 
-impl std::error::Error for SymmetryError {}
+impl std::error::Error for SymmetryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Moyo(error) => Some(error),
+            Self::KMesh(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<moyo::Error> for SymmetryError {
     fn from(error: moyo::Error) -> Self {
@@ -689,6 +720,94 @@ impl From<KMeshError> for SymmetryError {
 }
 
 const INVERSION: [[i32; 3]; 3] = [[-1, 0, 0], [0, -1, 0], [0, 0, -1]];
+
+fn negate_matrix(matrix: [[i32; 3]; 3]) -> [[i32; 3]; 3] {
+    matrix.map(|row| row.map(|value| -value))
+}
+
+fn completed_reciprocal_rotations(
+    operations: &[SymmetryOperation],
+    time_reversal: bool,
+) -> Vec<ReciprocalRotation> {
+    let mut rotations: Vec<ReciprocalRotation> = Vec::new();
+    for operation in operations {
+        let rotation = operation.reciprocal_rotation();
+        if !rotations.contains(&rotation) {
+            rotations.push(rotation);
+        }
+    }
+    if time_reversal {
+        let base = rotations.clone();
+        for rotation in base {
+            let negated = ReciprocalRotation::new(negate_matrix(rotation.matrix()));
+            if !rotations.contains(&negated) {
+                rotations.push(negated);
+            }
+        }
+    }
+    rotations
+}
+
+fn translation_tolerance(cell: &Cell, symprec: f64) -> f64 {
+    let max_reciprocal = cell
+        .reciprocal()
+        .iter()
+        .map(|row| (row[0] * row[0] + row[1] * row[1] + row[2] * row[2]).sqrt())
+        .fold(0.0_f64, f64::max);
+    (symprec * max_reciprocal / (2.0 * PI)).max(GRID_COORD_TOL)
+}
+
+fn first_nonclosed_pair(
+    operations: &[SymmetryOperation],
+    translation_tolerance: f64,
+) -> Option<(usize, usize)> {
+    let identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    let has_identity = operations.iter().any(|operation| {
+        operation.rotation == identity
+            && (0..3).all(|axis| {
+                circular_diff(operation.translation[axis], 0.0) <= translation_tolerance
+            })
+    });
+    if !has_identity {
+        return Some((0, 0));
+    }
+    for (left_index, left) in operations.iter().enumerate() {
+        for (right_index, right) in operations.iter().enumerate() {
+            let rotation = mat_mul_integer(left.rotation, right.rotation);
+            let rotated = apply_integer_to_fractional(left.rotation, right.translation);
+            let translation = [
+                wrap_fractional(rotated[0] + left.translation[0]),
+                wrap_fractional(rotated[1] + left.translation[1]),
+                wrap_fractional(rotated[2] + left.translation[2]),
+            ];
+            let found = operations.iter().any(|candidate| {
+                candidate.rotation == rotation
+                    && (0..3).all(|axis| {
+                        circular_diff(candidate.translation[axis], translation[axis])
+                            <= translation_tolerance
+                    })
+            });
+            if !found {
+                return Some((left_index, right_index));
+            }
+        }
+    }
+    None
+}
+
+fn mat_mul_integer(a: [[i32; 3]; 3], b: [[i32; 3]; 3]) -> [[i32; 3]; 3] {
+    let mut out = [[0_i32; 3]; 3];
+    for (row, out_row) in out.iter_mut().enumerate() {
+        for (col, value) in out_row.iter_mut().enumerate() {
+            let mut sum = 0_i64;
+            for k in 0..3 {
+                sum += i64::from(a[row][k]) * i64::from(b[k][col]);
+            }
+            *value = sum as i32;
+        }
+    }
+    out
+}
 
 fn build_moyo_cell(cell: &Cell) -> Result<MoyoCell, SymmetryError> {
     let lattice = MoyoLattice::from_basis(*cell.lattice());
@@ -776,6 +895,10 @@ fn apply_integer_to_fractional(matrix: [[i32; 3]; 3], frac: Vector3) -> Vector3 
     out
 }
 
+// Fixed-size 3x3 matrix bookkeeping for lattice and Cartesian rotations.
+// This hand-written 27-multiply-add contraction is an explicit exception to
+// the tenferro linear-algebra rule: routing these tiny matrices through tensor
+// machinery would add overhead to a non-kernel coordinate conversion.
 fn mat_mul(a: Matrix3, b: Matrix3) -> Matrix3 {
     let mut out = [[0.0; 3]; 3];
     for (row, out_row) in out.iter_mut().enumerate() {

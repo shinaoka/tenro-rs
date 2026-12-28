@@ -256,9 +256,21 @@ impl FullMesh {
 }
 
 /// Star representatives of a k mesh with the weights of their stars.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// A list produced by symmetry reduction remembers the uniform mesh it came
+/// from, so that it can be expanded and validated against the same mesh
+/// subgroup later. Two representative lists compare equal when their points
+/// and weights agree; the remembered source mesh is not part of equality.
+#[derive(Debug, Clone)]
 pub struct Representatives {
     points: Vec<WeightedKPoint>,
+    source_mesh: Option<UniformMesh>,
+}
+
+impl PartialEq for Representatives {
+    fn eq(&self, other: &Self) -> bool {
+        self.points == other.points
+    }
 }
 
 impl Representatives {
@@ -295,7 +307,22 @@ impl Representatives {
             .map(|(frac, weight)| WeightedKPoint { frac, weight })
             .collect();
         let points = validate_weighted(weighted)?;
-        Ok(Self { points })
+        Ok(Self {
+            points,
+            source_mesh: None,
+        })
+    }
+
+    /// Records the uniform mesh from which a reduced representative list was
+    /// produced.
+    pub(crate) fn set_source_mesh(&mut self, mesh: UniformMesh) {
+        self.source_mesh = Some(mesh);
+    }
+
+    /// Uniform mesh from which this list was reduced, if it was produced by
+    /// [`crate::Symmetry::reduce_uniform_mesh`].
+    pub fn source_mesh(&self) -> Option<&UniformMesh> {
+        self.source_mesh.as_ref()
     }
 
     /// Representatives with their star weights.

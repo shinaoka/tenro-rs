@@ -168,6 +168,26 @@ fn find_operation(symmetry: &Symmetry, rotation: [[i32; 3]; 3], translation: [f6
     })
 }
 
+fn rotation_maps_mesh(rotation: &tenro_crystal::ReciprocalRotation, mesh: &UniformMesh) -> bool {
+    let points: Vec<[f64; 3]> = mesh.points().collect();
+    for point in &points {
+        let image = rotation.apply(*point);
+        let found = points.iter().any(|candidate| {
+            (0..3).all(|axis| circular_diff(candidate[axis], image[axis]) <= 1e-9)
+        });
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn negate_rotation(
+    rotation: tenro_crystal::ReciprocalRotation,
+) -> tenro_crystal::ReciprocalRotation {
+    tenro_crystal::ReciprocalRotation::new(rotation.matrix().map(|row| row.map(|value| -value)))
+}
+
 fn assert_group_closed(symmetry: &Symmetry) {
     assert!(!symmetry.is_empty());
     let identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
@@ -452,6 +472,73 @@ fn magnetic_moments_disable_time_reversal_in_k_reduction() {
     assert!(magnetic_reps.len() > nonmagnetic_reps.len());
     assert_close(nonmagnetic_reps.weight_sum(), 1.0, WEIGHT_TOL);
     assert_close(magnetic_reps.weight_sum(), 1.0, WEIGHT_TOL);
+    assert_eq!(
+        nonmagnetic.reciprocal_rotations().len(),
+        2 * magnetic.reciprocal_rotations().len()
+    );
+
+    for (symmetry, representatives) in [
+        (&nonmagnetic, &nonmagnetic_reps),
+        (&magnetic, &magnetic_reps),
+    ] {
+        let expanded = symmetry.expand_representatives(representatives).unwrap();
+        assert_eq!(expanded.len(), mesh.len());
+        assert_close(expanded.weight_sum(), 1.0, WEIGHT_TOL);
+        for point in expanded.points() {
+            assert_close(point.weight, mesh.weight(), WEIGHT_TOL);
+        }
+    }
+}
+
+#[test]
+fn combined_time_reversal_and_rotation_can_preserve_a_shifted_mesh() {
+    let cell = zincblende();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    assert!(symmetry.time_reversal());
+    let mesh = UniformMesh::new([4, 4, 4], [0.25, 0.75, 0.0]).unwrap();
+    let inversion = tenro_crystal::ReciprocalRotation::new([[-1, 0, 0], [0, -1, 0], [0, 0, -1]]);
+    assert!(!rotation_maps_mesh(&inversion, &mesh));
+    let filtered = symmetry.filter_for_uniform_mesh(&mesh);
+    let filtered_rotations = filtered.reciprocal_rotations();
+    let mut found_combined = false;
+    for operation in symmetry.operations() {
+        let rotation = operation.reciprocal_rotation();
+        let negated = negate_rotation(rotation);
+        if !rotation_maps_mesh(&rotation, &mesh) && rotation_maps_mesh(&negated, &mesh) {
+            found_combined = true;
+            assert!(!filtered_rotations.contains(&rotation));
+            assert!(filtered_rotations.contains(&negated));
+        }
+    }
+    assert!(
+        found_combined,
+        "the zincblende shifted mesh must have a combined operation"
+    );
+    assert_reduced_sum_matches_full(&mesh, &symmetry);
+    let representatives = symmetry.reduce_uniform_mesh(&mesh).unwrap();
+    let expanded = filtered.expand_representatives(&representatives).unwrap();
+    assert_eq!(expanded.len(), mesh.len());
+}
+
+#[test]
+fn nonclosed_magnetic_tolerance_selection_is_rejected() {
+    let cell = Cell::new(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        vec![
+            Atom::new([0.25, 0.0, 0.0], 0).unwrap(),
+            Atom::new([0.0, 0.25, 0.0], 0).unwrap(),
+            Atom::new([0.0, 0.0, 0.25], 0).unwrap(),
+        ],
+    )
+    .unwrap();
+    let tolerance = 1.0e-4;
+    let mut options = SymmetryOptions::new(1e-5);
+    options.magnetic_moments = Some(vec![1.0, 1.0 + 0.75 * tolerance, 1.0 + 1.5 * tolerance]);
+    options.magnetic_tolerance = tolerance;
+    assert!(matches!(
+        Symmetry::new(&cell, &options),
+        Err(SymmetryError::NotClosed { .. })
+    ));
 }
 
 #[test]
@@ -579,6 +666,27 @@ fn k_list_kinds_are_preserved_by_reduction() {
 }
 
 #[test]
+fn reduce_k_list_round_trip_keeps_lower_symmetry_mesh_subgroup() {
+    let cell = simple_cubic();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    for shift in [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]] {
+        let mesh = UniformMesh::new([4, 6, 4], shift).unwrap();
+        let full = KList::FullMesh(FullMesh::uniform(mesh.clone()));
+        let reduced = symmetry.reduce_k_list(&full).unwrap();
+        let KList::Representatives(representatives) = &reduced else {
+            panic!("expected representatives");
+        };
+        let source = representatives.source_mesh().unwrap();
+        assert_eq!(source.dims(), [4, 6, 4]);
+        for axis in 0..3 {
+            assert_close(source.shift()[axis], mesh.shift()[axis], 1e-9);
+        }
+        let reduced_again = symmetry.reduce_k_list(&reduced).unwrap();
+        assert_eq!(reduced_again, reduced);
+    }
+}
+
+#[test]
 fn overlapping_representatives_and_ambiguous_lists_are_rejected() {
     let cell = simple_cubic();
     let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
@@ -633,4 +741,6 @@ fn symmetry_options_validate_inputs() {
         Symmetry::new(&cell, &options),
         Err(SymmetryError::NegativeMagneticTolerance { tolerance: -1.0 })
     );
+    let wrapped = SymmetryError::KMesh(KMeshError::EmptyList);
+    assert!(std::error::Error::source(&wrapped).is_some());
 }
