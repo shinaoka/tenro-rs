@@ -66,7 +66,7 @@ class DatasetsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(
             result.stdout,
-            r"^fetch-datasets: ok: 27 datasets, 45 calculations\n$",
+            r"^fetch-datasets: ok: 27 datasets, 64 calculations\n$",
         )
         self.assertEqual(result.stderr, "")
 
@@ -118,7 +118,34 @@ datasets = ["si-paw-pbe"]
         result = self.run_script("--check")
         self.assertEqual(result.returncode, 1)
         self.assertIn(
-            "fetch-datasets: dataset si-paw-pbe: has_qijl must match kind paw",
+            "fetch-datasets: dataset si-paw-pbe: augmented reference dataset must contain PP_QIJL",
+            result.stderr,
+        )
+
+    def test_required_calculation_cannot_be_dropped_or_remapped(self) -> None:
+        text = self.calculations.read_text(encoding="utf-8")
+        pattern = re.compile(r'\[\[calculation\]\]\nid = "t4\.3-srvo3"\n(?:.*\n)*?\n')
+        self.assertRegex(text, pattern)
+        self.calculations.write_text(pattern.sub("", text, count=1), encoding="utf-8")
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: calculations: missing required calculation t4.3-srvo3",
+            result.stderr,
+        )
+
+        shutil.copy(CALCULATIONS, self.calculations)
+        self.calculations.write_text(
+            self.calculations.read_text(encoding="utf-8").replace(
+                'datasets = ["sr-paw-pbe", "v-paw-pbe", "o-paw-pbe"]',
+                'datasets = ["si-paw-pbe"]',
+            ),
+            encoding="utf-8",
+        )
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: calculations: required calculation t4.3-srvo3 must map datasets",
             result.stderr,
         )
 

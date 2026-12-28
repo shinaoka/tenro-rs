@@ -271,3 +271,116 @@ id = "t4.3-fe-two-spins"
 description = "T4.3 complete Wannier run for Fe with both spins"
 functional = "PBE"
 datasets = ["fe-paw-pbe"]
+[[calculation]]
+id = "t0.2-isolated-si-paw"
+description = "T0.2 isolated-atom reference for Si PAW (energy zero)"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-isolated-o-paw"
+description = "T0.2 isolated-atom reference for O PAW (energy zero)"
+functional = "PBE"
+datasets = ["o-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-isolated-al-paw"
+description = "T0.2 isolated-atom reference for Al PAW (energy zero)"
+functional = "PBE"
+datasets = ["al-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-isolated-fe-paw"
+description = "T0.2 isolated-atom reference for Fe PAW (energy zero)"
+functional = "PBE"
+datasets = ["fe-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-isolated-ti-paw"
+description = "T0.2 isolated-atom reference for Ti PAW (energy zero)"
+functional = "PBE"
+datasets = ["ti-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-isolated-cu-paw"
+description = "T0.2 isolated-atom reference for Cu PAW (energy zero)"
+functional = "PBE"
+datasets = ["cu-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-isolated-sr-paw"
+description = "T0.2 isolated-atom reference for Sr PAW (energy zero)"
+functional = "PBE"
+datasets = ["sr-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-isolated-v-paw"
+description = "T0.2 isolated-atom reference for V PAW (energy zero)"
+functional = "PBE"
+datasets = ["v-paw-pbe"]
+
+[[calculation]]
+id = "t3.3-si-paw"
+description = "T3.3 PAW SCF for Si in the first set"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t3.3-o-paw"
+description = "T3.3 PAW SCF for O in the first set"
+functional = "PBE"
+datasets = ["o-paw-pbe"]
+
+[[calculation]]
+id = "t3.3-al-paw"
+description = "T3.3 PAW SCF for Al in the first set"
+functional = "PBE"
+datasets = ["al-paw-pbe"]
+
+[[calculation]]
+id = "t3.3-ti-paw"
+description = "T3.3 PAW SCF for Ti in the first set"
+functional = "PBE"
+datasets = ["ti-paw-pbe"]
+
+[[calculation]]
+id = "t3.4-forces-fe-paw-unequal-spins"
+description = "T3.4 forces for PAW Fe with unequal spins"
+functional = "PBE"
+datasets = ["fe-paw-pbe"]
+
+[[calculation]]
+id = "t3.5-stress-nc"
+description = "T3.5 stress for a norm-conserving dataset"
+functional = "PBE"
+datasets = ["si-nc-pbe"]
+
+[[calculation]]
+id = "t3.5-stress-us"
+description = "T3.5 stress for an ultrasoft dataset"
+functional = "PBE"
+datasets = ["si-us-pbe"]
+
+[[calculation]]
+id = "t3.5-stress-paw"
+description = "T3.5 stress for a PAW dataset"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t3.7-relax"
+description = "T3.7 atomic relaxation sample"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t3.7-vc-relax"
+description = "T3.7 cell relaxation sample"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t4.2-m-a-si-nc"
+description = "T4.2 M and A from norm-conserving states of Si"
+functional = "PBE"
+datasets = ["si-nc-pbe"]

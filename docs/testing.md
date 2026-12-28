@@ -65,7 +65,8 @@ The manifest is `datasets/manifest.toml` (element, kind, functional, role, relat
 flags, URL, SHA-256, licence as stated by the source and source name). The table mapping calculations of T0.2 and the stages to
 manifest entries is `datasets/calculations.toml`; each calculation names one functional shared by all of its datasets, and an LDA
 norm-conserving Si file without core correction is included for part 2a. `python3 scripts/fetch-datasets.py --check` validates both
-files and reports missing table entries. `python3 scripts/fetch-datasets.py` downloads every file into `$TENRO_DATASET_CACHE`
+files, reports missing table entries and checks that the required calculations and T0.2 combinations are present.
+`python3 scripts/fetch-datasets.py` downloads every file into `$TENRO_DATASET_CACHE`
 (default `$XDG_CACHE_HOME/tenro/datasets`, else `$HOME/.cache/tenro/datasets`), verifies each hash and treats a mismatch as an error.
 Tests locate a cached file with `tenro_atomdata::dataset::test_file`: outside CI it prints a skip message and returns `None` when the
 file is absent, while under CI (pull requests and nightly) the same absence is an error.

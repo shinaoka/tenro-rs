@@ -57,6 +57,43 @@ REQUIRED_BOOLS = (
     "has_partial_waves",
 )
 
+# Explicit calculations required by the stage plan; T0.2 dataset combinations
+# and isolated PAW atoms are added from the manifest below.
+REQUIRED_CALCULATIONS = {
+    "2a.8-si-nc-lda": ("LDA-PZ", ("si-nc-lda",)),
+    "stage2-gate-nc-lda": ("LDA-PZ", ("si-nc-lda",)),
+    "stage2-gate-us-lda": ("LDA-PZ", ("si-us-lda",)),
+    "stage2-gate-paw-lda": ("LDA-PZ", ("si-paw-lda",)),
+    "t3.1-si-nc": ("PBE", ("si-nc-pbe",)),
+    "t3.1-al-nc": ("PBE", ("al-nc-pbe",)),
+    "t3.2-si-us": ("PBE", ("si-us-pbe",)),
+    "t3.2-o-us": ("PBE", ("o-us-pbe",)),
+    "t3.2-al-us": ("PBE", ("al-us-pbe",)),
+    "t3.3-si-paw": ("PBE", ("si-paw-pbe",)),
+    "t3.3-o-paw": ("PBE", ("o-paw-pbe",)),
+    "t3.3-al-paw": ("PBE", ("al-paw-pbe",)),
+    "t3.3-fe-paw-magnetic": ("PBE", ("fe-paw-pbe",)),
+    "t3.3-fe-paw-antiferromagnetic": ("PBE", ("fe-paw-pbe",)),
+    "t3.3-ti-paw": ("PBE", ("ti-paw-pbe",)),
+    "t3.4-forces-nc": ("PBE", ("si-nc-pbe",)),
+    "t3.4-forces-us": ("PBE", ("si-us-pbe",)),
+    "t3.4-forces-paw": ("PBE", ("si-paw-pbe",)),
+    "t3.4-forces-fe-paw-unequal-spins": ("PBE", ("fe-paw-pbe",)),
+    "t3.5-stress-nc": ("PBE", ("si-nc-pbe",)),
+    "t3.5-stress-us": ("PBE", ("si-us-pbe",)),
+    "t3.5-stress-paw": ("PBE", ("si-paw-pbe",)),
+    "t3.7-relax": ("PBE", ("si-paw-pbe",)),
+    "t3.7-vc-relax": ("PBE", ("si-paw-pbe",)),
+    "t4.1-bands-si": ("PBE", ("si-paw-pbe",)),
+    "t4.2-m-a-si-nc": ("PBE", ("si-nc-pbe",)),
+    "t4.2-m-a-si-us": ("PBE", ("si-us-pbe",)),
+    "t4.2-m-a-si-paw": ("PBE", ("si-paw-pbe",)),
+    "t4.3-si": ("PBE", ("si-paw-pbe",)),
+    "t4.3-cu": ("PBE", ("cu-paw-pbe",)),
+    "t4.3-srvo3": ("PBE", ("sr-paw-pbe", "v-paw-pbe", "o-paw-pbe")),
+    "t4.3-fe-two-spins": ("PBE", ("fe-paw-pbe",)),
+}
+
 
 class DatasetError(Exception):
     """A manifest, table, cache or download error."""
@@ -140,8 +177,6 @@ def validate(manifest_path: Path, calculations_path: Path) -> tuple[dict[str, di
         if isinstance(kind, str) and kind in KINDS:
             if entry.get("augmented") is not augmented_kind:
                 errors.append(f"{label}: augmented must match kind {kind}")
-            if entry.get("has_qijl") is not augmented_kind:
-                errors.append(f"{label}: has_qijl must match kind {kind}")
         if role == "reference":
             if entry.get("relativistic") != "scalar":
                 errors.append(f"{label}: reference dataset must be scalar relativistic")
@@ -245,6 +280,32 @@ def validate(manifest_path: Path, calculations_path: Path) -> tuple[dict[str, di
             if not mapped:
                 errors.append(
                     "calculations: no calculation maps an LDA norm-conserving Si file without core correction"
+                )
+
+        required = dict(REQUIRED_CALCULATIONS)
+        for dataset_id, entry in datasets.items():
+            if entry.get("functional") == "PBE":
+                required[f"t0.2-{dataset_id}"] = ("PBE", (dataset_id,))
+        for element in FIRST_SET + STAGE4_ELEMENTS:
+            required[f"t0.2-isolated-{element.lower()}-paw"] = (
+                "PBE",
+                (f"{element.lower()}-paw-pbe",),
+            )
+        by_id = {entry["id"]: entry for entry in calculations if isinstance(entry.get("id"), str)}
+        for calculation_id, (functional, expected_datasets) in required.items():
+            calculation = by_id.get(calculation_id)
+            if calculation is None:
+                errors.append(f"calculations: missing required calculation {calculation_id}")
+                continue
+            if calculation.get("functional") != functional:
+                errors.append(
+                    f"calculations: required calculation {calculation_id} must use functional {functional!r}"
+                )
+            actual_datasets = calculation.get("datasets")
+            if not isinstance(actual_datasets, list) or set(actual_datasets) != set(expected_datasets):
+                errors.append(
+                    f"calculations: required calculation {calculation_id} must map datasets "
+                    f"{list(expected_datasets)!r}"
                 )
 
     if errors:

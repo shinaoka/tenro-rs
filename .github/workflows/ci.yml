@@ -58,18 +58,6 @@ jobs:
         run: python3 scripts/fetch-datasets.py
       - run: cargo test -p ${{ matrix.crate }} --profile ci --locked
 
-  datasets:
-    runs-on: ubuntu-latest
-    env:
-      TENRO_DATASET_CACHE: ${{ github.workspace }}/../tenro-datasets
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: python3 scripts/fetch-datasets.py --check
-      - run: python3 scripts/fetch-datasets.py
-      - run: python3 scripts/fetch-datasets.py
-      - run: cargo test -p tenro-atomdata --profile ci --locked
-
   doc:
     runs-on: ubuntu-latest
     env:
@@ -96,6 +84,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 scripts/check-deps.py
+      - run: python3 scripts/fetch-datasets.py --check
       - run: python3 -m unittest discover -s scripts/tests -v
 
   no-mpi:
