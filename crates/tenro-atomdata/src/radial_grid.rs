@@ -501,6 +501,23 @@ impl RadialGrid {
             .collect()
     }
 
+    /// Integrate the first `count` samples of `values` over `r`, using the
+    /// stored `dr/di` and the composite Simpson rule for a grid of `count`
+    /// points. Used for one-center integrals that stop at a cutoff index.
+    pub(crate) fn integrate_prefix(&self, values: &[f64], count: usize) -> f64 {
+        debug_assert_eq!(values.len(), self.len());
+        let count = count.min(values.len()).min(self.len());
+        if count < 2 {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        for (index, (&value, &derivative)) in values.iter().zip(&self.dr_di).take(count).enumerate()
+        {
+            sum += value * simpson_index_weight(count, index) * derivative;
+        }
+        sum
+    }
+
     /// Integrate samples `values` at the grid points over `r`, using the
     /// stored `dr/di` (composite Simpson rule on the index variable).
     ///

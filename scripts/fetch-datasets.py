@@ -300,7 +300,7 @@ def validate(
 
         required = dict(REQUIRED_CALCULATIONS)
         for dataset_id, entry in datasets.items():
-            if entry.get("functional") == "PBE":
+            if entry.get("functional") == "PBE" and entry.get("role") != "reader-test":
                 required[f"t0.2-{dataset_id}"] = ("PBE", (dataset_id,))
         for element in FIRST_SET + STAGE4_ELEMENTS:
             required[f"t0.2-isolated-{element.lower()}-paw"] = (

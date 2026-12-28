@@ -76,7 +76,7 @@ files, reports missing table entries and checks that the required calculations a
 (default `$XDG_CACHE_HOME/tenro/datasets`, else `$HOME/.cache/tenro/datasets`), verifies each hash and treats a mismatch as an error.
 Tests locate a cached file with `tenro_atomdata::dataset::test_file`: outside CI it prints a skip message and returns `None` when the
 file is absent, while under CI (pull requests and nightly) the same absence is an error. Pull-request CI fetches only the datasets the
-tests and doctests use (`--only si-nc-lda,si-paw-pbe`), while nightly fetches all manifest files.
+tests and doctests use (the first-set files, `si-nc-lda` and the reader-test files `o-us-van-ak`, `fe-us-van-ak`, `pt-us-rel-pbe`), while nightly fetches all manifest files.
 
 ## Physical checks
 
