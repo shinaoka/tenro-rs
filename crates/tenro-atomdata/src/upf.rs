@@ -26,7 +26,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use crate::radial_grid::RadialGrid;
+use crate::radial_grid::{RadialGrid, RadialGridError};
 use crate::species::{
     AtomicGuess, Augmentation, Channel, Convention, CoreDensity, DatasetKind, LocalPotential,
     Matrix, PartialWaves, Provenance, Species, SpeciesError, StartOrbital, XcLabel,
@@ -43,7 +43,7 @@ use crate::transform::{PairRadialFunction, allowed_pair_l};
 /// let warning = UpfWarning::IgnoredNlcc { element: "Si".to_owned() };
 /// assert!(warning.to_string().contains("Si"));
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum UpfWarning {
     /// `PP_NLCC` was nonzero although `core_correction` is off in the header;
@@ -51,6 +51,20 @@ pub enum UpfWarning {
     IgnoredNlcc {
         /// Element symbol from `PP_HEADER`.
         element: String,
+    },
+    /// The integrated `PP_RHOATOM` differs from `z_valence` by more than
+    /// `1e-2`. This is a warning because some valid datasets truncate the
+    /// radial grid before the density tail is exhausted (the SG15 ONCV grids
+    /// end at 6.01 bohr and lose up to 0.11 electrons) or use an ionic
+    /// reference density (`Fe.pbe-sp-van_ak.UPF` integrates to 15.5 with
+    /// `Z_v = 16`).
+    ValenceChargeMismatch {
+        /// Element symbol from `PP_HEADER`.
+        element: String,
+        /// Integral of `PP_RHOATOM`.
+        integrated: f64,
+        /// `z_valence` from `PP_HEADER`.
+        z_valence: f64,
     },
 }
 
@@ -61,7 +75,76 @@ impl fmt::Display for UpfWarning {
                 formatter,
                 "{element}: PP_NLCC is nonzero but core_correction is false; ignoring PP_NLCC"
             ),
+            Self::ValenceChargeMismatch {
+                element,
+                integrated,
+                z_valence,
+            } => write!(
+                formatter,
+                "{element}: PP_RHOATOM integrates to {integrated:.6} but z_valence is {z_valence:.6}"
+            ),
         }
+    }
+}
+
+/// An I/O failure together with its [`std::io::Error`] source.
+///
+/// The wrapper keeps [`UpfError`] cloneable and comparable while preserving
+/// the original error for [`std::error::Error::source`].
+#[derive(Debug)]
+pub struct UpfIoError {
+    kind: std::io::ErrorKind,
+    message: String,
+    source: std::io::Error,
+}
+
+impl UpfIoError {
+    fn new(source: std::io::Error) -> Self {
+        let kind = source.kind();
+        let message = source.to_string();
+        Self {
+            kind,
+            message,
+            source,
+        }
+    }
+
+    /// Kind of the underlying I/O error.
+    pub fn kind(&self) -> std::io::ErrorKind {
+        self.kind
+    }
+
+    /// Message of the underlying I/O error.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl Clone for UpfIoError {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind,
+            message: self.message.clone(),
+            source: std::io::Error::new(self.kind, self.message.clone()),
+        }
+    }
+}
+
+impl PartialEq for UpfIoError {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.message == other.message
+    }
+}
+
+impl fmt::Display for UpfIoError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UpfIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
     }
 }
 
@@ -84,8 +167,8 @@ pub enum UpfError {
     Io {
         /// Path that was read.
         path: String,
-        /// Operating-system message.
-        message: String,
+        /// Operating-system error.
+        source: UpfIoError,
     },
     /// The file is not UPF v2 (for example UPF v1 or not a UPF file).
     UnsupportedVersion {
@@ -196,12 +279,12 @@ pub enum UpfError {
         /// Short explanation.
         detail: String,
     },
-    /// Construction of the radial grid failed.
+    /// Construction or integration of the radial grid failed.
     Grid {
         /// Element symbol.
         element: String,
-        /// Grid error message.
-        message: String,
+        /// Grid error.
+        source: RadialGridError,
     },
     /// The XML-like structure could not be parsed.
     Malformed {
@@ -233,7 +316,7 @@ pub enum UpfError {
 impl fmt::Display for UpfError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, message } => write!(formatter, "{path}: {message}"),
+            Self::Io { path, source } => write!(formatter, "{path}: {source}"),
             Self::UnsupportedVersion { element, version } => {
                 write!(formatter, "{element}: unsupported UPF version `{version}`")
             }
@@ -312,8 +395,8 @@ impl fmt::Display for UpfError {
                 formatter,
                 "{element}: unsupported dataset kind {kind} ({detail})"
             ),
-            Self::Grid { element, message } => {
-                write!(formatter, "{element}: invalid radial grid: {message}")
+            Self::Grid { element, source } => {
+                write!(formatter, "{element}: invalid radial grid: {source}")
             }
             Self::Malformed { element, message } => {
                 write!(formatter, "{element}: malformed UPF: {message}")
@@ -337,6 +420,8 @@ impl fmt::Display for UpfError {
 impl std::error::Error for UpfError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Grid { source, .. } => Some(source),
             Self::InvalidSpecies { source, .. } => Some(source),
             _ => None,
         }
@@ -425,7 +510,7 @@ pub fn from_file_with_warnings(
     let path = path.as_ref();
     let text = fs::read_to_string(path).map_err(|error| UpfError::Io {
         path: path.display().to_string(),
-        message: error.to_string(),
+        source: UpfIoError::new(error),
     })?;
     let name = path
         .file_name()
@@ -839,20 +924,31 @@ fn atomic_number(symbol: &str) -> Option<f64> {
 fn parse_xc_label(label: &str) -> XcLabel {
     let trimmed = label.trim();
     let upper = trimmed.to_ascii_uppercase();
-    let compact = upper.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tokens: Vec<&str> = upper.split_whitespace().collect();
+    let compact = tokens.join(" ");
     if compact.contains("PBESOL") || compact.contains("PSOL") {
         return XcLabel::Pbesol;
     }
-    if compact == "PBE" || (compact.contains("PBX") && compact.contains("PBC")) {
+    if compact == "PBE"
+        || tokens.contains(&"PBE")
+        || (compact.contains("PBX") && compact.contains("PBC"))
+    {
         return XcLabel::Pbe;
     }
     if compact.contains("BLYP") {
         return XcLabel::Blyp;
     }
-    if compact == "PZ" || compact.contains(" PZ ") || compact.starts_with("PZ ") {
+    if compact == "PZ"
+        || compact == "LDA"
+        || compact == "LDA-PZ"
+        || compact.contains(" PZ ")
+        || compact.starts_with("PZ ")
+        || compact.ends_with(" PZ")
+    {
         return XcLabel::LdaPz;
     }
     if compact == "PW"
+        || compact == "LDA-PW"
         || compact == "SLA-PW"
         || compact == "SLA PW NOGX NOGC"
         || compact.contains(" PW ") && compact.contains("NOGX")
@@ -938,6 +1034,15 @@ fn parse_header(text: &str) -> Result<Header, UpfError> {
             detail: "no pseudopotential data, only GIPAW reconstruction data".to_owned(),
         });
     }
+    let has_nonlocal = number_of_proj > 0 && matches!(find_element(text, "PP_BETA.1"), Ok(Some(_)));
+    let has_semilocal = optional_element(text, "PP_SEMILOCAL", &element)?.is_some();
+    if has_semilocal && !has_nonlocal {
+        return Err(UpfError::UnsupportedKind {
+            element,
+            kind: "semilocal".to_owned(),
+            detail: "PP_SEMILOCAL without projectors loses the nonlocal potential".to_owned(),
+        });
+    }
     let kind = if is_paw || pseudo_type == "PAW" {
         DatasetKind::Paw
     } else if is_ultrasoft || pseudo_type == "US" || pseudo_type == "USPP" {
@@ -945,8 +1050,6 @@ fn parse_header(text: &str) -> Result<Header, UpfError> {
     } else if pseudo_type == "NC" {
         DatasetKind::NormConserving
     } else if pseudo_type == "SL" {
-        let has_nonlocal =
-            number_of_proj > 0 && matches!(find_element(text, "PP_BETA.1"), Ok(Some(_)));
         if !has_nonlocal {
             return Err(UpfError::UnsupportedKind {
                 element,
@@ -1005,7 +1108,7 @@ fn divide_by_power_of_r(
     } else if let Some(first) = first_positive {
         values[first] / radii[first].powi(power)
     } else {
-        return Err(UpfError::Grid {
+        return Err(UpfError::Malformed {
             element: element.to_owned(),
             message: format!("{section}: grid has no positive radius"),
         });
@@ -1087,11 +1190,14 @@ fn parse_polynomial_coefficients(
             section: "PP_AUGMENTATION/PP_RINNER".to_owned(),
         });
     };
-    let Some(coef_el) = optional_element(aug_body, "PP_QFCOEFF", element)? else {
-        return Err(UpfError::MissingSection {
-            element: element.to_owned(),
-            section: "PP_AUGMENTATION/PP_QFCOEFF".to_owned(),
-        });
+    let coef_el = match optional_element(aug_body, "PP_QFCOEF", element)? {
+        Some(found) => found,
+        None => optional_element(aug_body, "PP_QFCOEFF", element)?.ok_or_else(|| {
+            UpfError::MissingSection {
+                element: element.to_owned(),
+                section: "PP_AUGMENTATION/PP_QFCOEF".to_owned(),
+            }
+        })?,
     };
     let rinner_raw = parse_numbers(&rinner_el, "PP_RINNER", element)?;
     let rinner = if rinner_raw.len() == 2 * nqlc {
@@ -1116,14 +1222,14 @@ fn parse_polynomial_coefficients(
             actual: rinner.len(),
         });
     }
-    let coefficients = parse_numbers(&coef_el, "PP_QFCOEFF", element)?;
+    let coefficients = parse_numbers(&coef_el, "PP_QFCOEF", element)?;
     let pairs = nbf * (nbf + 1) / 2;
     let expected_triangular = pairs * nqlc * nqf;
     let expected_full = nbf * nbf * nqlc * nqf;
     if coefficients.len() != expected_triangular && coefficients.len() != expected_full {
         return Err(UpfError::WrongLength {
             element: element.to_owned(),
-            section: "PP_QFCOEFF".to_owned(),
+            section: "PP_QFCOEF".to_owned(),
             expected: expected_triangular,
             actual: coefficients.len(),
         });
@@ -1194,7 +1300,7 @@ fn run_checks(
                         .integrate(&weighted)
                         .map_err(|error| UpfError::Grid {
                             element: element.to_owned(),
-                            message: error.to_string(),
+                            source: error,
                         })?;
                 let expected = pp_q[i * channels + j];
                 let residual = (integral - expected).abs();
@@ -1380,7 +1486,7 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     }
     let grid = RadialGrid::new(r_values, rab_values).map_err(|error| UpfError::Grid {
         element: element.clone(),
-        message: error.to_string(),
+        source: error,
     })?;
 
     let local_el = required_element(text, "PP_LOCAL", &element)?;
@@ -1396,7 +1502,13 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     let local_radial: Vec<f64> = local_raw.iter().map(|&value| 0.5 * value).collect();
     let last = grid.len() - 1;
     let tail_residual = grid.r()[last] * local_radial[last] + header.z_valence;
-    let tail_tolerance = 1e-7 * header.z_valence.max(1.0);
+    // The book checks the tail to 1e-6 Ry at r = 8 bohr on a Si PAW file. UPF
+    // local potentials are tabulated on finite grids: the SG15 ONCV grids end
+    // at 6.01 bohr, where |r V_loc + Z_v| reaches 1.1e-6 Z_v (Fe) and 5.3e-7 Z_v
+    // (Si), and the fully relativistic Pt ultrasoft file has 2.7e-7 Z_v. A
+    // relative limit of 1e-5 accepts those tables with a margin of about ten
+    // over the measured maximum while still rejecting a wrong Z_v or units.
+    let tail_tolerance = 1e-5 * header.z_valence.max(1.0);
     if tail_residual.abs() > tail_tolerance {
         return Err(check_failed(
             &element,
@@ -1418,34 +1530,38 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     }
     let charge = grid.integrate(&rho_raw).map_err(|error| UpfError::Grid {
         element: element.clone(),
-        message: error.to_string(),
+        source: error,
     })?;
+    let mut warnings = Vec::new();
+    // A deviation above 1e-2 is a warning rather than an error: valid SG15
+    // ONCV files stop at 6.01 bohr and lose up to 0.11 electrons of the atomic
+    // density tail, and ionic reference densities such as Fe.pbe-sp-van_ak
+    // integrate to 15.5 with Z_v = 16. The integrated value is still reported
+    // so a caller can reject it if a neutral reference density is required.
     if (charge - header.z_valence).abs() > 1e-2 {
-        return Err(check_failed(
-            &element,
-            "valence charge",
-            charge - header.z_valence,
-            1e-2,
-        ));
+        warnings.push(UpfWarning::ValenceChargeMismatch {
+            element: element.clone(),
+            integrated: charge,
+            z_valence: header.z_valence,
+        });
     }
     let density_scaled: Vec<f64> = rho_raw.iter().map(|&value| value / (4.0 * PI)).collect();
     let density_radial =
         divide_by_power_of_r(&density_scaled, &grid, 2, 0, "PP_RHOATOM", &element)?;
 
-    let mut warnings = Vec::new();
     let nlcc_present = optional_element(text, "PP_NLCC", &element)?;
     let mut smooth_core = None;
     if let Some(nlcc_el) = &nlcc_present {
         let nlcc = parse_numbers(nlcc_el, "PP_NLCC", &element)?;
-        if nlcc.len() != header.mesh_size {
-            return Err(UpfError::WrongLength {
-                element,
-                section: "PP_NLCC".to_owned(),
-                expected: header.mesh_size,
-                actual: nlcc.len(),
-            });
-        }
         if header.core_correction {
+            if nlcc.len() != header.mesh_size {
+                return Err(UpfError::WrongLength {
+                    element,
+                    section: "PP_NLCC".to_owned(),
+                    expected: header.mesh_size,
+                    actual: nlcc.len(),
+                });
+            }
             smooth_core = Some(nlcc);
         } else if nlcc.iter().any(|&value| value != 0.0) {
             warnings.push(UpfWarning::IgnoredNlcc {
@@ -1459,7 +1575,14 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
         });
     }
 
-    let nonlocal = required_element(text, "PP_NONLOCAL", &element)?;
+    let nonlocal = optional_element(text, "PP_NONLOCAL", &element)?;
+    if header.number_of_proj > 0 && nonlocal.is_none() {
+        return Err(UpfError::MissingSection {
+            element: element.clone(),
+            section: "PP_NONLOCAL".to_owned(),
+        });
+    }
+    let nonlocal_body = nonlocal.as_ref().map(|found| found.body).unwrap_or("");
     let spin_orbit = if header.full_relativistic {
         Some(required_element(text, "PP_SPIN_ORB", &element)?)
     } else {
@@ -1469,7 +1592,7 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     let mut projector_cutoffs = Vec::with_capacity(header.number_of_proj);
     for index in 0..header.number_of_proj {
         let section = format!("PP_BETA.{}", index + 1);
-        let beta_el = optional_element(nonlocal.body, &section, &element)?.ok_or_else(|| {
+        let beta_el = optional_element(nonlocal_body, &section, &element)?.ok_or_else(|| {
             UpfError::MissingProjector {
                 element: element.clone(),
                 index: index + 1,
@@ -1556,7 +1679,7 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     let d_ion = if channels == 0 {
         Matrix::zeros(0, 0)
     } else {
-        let dij_el = required_element(nonlocal.body, "PP_DIJ", &element)?;
+        let dij_el = required_element(nonlocal_body, "PP_DIJ", &element)?;
         let raw_dij = parse_numbers(&dij_el, "PP_DIJ", &element)?;
         if raw_dij.len() != channels * channels {
             return Err(UpfError::WrongLength {
@@ -1580,10 +1703,10 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
                 }
             }
         }
-        for (row, row_values) in d.iter().enumerate() {
-            for (column, &value) in row_values.iter().enumerate().skip(row + 1) {
+        for row in 0..channels {
+            for column in row + 1..channels {
                 if channel_block_key(&projectors[row]) != channel_block_key(&projectors[column]) {
-                    let residual = value.abs().max(d[column][row].abs());
+                    let residual = d[row][column].abs().max(d[column][row].abs());
                     if residual > 1e-12 {
                         return Err(check_failed(
                             &element,
@@ -1592,6 +1715,10 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
                             1e-12,
                         ));
                     }
+                    // Values below the rounding tolerance of the coupling
+                    // check are set to exact zero for `Species::validate`.
+                    d[row][column] = 0.0;
+                    d[column][row] = 0.0;
                 }
             }
         }
@@ -1602,7 +1729,7 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
 
     let mut pp_q = None;
     let augmentation = if matches!(header.kind, DatasetKind::Ultrasoft | DatasetKind::Paw) {
-        let aug_el = optional_element(nonlocal.body, "PP_AUGMENTATION", &element)?
+        let aug_el = optional_element(nonlocal_body, "PP_AUGMENTATION", &element)?
             .or(optional_element(text, "PP_AUGMENTATION", &element)?)
             .ok_or_else(|| UpfError::MissingSection {
                 element: element.clone(),
@@ -1785,6 +1912,7 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
                 }
             })?;
             let l = required_attr_usize(&chi_el, &section, "l", &element)?;
+            let j = parse_attr_f64(&chi_el, &section, "j", &element)?;
             let occupation = parse_attr_f64(&chi_el, &section, "occupation", &element)?;
             let raw = parse_numbers(&chi_el, &section, &element)?;
             if raw.len() != header.mesh_size {
@@ -1798,6 +1926,7 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
             let radial = divide_by_power_of_r(&raw, &grid, 1, l, &section, &element)?;
             orbitals.push(StartOrbital {
                 l,
+                j,
                 radial,
                 occupation,
             });

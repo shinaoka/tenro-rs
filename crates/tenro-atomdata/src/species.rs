@@ -453,15 +453,19 @@ pub struct PartialWaves {
 ///
 /// let orbital = StartOrbital {
 ///     l: 0,
+///     j: Some(0.5),
 ///     radial: vec![0.0, 1.0, 0.5, 0.0],
 ///     occupation: Some(1.0),
 /// };
 /// assert_eq!(orbital.l, 0);
+/// assert_eq!(orbital.j, Some(0.5));
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartOrbital {
     /// Angular momentum of the start orbital.
     pub l: usize,
+    /// Total angular momentum `j` when the dataset supplies it.
+    pub j: Option<f64>,
     /// True radial function `chi(r)` (`PP_CHI / r`).
     pub radial: Vec<f64>,
     /// Optional occupation of the start orbital.

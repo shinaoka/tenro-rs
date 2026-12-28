@@ -34,6 +34,4 @@ pub use spline::{CubicSpline, SplineError};
 pub use transform::{
     AugmentationTransform, ComplexValue, OverlapTransform, PairRadialFunction, PairTransformError,
 };
-pub use upf::{
-    UpfError, UpfWarning, from_file, from_file_with_warnings, from_str, from_str_with_warnings,
-};
+pub use upf::{UpfError, UpfIoError, UpfWarning};

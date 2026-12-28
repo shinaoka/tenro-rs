@@ -67,7 +67,7 @@ class DatasetsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(
             result.stdout,
-            r"^fetch-datasets: ok: 27 datasets, 64 calculations\n$",
+            r"^fetch-datasets: ok: 30 datasets, 64 calculations\n$",
         )
         self.assertEqual(result.stderr, "")
 

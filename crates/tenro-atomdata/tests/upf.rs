@@ -29,6 +29,33 @@ fn normalized_rhoatom(grid: &RadialGrid, z: f64) -> Vec<f64> {
     raw.into_iter().map(|value| z * value / integral).collect()
 }
 
+fn map_section_numbers(text: &str, tag: &str, map: impl Fn(usize, f64) -> f64) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let open_start = text.find(&open).unwrap();
+    let body_start = open_start + text[open_start..].find('>').unwrap() + 1;
+    let body_end = body_start + text[body_start..].find(&close).unwrap();
+    let values: Vec<String> = text[body_start..body_end]
+        .split_whitespace()
+        .enumerate()
+        .map(|(index, token)| format!("{:.16e}", map(index, token.parse::<f64>().unwrap())))
+        .collect();
+    format!(
+        "{}{}{}",
+        &text[..body_start],
+        values.join(" "),
+        &text[body_end..]
+    )
+}
+
+fn remove_element(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let open_start = text.find(&open).unwrap();
+    let close_start = open_start + text[open_start..].find(&close).unwrap() + close.len();
+    format!("{}{}", &text[..open_start], &text[close_start..])
+}
+
 struct NcSpec {
     header_attrs: String,
     projectors: Vec<(usize, usize, Vec<f64>)>,
@@ -169,7 +196,8 @@ fn reads_reference_paw_file() {
     assert!(matches!(
         &species.provenance,
         Provenance::File { name, sha256 }
-            if name == "Si.pbe-n-kjpaw_psl.1.0.0.UPF" && sha256.len() == 64
+            if name == "Si.pbe-n-kjpaw_psl.1.0.0.UPF"
+                && sha256 == "8f630aadb55097e3b456a4a7c49b0aabafb5c4b8ef586ff15fe247f98361d39e"
     ));
 }
 
@@ -190,6 +218,12 @@ fn reads_reference_ultrasoft_file_without_partial_waves() {
     assert_eq!(q_ijl.len(), 34);
     assert_eq!(species.atomic.orbitals.len(), 2);
     assert_eq!(species.atomic.orbitals[0].occupation, Some(2.0));
+    assert!(matches!(
+        &species.provenance,
+        Provenance::File { name, sha256 }
+            if name == "Si.pbe-n-rrkjus_psl.1.0.0.UPF"
+                && sha256 == "669fb75395a9d26973b0ea1ce8223bbcb30d3396c5d48bf5e794d1243c52375a"
+    ));
 }
 
 #[test]
@@ -210,6 +244,12 @@ fn reads_reference_norm_conserving_file_without_partial_waves() {
         assert!(projector.radial[345..].iter().all(|&value| value == 0.0));
     }
     assert_eq!(species.atomic.orbitals.len(), 4);
+    assert!(matches!(
+        &species.provenance,
+        Provenance::File { name, sha256 }
+            if name == "Si.pw-mt_fhi.UPF"
+                && sha256 == "6af85a098ae3dbc4b76c3995bda941d2b67950df43d4a4c3dc7db41bae27e35c"
+    ));
 }
 
 #[test]
@@ -363,6 +403,19 @@ fn rejects_semilocal_coulomb_and_gipaw_only_kinds() {
 }
 
 #[test]
+fn rejects_semilocal_only_file_with_nc_header() {
+    let mut spec = single_channel_nc();
+    spec.projectors.clear();
+    spec.dij.clear();
+    spec.extra_sections = "<PP_SEMILOCAL>0.0 0.0</PP_SEMILOCAL>".to_owned();
+    let error = from_str(&nc_upf(spec)).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::UnsupportedKind { kind, .. } if kind == "semilocal"
+    ));
+}
+
+#[test]
 fn damaged_files_return_typed_errors_naming_the_element() {
     let mut spec = single_channel_nc();
     spec.header_attrs = base_nc_header("").replace("element=\"H\" ", "");
@@ -437,7 +490,7 @@ fn us_fixture(q_override: Option<f64>, legacy_polynomial: bool) -> String {
             effective,
             stored,
             format!(
-                r#"<PP_RINNER>{}</PP_RINNER><PP_QFCOEFF>{}</PP_QFCOEFF>"#,
+                r#"<PP_RINNER>{}</PP_RINNER><PP_QFCOEF>{}</PP_QFCOEF>"#,
                 format_values(&[inner]),
                 format_values(&[c0, c1])
             ),
@@ -714,6 +767,256 @@ fn paw_duality_failure_is_reported() {
         error,
         UpfError::CheckFailed {
             check: "projector duality",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn accepts_legacy_polynomial_tag_alias() {
+    let text = us_fixture(None, true).replace("PP_QFCOEF", "PP_QFCOEFF");
+    let species = from_str(&text).expect("legacy PP_QFCOEFF alias");
+    assert_eq!(species.kind, DatasetKind::Ultrasoft);
+}
+
+#[test]
+fn reads_real_polynomial_ultrasoft_files() {
+    for (name, expect_charge_warning) in
+        [("O.pbe-van_ak.UPF", false), ("Fe.pbe-sp-van_ak.UPF", true)]
+    {
+        let Some(path) = dataset::test_file(name).expect("lookup") else {
+            return;
+        };
+        let (species, warnings) =
+            from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(species.kind, DatasetKind::Ultrasoft, "{name}");
+        assert_eq!(species.xc, XcLabel::Pbe, "{name}");
+        assert!(
+            matches!(species.augmentation, Some(Augmentation::Pairwise { .. })),
+            "{name}"
+        );
+        if expect_charge_warning {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| matches!(warning, UpfWarning::ValenceChargeMismatch { .. })),
+                "{name}: expected a valence-charge warning, got {warnings:?}"
+            );
+        } else {
+            assert!(warnings.is_empty(), "{name}: {warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn reads_all_first_set_reference_files() {
+    let cases = [
+        ("Si.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 4.0),
+        ("Si.pbe-n-rrkjus_psl.1.0.0.UPF", DatasetKind::Ultrasoft, 4.0),
+        ("Si_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 4.0),
+        ("O.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 6.0),
+        ("O.pbe-n-rrkjus_psl.1.0.0.UPF", DatasetKind::Ultrasoft, 6.0),
+        ("O_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 6.0),
+        ("Al.pbe-n-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 3.0),
+        ("Al.pbe-n-rrkjus_psl.1.0.0.UPF", DatasetKind::Ultrasoft, 3.0),
+        ("Al_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 11.0),
+        ("Fe.pbe-spn-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 16.0),
+        (
+            "Fe.pbe-spn-rrkjus_psl.1.0.0.UPF",
+            DatasetKind::Ultrasoft,
+            16.0,
+        ),
+        ("Fe_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 16.0),
+        ("Ti.pbe-spn-kjpaw_psl.1.0.0.UPF", DatasetKind::Paw, 12.0),
+        (
+            "Ti.pbe-spn-rrkjus_psl.1.0.0.UPF",
+            DatasetKind::Ultrasoft,
+            12.0,
+        ),
+        ("Ti_ONCV_PBE-1.2.upf", DatasetKind::NormConserving, 12.0),
+    ];
+    for (name, kind, z_valence) in cases {
+        let Some(path) = dataset::test_file(name).expect("lookup") else {
+            return;
+        };
+        let (species, warnings) =
+            from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(species.kind, kind, "{name}");
+        assert_eq!(species.z_valence, z_valence, "{name}");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| matches!(warning, UpfWarning::ValenceChargeMismatch { .. })),
+            "{name}: unexpected warning {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn reads_real_relativistic_ultrasoft_file() {
+    let Some(path) = dataset::test_file("Pt.rel-pbe-n-rrkjus_psl.1.0.0.UPF").expect("lookup")
+    else {
+        return;
+    };
+    let (species, warnings) =
+        from_file_with_warnings(&path).expect("read relativistic ultrasoft file");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(species.kind, DatasetKind::Ultrasoft);
+    assert_eq!(species.projectors.len(), 10);
+    assert!(species.projectors.iter().all(|channel| channel.j.is_some()));
+    assert_eq!(species.atomic.orbitals.len(), 5);
+    assert_eq!(species.xc, XcLabel::Pbe);
+}
+
+#[test]
+fn ignores_nlcc_wrong_length_when_flag_is_off() {
+    let mut spec = single_channel_nc();
+    spec.extra_sections = "<PP_NLCC>1 2</PP_NLCC>".to_owned();
+    let (species, warnings) = tenro_atomdata::upf::from_str_with_warnings(&nc_upf(spec)).unwrap();
+    assert!(species.core.is_none());
+    assert_eq!(
+        warnings,
+        vec![UpfWarning::IgnoredNlcc {
+            element: "H".to_owned()
+        }]
+    );
+}
+
+#[test]
+fn rejects_core_correction_without_nlcc() {
+    let mut spec = single_channel_nc();
+    spec.header_attrs = spec
+        .header_attrs
+        .replace("core_correction=\"false\"", "core_correction=\"true\"");
+    let error = from_str(&nc_upf(spec)).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::MissingSection { ref section, .. } if section == "PP_NLCC"
+    ));
+}
+
+#[test]
+fn rejects_missing_section_in_an_otherwise_valid_file() {
+    let text = remove_element(&nc_upf(single_channel_nc()), "PP_LOCAL");
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::MissingSection { ref element, ref section }
+            if element == "H" && section == "PP_LOCAL"
+    ));
+}
+
+#[test]
+fn accepts_local_only_file_without_nonlocal_section() {
+    let mut spec = single_channel_nc();
+    spec.projectors.clear();
+    spec.dij.clear();
+    let text = remove_element(&nc_upf(spec), "PP_NONLOCAL");
+    let species = from_str(&text).expect("local-only file");
+    assert_eq!(species.kind, DatasetKind::NormConserving);
+    assert!(species.projectors.is_empty());
+    assert_eq!(species.d_ion.rows(), 0);
+    assert_eq!(species.d_ion.cols(), 0);
+}
+
+#[test]
+fn zeroes_d_ion_coupling_below_the_check_tolerance() {
+    let (r, _, _) = linear_grid(9, 0.5, 4.5);
+    let beta: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-radius * radius).exp())
+        .collect();
+    let mut spec = single_channel_nc();
+    spec.header_attrs = base_nc_header("").replace("l_max=\"1\"", "l_max=\"2\"");
+    spec.projectors = vec![(0, 6, beta.clone()), (1, 6, beta)];
+    spec.dij = vec![0.5, 1e-13, 1e-13, 0.4];
+    let species = from_str(&nc_upf(spec)).expect("small D coupling is zeroed");
+    assert_eq!(species.d_ion.get(0, 1), 0.0);
+    assert_eq!(species.d_ion.get(1, 0), 0.0);
+}
+
+#[test]
+fn maps_common_functional_labels() {
+    for (label, expected) in [
+        ("LDA", XcLabel::LdaPz),
+        ("LDA-PZ", XcLabel::LdaPz),
+        ("SLA PW PBE PBE", XcLabel::Pbe),
+        ("SLA PW PBX PBC", XcLabel::Pbe),
+        ("SLA PZ NOGX NOGC", XcLabel::LdaPz),
+    ] {
+        let mut spec = single_channel_nc();
+        spec.header_attrs =
+            base_nc_header("").replace("functional=\"PBE\"", &format!("functional=\"{label}\""));
+        let species = from_str(&nc_upf(spec)).unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(species.xc, expected, "{label}");
+    }
+}
+
+#[test]
+fn start_orbital_keeps_its_j_label() {
+    let (r, _, _) = linear_grid(9, 0.5, 4.5);
+    let chi: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-radius * radius).exp())
+        .collect();
+    let text = nc_upf(single_channel_nc())
+        .replace("number_of_wfc=\"0\"", "number_of_wfc=\"1\"")
+        .replace(
+            "<PP_RHOATOM>",
+            &format!(
+                "<PP_PSWFC><PP_CHI.1 index=\"1\" label=\"P\" l=\"1\" j=\"1.5\" occupation=\"0.0\">{}</PP_CHI.1></PP_PSWFC>\n  <PP_RHOATOM>",
+                format_values(&chi)
+            ),
+        );
+    let species = from_str(&text).expect("start orbital with j");
+    assert_eq!(species.atomic.orbitals.len(), 1);
+    assert_eq!(species.atomic.orbitals[0].l, 1);
+    assert_eq!(species.atomic.orbitals[0].j, Some(1.5));
+}
+
+#[test]
+fn io_and_grid_errors_keep_their_source() {
+    let error = from_file_with_warnings("this-file-does-not-exist.UPF").unwrap_err();
+    assert!(matches!(error, UpfError::Io { .. }));
+    assert!(std::error::Error::source(&error).is_some());
+
+    let text = map_section_numbers(&nc_upf(single_channel_nc()), "PP_R", |index, value| {
+        if index == 1 { -value } else { value }
+    });
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(error, UpfError::Grid { .. }));
+    assert!(std::error::Error::source(&error).is_some());
+}
+
+#[test]
+fn paw_pp_q_and_multipole_checks_fail_when_inconsistent() {
+    let text = map_section_numbers(&paw_fixture(1.0), "PP_AEWFC.1", |_, value| 1.2 * value);
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::CheckFailed {
+            check: "PP_Q against partial-wave difference",
+            ..
+        }
+    ));
+
+    // Move charge inside the augmentation cutoff and compensate outside it so
+    // the full Q^0 integral still matches PP_Q, while the cutoff multipole
+    // integral no longer matches the partial-wave difference.
+    let text = map_section_numbers(
+        &paw_fixture(1.0),
+        "PP_QIJL.1.1.0",
+        |index, value| match index {
+            1 => value + 0.1,
+            20 => value - 0.4,
+            _ => value,
+        },
+    );
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::CheckFailed {
+            check: "PP_QIJL multipole against partial-wave difference",
             ..
         }
     ));
