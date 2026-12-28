@@ -4,9 +4,8 @@
 //! plane-wave basis by direct Fourier sums and scalar loops, independent of the
 //! FFT and projector kernels.
 
-use std::f64::consts::TAU;
-
 use num_complex::Complex64;
+use tenro_bench_fft::reference::direct_dft_3d_real;
 
 use crate::error::HpsiError;
 use crate::geometry::{Geometry, SphereMode};
@@ -155,7 +154,7 @@ pub fn dense_apply_f64<T: Precision>(
         .collect();
 
     let psi_full = match geometry.mode() {
-        SphereMode::Full => psi_data.clone(),
+        SphereMode::Full => psi_data,
         SphereMode::RealGamma => {
             let mut full = vec![Complex64::new(0.0, 0.0); n_g_full * n_band];
             for band in 0..n_band {
@@ -266,60 +265,4 @@ pub fn atom_blocks_f64<T: Precision>(
         }
     }
     blocks
-}
-
-/// Exact separable 3D forward DFT of a real grid with `1 / N` normalization:
-/// `V_hat[k] = (1 / (n0 n1 n2)) sum_r V[r] exp(-2 pi i k . r / N)`.
-/// Same convention as `bench/fft/src/reference.rs`.
-fn direct_dft_3d_real(v_real: &[f64], [n0, n1, n2]: [usize; 3]) -> Vec<Complex64> {
-    let mut tmp0 = vec![Complex64::new(0.0, 0.0); n0 * n1 * n2];
-    for i2 in 0..n2 {
-        for i1 in 0..n1 {
-            let base = (i1 + n1 * i2) * n0;
-            for k0 in 0..n0 {
-                let mut acc = Complex64::new(0.0, 0.0);
-                let factor = -TAU * (k0 as f64) / (n0 as f64);
-                for r0 in 0..n0 {
-                    let (sin, cos) = (factor * r0 as f64).sin_cos();
-                    let val = v_real[base + r0];
-                    acc += Complex64::new(val * cos, val * sin);
-                }
-                tmp0[base + k0] = acc;
-            }
-        }
-    }
-
-    let mut tmp1 = vec![Complex64::new(0.0, 0.0); n0 * n1 * n2];
-    for i2 in 0..n2 {
-        for k0 in 0..n0 {
-            for k1 in 0..n1 {
-                let mut acc = Complex64::new(0.0, 0.0);
-                let factor = -TAU * (k1 as f64) / (n1 as f64);
-                for r1 in 0..n1 {
-                    let (sin, cos) = (factor * r1 as f64).sin_cos();
-                    let w = Complex64::new(cos, sin);
-                    acc += tmp0[k0 + n0 * (r1 + n1 * i2)] * w;
-                }
-                tmp1[k0 + n0 * (k1 + n1 * i2)] = acc;
-            }
-        }
-    }
-
-    let inv_n = 1.0 / ((n0 * n1 * n2) as f64);
-    let mut out = vec![Complex64::new(0.0, 0.0); n0 * n1 * n2];
-    for k1 in 0..n1 {
-        for k0 in 0..n0 {
-            for k2 in 0..n2 {
-                let mut acc = Complex64::new(0.0, 0.0);
-                let factor = -TAU * (k2 as f64) / (n2 as f64);
-                for r2 in 0..n2 {
-                    let (sin, cos) = (factor * r2 as f64).sin_cos();
-                    let w = Complex64::new(cos, sin);
-                    acc += tmp1[k0 + n0 * (k1 + n1 * r2)] * w;
-                }
-                out[k0 + n0 * (k1 + n1 * k2)] = acc * inv_n;
-            }
-        }
-    }
-    out
 }

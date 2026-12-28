@@ -14,7 +14,10 @@ synthetic projectors on the CPU, checked against a dense matrix. It lives in
   precision, full sphere and real Γ mode, and comparison with a dense matrix.
 - Deferred to step 0.12: timing, the two best FFT variants of step 0.10, the
   three reference sizes against SIRIUS, the subspace loop with an allocation
-  count, and the multi-rank sum of the projector amplitudes.
+  count, and the multi-rank sum of the projector amplitudes. Also deferred:
+  the real-GEMM packing and two-bands-per-complex-FFT packing of the real Γ
+  layout in `docs/performance.md` (this prototype uses complex GEMMs with the
+  `G = 0` correction and one complex FFT round trip per band).
 
 ## Operations outside tenferro
 

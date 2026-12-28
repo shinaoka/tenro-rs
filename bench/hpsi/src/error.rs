@@ -40,6 +40,13 @@ pub enum HpsiError {
     #[error("real Γ mode requires spinor length 1, got {0}")]
     RealGammaNeedsScalarSpinor(usize),
 
+    /// Real Γ mode requires real `G = 0` coefficients and real `D`/`q` blocks.
+    #[error("real Γ mode requires a real value for {context}")]
+    RealGammaRequiresReal {
+        /// Which input is not real.
+        context: &'static str,
+    },
+
     /// The full sphere is missing the partner `-G` of a retained `G`.
     #[error("sphere is missing the partner -G = {0:?}")]
     MissingPartner([i32; 3]),

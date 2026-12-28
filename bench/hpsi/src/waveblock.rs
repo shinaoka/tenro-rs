@@ -51,7 +51,8 @@ impl<T: Precision> WaveBlock<T> {
     ///
     /// In real Γ mode the `G = 0` coefficient is real and the other stored
     /// coefficients are arbitrary complex; the partner `-G` is reconstructed by
-    /// conjugation. In the full-sphere mode all coefficients are arbitrary.
+    /// conjugation, so the input must have a real `G = 0` coefficient. In the
+    /// full-sphere mode all coefficients are arbitrary.
     pub fn synthetic(geometry: &Geometry, seed: u64) -> Self {
         let n_g = geometry.stored_n_g();
         let n_spinor = geometry.n_spinor();
@@ -111,6 +112,18 @@ impl<T: Precision> WaveBlock<T> {
                 expected,
                 actual: self.data.len(),
             });
+        }
+        if geometry.mode() == SphereMode::RealGamma {
+            let g0 = geometry
+                .g0_stored()
+                .ok_or(HpsiError::MissingPartner([0, 0, 0]))?;
+            for band in 0..self.n_band {
+                if self.data[g0 + self.n_g * band].im != T::zero() {
+                    return Err(HpsiError::RealGammaRequiresReal {
+                        context: "wavefunction G = 0 coefficient",
+                    });
+                }
+            }
         }
         Ok(())
     }

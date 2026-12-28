@@ -31,6 +31,7 @@ pub trait Precision: Float + Send + Sync + 'static {
         executor: &mut FftExecutor,
         engine: &mut CpuEngine,
         shape: &[usize],
+        strides: &[isize],
         data: &mut [Complex<Self>],
         opts: &FftnOptions,
     ) -> Result<(), tenferro_tensor::Error>;
@@ -40,6 +41,7 @@ pub trait Precision: Float + Send + Sync + 'static {
         executor: &mut FftExecutor,
         engine: &mut CpuEngine,
         shape: &[usize],
+        strides: &[isize],
         data: &mut [Complex<Self>],
         opts: &FftnOptions,
     ) -> Result<(), tenferro_tensor::Error>;
@@ -79,10 +81,10 @@ macro_rules! impl_precision {
                 executor: &mut FftExecutor,
                 engine: &mut CpuEngine,
                 shape: &[usize],
+                strides: &[isize],
                 data: &mut [Complex<Self>],
                 opts: &FftnOptions,
             ) -> Result<(), tenferro_tensor::Error> {
-                let strides = compact_strides(shape);
                 let view = TypedTensorViewMut::<$complex>::from_slice(shape, strides, 0, data)?;
                 let write = TensorWrite::from_view(TensorViewMut::$view_mut(view));
                 executor.fftn_in_place(write, opts, engine)
@@ -92,10 +94,10 @@ macro_rules! impl_precision {
                 executor: &mut FftExecutor,
                 engine: &mut CpuEngine,
                 shape: &[usize],
+                strides: &[isize],
                 data: &mut [Complex<Self>],
                 opts: &FftnOptions,
             ) -> Result<(), tenferro_tensor::Error> {
-                let strides = compact_strides(shape);
                 let view = TypedTensorViewMut::<$complex>::from_slice(shape, strides, 0, data)?;
                 let write = TensorWrite::from_view(TensorViewMut::$view_mut(view));
                 executor.ifftn_in_place(write, opts, engine)
@@ -114,13 +116,3 @@ macro_rules! impl_precision {
 
 impl_precision!(f64, num_complex::Complex64, C64, C64);
 impl_precision!(f32, num_complex::Complex32, C32, C32);
-
-fn compact_strides(shape: &[usize]) -> Vec<isize> {
-    let mut strides = Vec::with_capacity(shape.len());
-    let mut stride = 1isize;
-    for &extent in shape {
-        strides.push(stride);
-        stride *= extent as isize;
-    }
-    strides
-}

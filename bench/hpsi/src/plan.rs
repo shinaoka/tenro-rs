@@ -69,21 +69,6 @@ impl<T: Precision> HpsiPlan<T> {
         })
     }
 
-    /// Geometry of the plan.
-    pub fn geometry(&self) -> &Geometry {
-        &self.geometry
-    }
-
-    /// Potential of the plan.
-    pub fn potential(&self) -> &Potential<T> {
-        &self.potential
-    }
-
-    /// Projectors of the plan.
-    pub fn projectors(&self) -> &Projectors<T> {
-        &self.projectors
-    }
-
     /// Apply `H` and optionally `S` to `psi`.
     ///
     /// Writes `H psi` into `h` and, when `s` is `Some`, `S psi` into `s`.
@@ -145,6 +130,7 @@ impl<T: Precision> HpsiPlan<T> {
         let n_band = geometry.n_band();
         let n_g = geometry.stored_n_g();
         let shape = [n0, n1, n2, n_spinor];
+        let box_strides = [1isize, n0 as isize, (n0 * n1) as isize, box_len as isize];
         let inv_n = T::cast_from_f64(1.0 / box_len as f64);
         let zero = Complex::new(T::zero(), T::zero());
         let psi_data = psi.data();
@@ -174,7 +160,7 @@ impl<T: Precision> HpsiPlan<T> {
                 }
             }
 
-            T::ifftn_in_place(executor, engine, &shape, box_buf, ifft_opts)?;
+            T::ifftn_in_place(executor, engine, &shape, &box_strides, box_buf, ifft_opts)?;
 
             if n_spinor == 1 {
                 let v0 = &potential.fields[0];
@@ -203,7 +189,7 @@ impl<T: Precision> HpsiPlan<T> {
                 }
             }
 
-            T::fftn_in_place(executor, engine, &shape, box_buf, fft_opts)?;
+            T::fftn_in_place(executor, engine, &shape, &box_strides, box_buf, fft_opts)?;
 
             match geometry.mode() {
                 SphereMode::Full => {
@@ -386,7 +372,7 @@ fn apply_atom_blocks<T: Precision>(
             rhs_batch_dims: [].as_slice().into(),
         };
         for (local_atom, block) in blocks.iter().enumerate() {
-            let offset = (local_atom * n_chan) as isize;
+            let start = local_atom * n_chan;
             dot_general(
                 engine,
                 &[n_chan, n_chan],
@@ -395,15 +381,15 @@ fn apply_atom_blocks<T: Precision>(
                 block,
                 &[n_chan, n_band],
                 &[1, n_proj_chunk as isize],
-                offset,
-                p_buf,
+                0,
+                &p_buf[start..],
                 &config,
                 false,
                 false,
                 &[n_chan, n_band],
                 &[1, n_proj_chunk as isize],
-                offset,
-                x_buf,
+                0,
+                &mut x_buf[start..],
             )?;
         }
     } else {
@@ -426,7 +412,7 @@ fn apply_atom_blocks<T: Precision>(
             (n_proj_chunk * n_spinor) as isize,
         ];
         for (local_atom, block) in blocks.iter().enumerate() {
-            let offset = (local_atom * n_chan) as isize;
+            let start = local_atom * n_chan;
             dot_general(
                 engine,
                 &[n_chan, n_spinor, n_chan, n_spinor],
@@ -435,15 +421,15 @@ fn apply_atom_blocks<T: Precision>(
                 block,
                 &[n_chan, n_spinor, n_band],
                 &p_strides,
-                offset,
-                p_buf,
+                0,
+                &p_buf[start..],
                 &config,
                 false,
                 false,
                 &[n_chan, n_spinor, n_band],
                 &p_strides,
-                offset,
-                x_buf,
+                0,
+                &mut x_buf[start..],
             )?;
         }
     }

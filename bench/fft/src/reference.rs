@@ -61,7 +61,10 @@ pub fn apply_v_loc_dense(
 
 /// Exact separable 3D forward DFT of a real grid with `1 / N` normalization:
 /// `V_hat[k] = (1 / (n0 n1 n2)) sum_r V[r] exp(-2 pi i k . r / N)`.
-fn direct_dft_3d_real(v_real: &[f64], [n0, n1, n2]: [usize; 3]) -> Vec<Complex64> {
+///
+/// Shared with `bench/hpsi`'s dense reference so both prototypes use one
+/// Fourier convention.
+pub fn direct_dft_3d_real(v_real: &[f64], [n0, n1, n2]: [usize; 3]) -> Vec<Complex64> {
     let mut tmp0 = vec![Complex64::new(0.0, 0.0); n0 * n1 * n2];
     // Axis 0
     for i2 in 0..n2 {

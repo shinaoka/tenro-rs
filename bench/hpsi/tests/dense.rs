@@ -10,7 +10,11 @@ fn max_abs_diff(actual: &[Complex<f64>], expected: &[Complex<f64>]) -> f64 {
     actual
         .iter()
         .zip(expected.iter())
-        .map(|(a, e)| (*a - *e).norm())
+        .map(|(a, e)| {
+            let norm = (*a - *e).norm();
+            assert!(norm.is_finite(), "non-finite difference");
+            norm
+        })
         .fold(0.0, f64::max)
 }
 
@@ -220,7 +224,7 @@ fn projector_chunks_match_single_chunk() {
     let geometry =
         Geometry::new([8, 8, 8], 1.7, SphereMode::Full, 1, 3, [0.05, 0.0, -0.02]).unwrap();
     let potential = Potential::<f64>::synthetic(&geometry, 59);
-    let chunked = Projectors::<f64>::synthetic(&geometry, 3, 2, 1, 61).unwrap();
+    let chunked = Projectors::<f64>::synthetic(&geometry, 3, 2, 2, 61).unwrap();
     let single = Projectors::<f64>::synthetic(&geometry, 3, 2, 3, 61).unwrap();
     let psi = WaveBlock::<f64>::synthetic(&geometry, 67);
     let (h_chunked, s_chunked) = run_plan(&geometry, &potential, &chunked, &psi);
