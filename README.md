@@ -9,7 +9,10 @@ Quantum ESPRESSO developers.
 
 ## Status
 
-Planning. There is no code yet.
+Early implementation. The workspace and the `tenro-atomdata` crate (radial grids,
+splines, real harmonics with gradients, harmonic rotations, Gaunt coefficients,
+Lebedev grids and dataset helpers) are in place; the plane-wave kernels and SCF
+driver are not implemented yet.
 
 ## Documents
 

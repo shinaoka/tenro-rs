@@ -33,7 +33,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 
 | Task | Work | Needs | Accepted when |
 |---|---|---|---|
-| T1.1 | `atomdata`: radial grids, integration, splines, spherical Bessel transforms, real harmonics with gradient, rotations of harmonics, Gaunt coefficients, Q(G) and Q(b) | T0.1 | analytic integrals; harmonics up to l = 6; Gaunt against quadrature |
+| T1.1 | `atomdata`: radial grids, integration, splines, spherical Bessel transforms, real harmonics with gradient, rotations of harmonics, Gaunt coefficients, Q(G) and Q(b) | T0.1 | analytic integrals; harmonics up to l <= 8; Gaunt against quadrature |
 | T1.2 | `atomdata`: UPF v2 reader. Try the crate `upf` first | T0.6, T1.1 | the relations of the book's dataset chapter hold for all test files; bad files give typed errors |
 | T1.3 | `crystal`: cell, k mesh, symmetry with moyo (operations, atom maps, magnetic subgroup), action on G vectors, Ewald energy, force, stress | T0.1 | Madelung constants; forces and stress by finite differences; group closure |
 | T1.4 | `scf-tools`: smearing functions with entropy, chemical potential, Anderson mixing | T0.1 | electron number to 1e-12, also with unequal k weights; mixing: finite termination on a regular linear problem with full history; residual reduction with bounded history |
