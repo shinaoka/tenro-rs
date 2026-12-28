@@ -1,0 +1,83 @@
+//! Typed errors for the `bench/hpsi` prototype.
+
+use thiserror::Error;
+
+/// Error returned when validating inputs, building a plan, or applying H and S.
+#[derive(Debug, Error)]
+pub enum HpsiError {
+    /// Integer sphere construction or validation failed.
+    #[error(transparent)]
+    Sphere(#[from] tenro_bench_fft::FftBenchError),
+
+    /// Spinor axis length must be 1 or 2.
+    #[error("spinor axis length must be 1 or 2, got {0}")]
+    InvalidSpinorCount(usize),
+
+    /// Band count must be at least 1.
+    #[error("number of bands must be at least 1, got {0}")]
+    InvalidBandCount(usize),
+
+    /// Atom count must be at least 1.
+    #[error("number of atoms must be at least 1, got {0}")]
+    InvalidAtomCount(usize),
+
+    /// Projector channel count per atom must be at least 1.
+    #[error("number of projector channels per atom must be at least 1, got {0}")]
+    InvalidChannelCount(usize),
+
+    /// Chunk size (atoms per chunk) must be at least 1.
+    #[error("projector chunk size must be at least 1, got {0}")]
+    InvalidChunkSize(usize),
+
+    /// Real Γ mode requires k = 0.
+    #[error("real Γ mode requires k = [0, 0, 0], got {k:?}")]
+    RealGammaNeedsKZero {
+        /// Supplied k vector.
+        k: [f64; 3],
+    },
+
+    /// Real Γ mode is only defined for scalar (spinor length 1) wavefunctions.
+    #[error("real Γ mode requires spinor length 1, got {0}")]
+    RealGammaNeedsScalarSpinor(usize),
+
+    /// The full sphere is missing the partner `-G` of a retained `G`.
+    #[error("sphere is missing the partner -G = {0:?}")]
+    MissingPartner([i32; 3]),
+
+    /// Potential field count or length does not match the geometry.
+    #[error("potential mismatch: {context} (expected {expected}, got {actual})")]
+    PotentialMismatch {
+        /// Which part failed validation.
+        context: &'static str,
+        /// Expected count or length.
+        expected: usize,
+        /// Actual count or length.
+        actual: usize,
+    },
+
+    /// Wavefunction buffer shape or length does not match the geometry.
+    #[error("wavefunction mismatch: {context} (expected {expected}, got {actual})")]
+    WavefunctionMismatch {
+        /// Which part failed validation.
+        context: &'static str,
+        /// Expected count or length.
+        expected: usize,
+        /// Actual count or length.
+        actual: usize,
+    },
+
+    /// Projector data does not match the geometry or block layout.
+    #[error("projector mismatch: {context} (expected {expected}, got {actual})")]
+    ProjectorMismatch {
+        /// Which part failed validation.
+        context: &'static str,
+        /// Expected count or length.
+        expected: usize,
+        /// Actual count or length.
+        actual: usize,
+    },
+
+    /// Underlying tenferro tensor / FFT / contraction failure.
+    #[error("tenferro error: {0}")]
+    Tensor(#[from] tenferro_tensor::Error),
+}

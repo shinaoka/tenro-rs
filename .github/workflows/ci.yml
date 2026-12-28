@@ -25,6 +25,7 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
       - run: cargo fmt --manifest-path bench/fft/Cargo.toml --all --check
+      - run: cargo fmt --manifest-path bench/hpsi/Cargo.toml --all --check
 
   clippy:
     runs-on: ubuntu-latest
@@ -36,6 +37,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --profile ci --locked -- -D warnings
       - run: cargo clippy --manifest-path bench/fft/Cargo.toml --all-targets --profile ci --locked -- -D warnings
       - run: cargo clippy --manifest-path bench/fft/Cargo.toml --features fftw --all-targets --profile ci --locked -- -D warnings
+      - run: cargo clippy --manifest-path bench/hpsi/Cargo.toml --all-targets --profile ci --locked -- -D warnings
 
   test:
     name: test (${{ matrix.crate }})
@@ -68,6 +70,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --manifest-path bench/fft/Cargo.toml --profile ci --locked
 
+  bench-hpsi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path bench/hpsi/Cargo.toml --profile ci --locked
+
   doc:
     runs-on: ubuntu-latest
     env:
@@ -77,6 +86,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo doc --workspace --no-deps --profile ci --locked
       - run: cargo doc --manifest-path bench/fft/Cargo.toml --no-deps --profile ci --locked
+      - run: cargo doc --manifest-path bench/hpsi/Cargo.toml --no-deps --profile ci --locked
 
   msrv:
     runs-on: ubuntu-latest
@@ -89,6 +99,7 @@ jobs:
       - run: cargo test --workspace --all-targets --profile ci --locked
       - run: cargo test --workspace --doc --profile ci --locked
       - run: cargo test --manifest-path bench/fft/Cargo.toml --all-targets --profile ci --locked
+      - run: cargo test --manifest-path bench/hpsi/Cargo.toml --all-targets --profile ci --locked
 
   deps:
     runs-on: ubuntu-latest

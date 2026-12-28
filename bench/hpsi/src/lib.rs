@@ -10,3 +10,20 @@
 //!
 //! Equations and conventions: specification book at the commit in
 //! `SPEC_VERSION`, *Hamiltonian and density: Applying H and S*.
+
+pub mod error;
+pub mod geometry;
+pub mod plan;
+pub mod potential;
+pub mod precision;
+pub mod projectors;
+pub mod reference;
+pub mod waveblock;
+
+pub use error::HpsiError;
+pub use geometry::{Geometry, SphereMode};
+pub use plan::HpsiPlan;
+pub use potential::Potential;
+pub use precision::Precision;
+pub use projectors::{ProjectorChunk, Projectors};
+pub use waveblock::WaveBlock;
