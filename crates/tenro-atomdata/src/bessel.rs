@@ -191,12 +191,11 @@ impl RadialQuadrature {
         let r_grid = grid.r();
         let mut r = Vec::new();
         let mut wr = Vec::new();
-        for segment in 0..grid.len() - 1 {
+        for (segment, &x0) in r_grid.iter().enumerate().take(grid.len() - 1) {
             let coeffs = spline.coeffs(segment);
             if coeffs.iter().all(|&value| value == 0.0) {
                 continue;
             }
-            let x0 = r_grid[segment];
             let width = grid.interval(segment);
             let phase = q_max * width;
             let (nodes, weights, subdivisions) = if phase <= SMALL_PHASE {
