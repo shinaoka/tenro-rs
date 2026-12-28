@@ -2,13 +2,15 @@
 """Check cargo metadata against the dependency table of docs/architecture.md.
 
 Checks:
-  * the workspace crates and the allowed inter-crate edges match the table;
+  * the workspace crates, the allowed inter-crate edges and the MPI / GPU
+    column match the table (a crate marked MPI = no has no MPI dependency);
   * every external dependency is allowed by the External list, is not on the
-    forbidden list, and matches the version or git revision recorded in
-    [workspace.dependencies];
-  * the versions recorded in [workspace.dependencies] are the expected ones;
+    forbidden list, and matches the source and version or git revision recorded
+    in [workspace.dependencies] (crates.io or git+rev);
+  * the versions and git revs recorded in [workspace.dependencies] are well formed;
   * every crate states a license (license or license-file);
-  * ported files (BSD-3-Clause SPDX header) have a NOTICE/THIRD-PARTY file.
+  * ported files (SPDX header, anywhere in the crate) have a NOTICE/THIRD-PARTY
+    file, and BSD-3-Clause ports also name BSD-3-Clause in the crate license.
 
 Usage: python3 scripts/check-deps.py [--root PATH]
 """
@@ -24,16 +26,24 @@ import tomllib
 from pathlib import Path
 
 FORBIDDEN_EXTERNAL = {"t4a-faer", "faer"}
+MPI_DEPENDENCIES = {"mpi", "tenferro-mpi"}
+MPI_DEPENDENCY_PREFIXES = ("rsmpi-", "pencil-", "dlinalg-")
 
 
-def parse_architecture(text: str) -> tuple[dict[str, set[str]], list[str]]:
-    """Return (allowed_edges, external_projects) from docs/architecture.md."""
+def is_mpi_dependency(name: str) -> bool:
+    return name in MPI_DEPENDENCIES or name.startswith(MPI_DEPENDENCY_PREFIXES)
+
+
+def parse_architecture(
+    text: str,
+) -> tuple[dict[str, set[str]], list[str], set[str]]:
+    """Return (allowed_edges, external_projects, mpi_allowed_crates)."""
     match = re.search(r"^## Crates\s*$(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
     if not match:
         raise ValueError("docs/architecture.md has no '## Crates' section")
     section = match.group(1)
 
-    rows: list[tuple[str, str]] = []
+    rows: list[tuple[str, str, str]] = []
     for line in section.splitlines():
         line = line.strip()
         if not line.startswith("|"):
@@ -47,14 +57,15 @@ def parse_architecture(text: str) -> tuple[dict[str, set[str]], list[str]]:
         name = first[1:-1]
         if not (name == "tenro" or name.startswith("tenro-")):
             continue
-        rows.append((name, cells[2]))
+        rows.append((name, cells[2], cells[3]))
 
-    crates = {name for name, _ in rows}
+    crates = {name for name, _, _ in rows}
     if not crates:
         raise ValueError("docs/architecture.md has no crate rows")
 
     edges: dict[str, set[str]] = {}
-    for name, depends in rows:
+    mpi_allowed: set[str] = set()
+    for name, depends, mpi_gpu in rows:
         if depends in ("", "—", "-"):
             edges[name] = set()
         elif depends == "all":
@@ -64,6 +75,11 @@ def parse_architecture(text: str) -> tuple[dict[str, set[str]], list[str]]:
             for token in re.findall(r"`([^`]+)`", depends):
                 deps.add(token if token == "tenro" or token.startswith("tenro-") else f"tenro-{token}")
             edges[name] = deps
+        mpi = mpi_gpu.split("/", 1)[0].strip().lower()
+        if mpi not in ("yes", "no", "optional"):
+            raise ValueError(f"docs/architecture.md: invalid MPI column for {name}: {mpi_gpu!r}")
+        if mpi in ("yes", "optional"):
+            mpi_allowed.add(name)
 
     external_projects: list[str] = []
     lines = section.splitlines()
@@ -83,7 +99,7 @@ def parse_architecture(text: str) -> tuple[dict[str, set[str]], list[str]]:
             if project:
                 external_projects.append(project)
         break
-    return edges, external_projects
+    return edges, external_projects, mpi_allowed
 
 
 def external_allowed(name: str, projects: list[str]) -> bool:
@@ -105,11 +121,13 @@ def normalize_recorded(value: object) -> tuple[str, str, str]:
     if isinstance(value, str):
         return ("version", value, "")
     if isinstance(value, dict):
-        if "version" in value:
-            return ("version", str(value["version"]), str(value.get("registry", "")))
         if "git" in value:
             rev = value.get("rev")
             return ("git", str(value["git"]), str(rev) if rev is not None else "")
+        if "path" in value:
+            return ("invalid", repr(value), "")
+        if "version" in value:
+            return ("version", str(value["version"]), str(value.get("registry", "")))
     return ("invalid", repr(value), "")
 
 
@@ -127,19 +145,27 @@ def requirement_matches(recorded: str, required: str) -> bool:
 
 
 def check_third_party_notice(package: dict, errors: list[str]) -> None:
-    """Hook for third-party notices of ported code (none is expected yet)."""
+    """Require a notice for ported files (BSD-3-Clause or MIT SPDX header).
+
+    Scans every Rust file in the crate, not only src/. MIT ports (DFTK.jl,
+    Wannier.jl) keep their notice without changing the crate license;
+    BSD-3-Clause ports also need BSD-3-Clause in the crate license.
+    """
     crate_dir = Path(package["manifest_path"]).parent
-    src = crate_dir / "src"
-    ported = False
-    if src.is_dir():
-        for path in sorted(src.rglob("*.rs")):
-            try:
-                if "SPDX-License-Identifier: BSD-3-Clause" in path.read_text(encoding="utf-8"):
-                    ported = True
-                    break
-            except (OSError, UnicodeDecodeError):
-                continue
-    if not ported:
+    ported_bsd = False
+    ported_mit = False
+    for path in sorted(crate_dir.rglob("*.rs")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "SPDX-License-Identifier: BSD-3-Clause" in text:
+            ported_bsd = True
+        elif re.search(r"SPDX-License-Identifier:\s*MIT\s*$", text, re.MULTILINE):
+            ported_mit = True
+        if ported_bsd and ported_mit:
+            break
+    if not (ported_bsd or ported_mit):
         return
     notices = [
         name
@@ -148,15 +174,16 @@ def check_third_party_notice(package: dict, errors: list[str]) -> None:
     ]
     if not notices:
         errors.append(f"{package['name']}: ported code needs a NOTICE or THIRD-PARTY file")
-    license_text = package.get("license") or ""
-    if "BSD-3-Clause" not in license_text and not package.get("license_file"):
-        errors.append(f"{package['name']}: ported code requires BSD-3-Clause in the crate license")
+    if ported_bsd:
+        license_text = package.get("license") or ""
+        if "BSD-3-Clause" not in license_text and not package.get("license_file"):
+            errors.append(f"{package['name']}: ported code requires BSD-3-Clause in the crate license")
 
 
 def check(root: Path) -> tuple[list[str], int, int, int]:
     errors: list[str] = []
     architecture = (root / "docs" / "architecture.md").read_text(encoding="utf-8")
-    edges, external_projects = parse_architecture(architecture)
+    edges, external_projects, mpi_allowed = parse_architecture(architecture)
     crate_names = set(edges)
 
     with (root / "Cargo.toml").open("rb") as handle:
@@ -234,6 +261,12 @@ def check(root: Path) -> tuple[list[str], int, int, int]:
                     )
                 continue
             external_edges += 1
+            if package_name not in mpi_allowed and is_mpi_dependency(dep_name):
+                errors.append(
+                    f"{package_name}: MPI dependency {dep_name} is not allowed by "
+                    "docs/architecture.md (MPI: no)"
+                )
+                continue
             if not external_allowed(dep_name, external_projects):
                 errors.append(
                     f"{package_name}: external dependency {dep_name} is not allowed by docs/architecture.md"

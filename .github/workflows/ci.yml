@@ -83,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --workspace --all-targets --no-default-features --profile ci --locked
+      - run: cargo test --workspace --all-targets --no-default-features --profile ci --locked
 
   mpi:
     runs-on: ubuntu-latest
