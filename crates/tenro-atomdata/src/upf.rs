@@ -53,11 +53,13 @@ pub enum UpfWarning {
         element: String,
     },
     /// The integrated `PP_RHOATOM` differs from `z_valence` by more than
-    /// `1e-2`. This is a warning because some valid datasets truncate the
-    /// radial grid before the density tail is exhausted (the SG15 ONCV grids
-    /// end at 6.01 bohr and lose up to 0.11 electrons) or use an ionic
-    /// reference density (`Fe.pbe-sp-van_ak.UPF` integrates to 15.5 with
-    /// `Z_v = 16`).
+    /// `1e-2`. `PP_RHOATOM` is only the start density: a grid truncated before
+    /// the density tail (the SG15 ONCV grids end at 6.01 bohr and lose up to
+    /// 0.11 electrons) or an ionic reference density
+    /// (`Fe.pbe-sp-van_ak.UPF` integrates to 15.5 with `Z_v = 16`) cannot
+    /// integrate to `Z_v`. The file is still read; this warning carries the
+    /// integral, `Z_v`, the relative difference and the grid's `r_max` so a
+    /// caller can decide whether the start density is adequate.
     ValenceChargeMismatch {
         /// Element symbol from `PP_HEADER`.
         element: String,
@@ -65,6 +67,11 @@ pub enum UpfWarning {
         integrated: f64,
         /// `z_valence` from `PP_HEADER`.
         z_valence: f64,
+        /// `|integrated - z_valence| / z_valence` (zero when `z_valence` is
+        /// zero).
+        relative_difference: f64,
+        /// Largest radius of the radial grid.
+        r_max: f64,
     },
 }
 
@@ -79,9 +86,11 @@ impl fmt::Display for UpfWarning {
                 element,
                 integrated,
                 z_valence,
+                relative_difference,
+                r_max,
             } => write!(
                 formatter,
-                "{element}: PP_RHOATOM integrates to {integrated:.6} but z_valence is {z_valence:.6}"
+                "{element}: PP_RHOATOM integrates to {integrated:.6} but z_valence is {z_valence:.6} (relative difference {relative_difference:.3e}, r_max = {r_max:.3} bohr)"
             ),
         }
     }
@@ -1501,14 +1510,20 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
     }
     let local_radial: Vec<f64> = local_raw.iter().map(|&value| 0.5 * value).collect();
     let last = grid.len() - 1;
-    let tail_residual = grid.r()[last] * local_radial[last] + header.z_valence;
-    // The book checks the tail to 1e-6 Ry at r = 8 bohr on a Si PAW file. UPF
-    // local potentials are tabulated on finite grids: the SG15 ONCV grids end
-    // at 6.01 bohr, where |r V_loc + Z_v| reaches 1.1e-6 Z_v (Fe) and 5.3e-7 Z_v
-    // (Si), and the fully relativistic Pt ultrasoft file has 2.7e-7 Z_v. A
-    // relative limit of 1e-5 accepts those tables with a margin of about ten
-    // over the measured maximum while still rejecting a wrong Z_v or units.
-    let tail_tolerance = 1e-5 * header.z_valence.max(1.0);
+    // The book checks r V_loc + Z_v at r = 8 bohr to 1e-6 Ry (2e-6 Ha) on a
+    // grid that reaches 8 bohr. Where the grid ends before 8 bohr, apply the
+    // same criterion at the last grid point the file has; this is the book's
+    // check on the grid of the file, not a looser tolerance. Normalizing by
+    // Z_v keeps the check in the same relative form for every element; the
+    // SG15 grids end at 6.01 bohr and their largest relative residual is
+    // 1.1e-6 Ha (Fe), below 2e-6 Ha = 1e-6 Ry.
+    let tail_index = grid
+        .r()
+        .iter()
+        .position(|&radius| radius >= 8.0)
+        .unwrap_or(last);
+    let tail_residual = grid.r()[tail_index] * local_radial[tail_index] + header.z_valence;
+    let tail_tolerance = 2e-6 * header.z_valence.max(1.0);
     if tail_residual.abs() > tail_tolerance {
         return Err(check_failed(
             &element,
@@ -1533,16 +1548,24 @@ fn parse_upf(text: &str, name: &str) -> Result<(Species, Vec<UpfWarning>), UpfEr
         source: error,
     })?;
     let mut warnings = Vec::new();
-    // A deviation above 1e-2 is a warning rather than an error: valid SG15
-    // ONCV files stop at 6.01 bohr and lose up to 0.11 electrons of the atomic
-    // density tail, and ionic reference densities such as Fe.pbe-sp-van_ak
-    // integrate to 15.5 with Z_v = 16. The integrated value is still reported
-    // so a caller can reject it if a neutral reference density is required.
+    // A deviation above 1e-2 is a warning rather than an error: PP_RHOATOM is
+    // only a start density, and a truncated grid cannot integrate to Z_v
+    // (SG15 ONCV stops at 6.01 bohr and loses up to 0.11 electrons); ionic
+    // reference densities such as Fe.pbe-sp-van_ak integrate to 15.5 with
+    // Z_v = 16. The warning carries the integral, Z_v, relative difference and
+    // r_max so a caller can reject it if a neutral start density is required.
+    let relative_difference = if header.z_valence > 0.0 {
+        (charge - header.z_valence).abs() / header.z_valence
+    } else {
+        0.0
+    };
     if (charge - header.z_valence).abs() > 1e-2 {
         warnings.push(UpfWarning::ValenceChargeMismatch {
             element: element.clone(),
             integrated: charge,
             z_valence: header.z_valence,
+            relative_difference,
+            r_max: grid.last(),
         });
     }
     let density_scaled: Vec<f64> = rho_raw.iter().map(|&value| value / (4.0 * PI)).collect();

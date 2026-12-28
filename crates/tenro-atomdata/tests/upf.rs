@@ -849,6 +849,25 @@ fn reads_all_first_set_reference_files() {
                 .all(|warning| matches!(warning, UpfWarning::ValenceChargeMismatch { .. })),
             "{name}: unexpected warning {warnings:?}"
         );
+        for warning in &warnings {
+            let UpfWarning::ValenceChargeMismatch {
+                integrated,
+                z_valence: warned_z,
+                relative_difference,
+                r_max,
+                ..
+            } = warning
+            else {
+                unreachable!();
+            };
+            assert_eq!(*warned_z, z_valence, "{name}");
+            assert!((*integrated - z_valence).abs() > 1e-2, "{name}");
+            assert!(
+                (*relative_difference - (*integrated - z_valence).abs() / z_valence).abs() < 1e-14,
+                "{name}"
+            );
+            assert_eq!(*r_max, species.grid.last(), "{name}");
+        }
     }
 }
 
@@ -1017,6 +1036,21 @@ fn paw_pp_q_and_multipole_checks_fail_when_inconsistent() {
         error,
         UpfError::CheckFailed {
             check: "PP_QIJL multipole against partial-wave difference",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn rejects_bad_local_potential_tail() {
+    let text = map_section_numbers(&nc_upf(single_channel_nc()), "PP_LOCAL", |_, value| {
+        value + 1e-4
+    });
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::CheckFailed {
+            check: "local potential tail",
             ..
         }
     ));
