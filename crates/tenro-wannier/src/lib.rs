@@ -7,6 +7,7 @@
 //! read.
 
 mod dense;
+pub mod disentangle;
 mod error;
 pub mod files;
 pub mod localization;
