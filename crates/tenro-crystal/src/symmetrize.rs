@@ -25,6 +25,11 @@ impl SymmetryOperation {
     /// [`SymmetryOperation::effective_reciprocal_rotation`] for the action on
     /// k points.
     ///
+    /// # Errors
+    ///
+    /// Returns [`SymmetryError::GVectorOverflow`] if an image component does
+    /// not fit in `i32`.
+    ///
     /// # Examples
     ///
     /// ```
@@ -41,9 +46,12 @@ impl SymmetryOperation {
     ///     .iter()
     ///     .find(|operation| operation.rotation() == [[-1, 0, 0], [0, -1, 0], [0, 0, -1]])
     ///     .unwrap();
-    /// assert_eq!(inversion.map_g_vector([1, -2, 3]), [-1, 2, -3]);
+    /// assert_eq!(
+    ///     inversion.map_g_vector([1, -2, 3]).unwrap(),
+    ///     [-1, 2, -3]
+    /// );
     /// ```
-    pub fn map_g_vector(&self, g: [i32; 3]) -> [i32; 3] {
+    pub fn map_g_vector(&self, g: [i32; 3]) -> Result<[i32; 3], SymmetryError> {
         let rotation = self.reciprocal_rotation_matrix();
         let mut out = [0_i32; 3];
         for (row, value) in out.iter_mut().enumerate() {
@@ -51,9 +59,10 @@ impl SymmetryOperation {
             for (col, component) in g.iter().enumerate() {
                 sum += i64::from(rotation[row][col]) * i64::from(*component);
             }
-            *value = sum as i32;
+            *value =
+                i32::try_from(sum).map_err(|_| SymmetryError::GVectorOverflow { vector: g })?;
         }
-        out
+        Ok(out)
     }
 
     /// Phase factor `exp(-2 pi i g . t)` of the operation at an integer
@@ -95,8 +104,10 @@ impl Symmetry {
     /// For an unfiltered group these are all operations. For a mesh-filtered
     /// group, [`Symmetry::operations`] can contain the same spatial operation
     /// with and without time reversal; this method keeps the first occurrence
-    /// of each `(rotation, translation)` pair in group order. G-space fields,
-    /// forces and stress transform under these spatial operations.
+    /// of each `(rotation, translation)` pair in group order. A combined
+    /// record acts on k points by `-R^{-T}` but on time-even quantities
+    /// (G-space fields, forces and stress) by the spatial rotation `R^{-T}`
+    /// and translation `t`.
     pub fn spatial_operations(&self) -> Vec<&SymmetryOperation> {
         let mut seen: HashSet<([[i32; 3]; 3], [u64; 3])> = HashSet::new();
         let mut operations = Vec::new();
@@ -116,11 +127,12 @@ impl Symmetry {
     /// spatial operations of the group.
     ///
     /// For an operation mapping atom `a` to `b`, the vector at `a` is rotated
-    /// by the Cartesian rotation (including its determinant for improper
-    /// operations, as a polar vector) and added to the result at `b`. The
-    /// average is taken over [`Symmetry::spatial_operations`]. When the group
-    /// was filtered for a k mesh, its spatial operations are the same group
-    /// used for the k reduction.
+    /// by the full Cartesian rotation (improper operations are not replaced by
+    /// their proper part, as appropriate for a polar vector) and added to the
+    /// result at `b`. The average is taken over
+    /// [`Symmetry::spatial_operations`]. When the group was filtered for a k
+    /// mesh, these are the spatial projection of the accepted reduction
+    /// records, with the same atom maps and translations.
     ///
     /// # Errors
     ///
@@ -178,8 +190,9 @@ impl Symmetry {
     /// Each operation transforms the tensor as `R^T sigma R` with its
     /// Cartesian rotation `R`; the group average is then made symmetric in the
     /// off-diagonal components. The average uses
-    /// [`Symmetry::spatial_operations`], the same group as the k reduction
-    /// when the symmetry was filtered for a k mesh.
+    /// [`Symmetry::spatial_operations`], the spatial projection of the
+    /// accepted k-reduction records when the symmetry was filtered for a k
+    /// mesh.
     ///
     /// # Examples
     ///

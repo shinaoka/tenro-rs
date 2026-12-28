@@ -686,6 +686,11 @@ pub enum SymmetryError {
         /// Number of force vectors supplied.
         forces: usize,
     },
+    /// A rotated G vector does not fit in `i32` components.
+    GVectorOverflow {
+        /// Original integer reciprocal-lattice vector.
+        vector: [i32; 3],
+    },
 }
 
 impl fmt::Display for SymmetryError {
@@ -761,6 +766,10 @@ impl fmt::Display for SymmetryError {
             Self::ForceCountMismatch { atoms, forces } => {
                 write!(f, "got {forces} force vectors for {atoms} atoms")
             }
+            Self::GVectorOverflow { vector } => write!(
+                f,
+                "rotated image of G vector {vector:?} does not fit in i32 components"
+            ),
         }
     }
 }

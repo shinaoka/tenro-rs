@@ -170,7 +170,7 @@ fn check_g_vector_action(cell: &Cell) {
     for g in vectors {
         let g_cart = cell.reciprocal_to_cartesian([g[0] as f64, g[1] as f64, g[2] as f64]);
         for operation in symmetry.operations() {
-            let image = operation.map_g_vector(g);
+            let image = operation.map_g_vector(g).unwrap();
             let image_cart =
                 cell.reciprocal_to_cartesian([image[0] as f64, image[1] as f64, image[2] as f64]);
             let rotated = mat_vec(operation.cartesian_rotation(), g_cart);
@@ -180,8 +180,8 @@ fn check_g_vector_action(cell: &Cell) {
             for right in symmetry.operations() {
                 let composed = composed_operation(&symmetry, left, right);
                 assert_eq!(
-                    composed.map_g_vector(g),
-                    left.map_g_vector(right.map_g_vector(g))
+                    composed.map_g_vector(g).unwrap(),
+                    left.map_g_vector(right.map_g_vector(g).unwrap()).unwrap()
                 );
             }
         }
@@ -208,10 +208,10 @@ fn g_vector_phase_is_consistent_with_images_and_group_composition() {
         let symmetry = Symmetry::new(cell, &SymmetryOptions::new(1e-5)).unwrap();
         for g in vectors {
             for operation in symmetry.operations() {
-                let image = operation.map_g_vector(g);
+                let image = operation.map_g_vector(g).unwrap();
                 let phase = operation.g_vector_phase(image);
                 assert_close(phase[0] * phase[0] + phase[1] * phase[1], 1.0, 1e-12);
-                let negated = operation.map_g_vector([-g[0], -g[1], -g[2]]);
+                let negated = operation.map_g_vector([-g[0], -g[1], -g[2]]).unwrap();
                 assert_eq!(negated, [-image[0], -image[1], -image[2]]);
                 let negated_phase = operation.g_vector_phase(negated);
                 assert_complex_close(negated_phase, [phase[0], -phase[1]], 1e-12);
@@ -219,9 +219,9 @@ fn g_vector_phase_is_consistent_with_images_and_group_composition() {
             for left in symmetry.operations() {
                 for right in symmetry.operations() {
                     let composed = composed_operation(&symmetry, left, right);
-                    let image_right = right.map_g_vector(g);
-                    let image = left.map_g_vector(image_right);
-                    assert_eq!(image, composed.map_g_vector(g));
+                    let image_right = right.map_g_vector(g).unwrap();
+                    let image = left.map_g_vector(image_right).unwrap();
+                    assert_eq!(image, composed.map_g_vector(g).unwrap());
                     let product = cmul(
                         left.g_vector_phase(image),
                         right.g_vector_phase(image_right),
@@ -405,6 +405,74 @@ fn spatial_operations_collapse_time_reversal_duplicates() {
             assert_vec_close(forces[map[atom]], expected, 1e-12);
         }
     }
+}
+
+#[test]
+fn g_vector_phase_has_an_independent_non_real_value() {
+    let cell = Cell::new(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        vec![Atom::new([0.125, 0.0, 0.0], 0).unwrap()],
+    )
+    .unwrap();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let inversion = symmetry
+        .operations()
+        .iter()
+        .find(|operation| operation.rotation() == [[-1, 0, 0], [0, -1, 0], [0, 0, -1]])
+        .expect("inversion about the atom");
+    assert_vec_close(inversion.translation(), [0.25, 0.0, 0.0], 1e-12);
+    let g = [1, 0, 0];
+    let image = inversion.map_g_vector(g).unwrap();
+    assert_eq!(image, [-1, 0, 0]);
+    assert_complex_close(inversion.g_vector_phase(image), [0.0, 1.0], 1e-12);
+    assert_complex_close(inversion.g_vector_phase(g), [0.0, -1.0], 1e-12);
+}
+
+#[test]
+fn g_vector_overflow_is_rejected() {
+    let cell = simple_cubic();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let inversion = symmetry
+        .operations()
+        .iter()
+        .find(|operation| operation.rotation() == [[-1, 0, 0], [0, -1, 0], [0, 0, -1]])
+        .unwrap();
+    assert_eq!(
+        inversion.map_g_vector([i32::MIN, 0, 0]),
+        Err(SymmetryError::GVectorOverflow {
+            vector: [i32::MIN, 0, 0]
+        })
+    );
+}
+
+#[test]
+fn identity_only_group_returns_the_symmetric_part_of_stress() {
+    let cell = Cell::new(
+        [[1.0, 0.0, 0.0], [0.13, 1.1, 0.0], [0.07, 0.19, 1.2]],
+        vec![
+            Atom::new([0.123, 0.456, 0.789], 0).unwrap(),
+            Atom::new([0.271, 0.314, 0.198], 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    assert_eq!(symmetry.len(), 1);
+    let mut stress = [[1.0, 2.0, 0.5], [4.0, 5.0, 0.25], [0.0, 0.75, 6.0]];
+    symmetry.symmetrize_stress(&mut stress);
+    assert_vec_close(stress[0], [1.0, 3.0, 0.25], 1e-12);
+    assert_vec_close(stress[1], [3.0, 5.0, 0.5], 1e-12);
+    assert_vec_close(stress[2], [0.25, 0.5, 6.0], 1e-12);
+}
+
+#[test]
+fn gamma_mesh_filter_keeps_time_reversal_duplicates_before_spatial_projection() {
+    let cell = zincblende();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
+    let filtered = symmetry.filter_for_uniform_mesh(&mesh).unwrap();
+    let spatial = filtered.spatial_operations();
+    assert_eq!(filtered.len(), 2 * spatial.len());
+    assert_eq!(spatial.len(), symmetry.len());
 }
 
 #[test]
