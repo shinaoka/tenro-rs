@@ -641,6 +641,27 @@ impl OverlapTransform {
     ///
     /// Returns [`PairTransformError`] for invalid mesh parameters, mismatched
     /// partial-wave arrays, or a radial spline/transform failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::transform::OverlapTransform;
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(16, 0.0, 1.0).unwrap();
+    /// let phi: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let smooth = vec![0.0; grid.len()];
+    /// let overlap = OverlapTransform::from_partial_waves(
+    ///     &grid,
+    ///     &[0],
+    ///     &[phi],
+    ///     &[smooth],
+    ///     1.0,
+    ///     0.05,
+    /// )
+    /// .unwrap();
+    /// assert!(overlap.monopole_moment(0, 0).unwrap() > 0.0);
+    /// ```
     pub fn from_partial_waves(
         grid: &RadialGrid,
         channel_l: &[usize],
@@ -776,37 +797,110 @@ macro_rules! impl_pair_transform_methods {
                 }
                 self.inner.radial_value(channel_i, channel_j, 0, 0.0)
             }
-
-            /// Evaluates the reciprocal-space kernel
-            /// `Q_{ij}(q) = 4 pi sum_L (-i)^l Y_L(qhat) G_{ijL} F^l_{ij}(q)`.
-            ///
-            /// `channel_i` and `channel_j` are radial channels, `mu_i` and
-            /// `mu_j` select components of their real harmonics, and `vector`
-            /// is the Cartesian reciprocal vector (`G` or `b`). At the zero
-            /// vector the direction is undefined and the kernel returns the
-            /// monopole limit `delta_{l_i l_j} delta_{mu_i mu_j} q_ij`.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`PairTransformError`] for invalid channels or
-            /// components, a non-finite vector, an angular momentum above
-            /// [`MAX_HARMONIC_L`], a Gaunt/harmonic failure, or a vector
-            /// outside the table's `q` range.
-            pub fn q_value(
-                &self,
-                gaunt: &GauntTable,
-                channel_i: usize,
-                mu_i: usize,
-                channel_j: usize,
-                mu_j: usize,
-                vector: [f64; 3],
-            ) -> Result<ComplexValue, PairTransformError> {
-                self.inner
-                    .q_value(gaunt, channel_i, mu_i, channel_j, mu_j, vector)
-            }
         }
     };
 }
 
 impl_pair_transform_methods!(AugmentationTransform);
 impl_pair_transform_methods!(OverlapTransform);
+
+impl AugmentationTransform {
+    /// Evaluates the reciprocal-space kernel `Q(G)`:
+    /// `Q_{ij}(q) = 4 pi sum_L (-i)^l Y_L(qhat) G_{ijL} F^l_{ij}(q)`.
+    ///
+    /// `channel_i` and `channel_j` are radial channels, `mu_i` and `mu_j`
+    /// select components of their real harmonics, and `vector` is the
+    /// Cartesian reciprocal vector `G`. At the zero vector the direction is
+    /// undefined and the kernel returns the monopole limit
+    /// `delta_{l_i l_j} delta_{mu_i mu_j} q_ij`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PairTransformError`] for invalid channels or components, a
+    /// non-finite vector, an angular momentum above [`MAX_HARMONIC_L`], a
+    /// Gaunt/harmonic failure, or a vector outside the table's `q` range.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::transform::{AugmentationTransform, PairRadialFunction};
+    /// use tenro_atomdata::{GauntTable, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(16, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let augmentation = AugmentationTransform::from_pair_functions(
+    ///     &grid,
+    ///     &[0],
+    ///     &[PairRadialFunction { channel_i: 0, channel_j: 0, l: 0, values }],
+    ///     1.0,
+    ///     0.05,
+    /// )
+    /// .unwrap();
+    /// let gaunt = GauntTable::new(0, 0).unwrap();
+    /// let q0 = augmentation.q_value(&gaunt, 0, 0, 0, 0, [0.0, 0.0, 0.0]).unwrap();
+    /// assert!((q0.re - augmentation.monopole_moment(0, 0).unwrap()).abs() < 1e-12);
+    /// ```
+    pub fn q_value(
+        &self,
+        gaunt: &GauntTable,
+        channel_i: usize,
+        mu_i: usize,
+        channel_j: usize,
+        mu_j: usize,
+        vector: [f64; 3],
+    ) -> Result<ComplexValue, PairTransformError> {
+        self.inner
+            .q_value(gaunt, channel_i, mu_i, channel_j, mu_j, vector)
+    }
+}
+
+impl OverlapTransform {
+    /// Evaluates the reciprocal-space kernel `Q(b)`:
+    /// `Q_{ij}(q) = 4 pi sum_L (-i)^l Y_L(qhat) G_{ijL} F^l_{ij}(q)`.
+    ///
+    /// `channel_i` and `channel_j` are radial channels, `mu_i` and `mu_j`
+    /// select components of their real harmonics, and `vector` is the
+    /// Cartesian reciprocal vector `b`. At the zero vector the direction is
+    /// undefined and the kernel returns the monopole limit
+    /// `delta_{l_i l_j} delta_{mu_i mu_j} q_ij`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PairTransformError`] for invalid channels or components, a
+    /// non-finite vector, an angular momentum above [`MAX_HARMONIC_L`], a
+    /// Gaunt/harmonic failure, or a vector outside the table's `q` range.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::transform::OverlapTransform;
+    /// use tenro_atomdata::{GauntTable, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(16, 0.0, 1.0).unwrap();
+    /// let phi: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+    /// let overlap = OverlapTransform::from_partial_waves(
+    ///     &grid,
+    ///     &[0],
+    ///     &[phi],
+    ///     &[vec![0.0; grid.len()]],
+    ///     1.0,
+    ///     0.05,
+    /// )
+    /// .unwrap();
+    /// let gaunt = GauntTable::new(0, 0).unwrap();
+    /// let q0 = overlap.q_value(&gaunt, 0, 0, 0, 0, [0.0, 0.0, 0.0]).unwrap();
+    /// assert!((q0.re - overlap.monopole_moment(0, 0).unwrap()).abs() < 1e-12);
+    /// ```
+    pub fn q_value(
+        &self,
+        gaunt: &GauntTable,
+        channel_i: usize,
+        mu_i: usize,
+        channel_j: usize,
+        mu_j: usize,
+        vector: [f64; 3],
+    ) -> Result<ComplexValue, PairTransformError> {
+        self.inner
+            .q_value(gaunt, channel_i, mu_i, channel_j, mu_j, vector)
+    }
+}

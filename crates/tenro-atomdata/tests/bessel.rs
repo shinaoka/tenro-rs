@@ -132,6 +132,35 @@ fn interpolated_transform_is_accurate_on_documented_mesh() {
 }
 
 #[test]
+fn interpolated_diffuse_and_non_s_gaussians_are_accurate_on_documented_mesh() {
+    let grid = RadialGrid::linear(2001, 0.0, 20.0).unwrap();
+    for (l, a, q_max) in [(0usize, 0.1, 2.0), (2, 0.5, 3.0)] {
+        let values = gaussian_values(&grid, l, a);
+        let table = BesselTransformTable::new(&grid, &values, l, q_max, DEFAULT_Q_SPACING).unwrap();
+        let dq = table.q_spacing();
+        for k in 0..((q_max / dq) as usize) {
+            let q = (k as f64 + 0.37) * dq;
+            let exact = gaussian_transform(l, a, q);
+            let got = table.value(q).unwrap();
+            let relative = (got - exact).abs() / exact.abs();
+            assert!(
+                relative < 1e-9,
+                "l={l} a={a} q={q}: got {got:.17e}, exact {exact:.17e}, relative {relative:.3e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn q_spacing_reports_the_effective_step() {
+    let grid = gaussian_grid();
+    let values = gaussian_values(&grid, 0, 1.0);
+    let table = BesselTransformTable::new(&grid, &values, 0, 1.0, 0.3).unwrap();
+    assert!((table.q_spacing() - 0.25).abs() < 1e-15);
+    assert_eq!(table.len(), 5);
+}
+
+#[test]
 fn table_range_and_mesh_validation_are_typed() {
     let grid = gaussian_grid();
     let values = gaussian_values(&grid, 0, 1.0);
