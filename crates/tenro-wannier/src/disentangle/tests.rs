@@ -551,8 +551,7 @@ fn frozen_state_stays_in_and_excluded_state_stays_out_when_spread_prefers_otherw
     .unwrap();
     assert!(result.converged, "{result:?}");
     // Subspace projector P = U U^dagger.
-    for k in 0..n_k {
-        let u = &result.unitaries[k];
+    for (k, u) in result.unitaries.iter().enumerate().take(n_k) {
         let projector = matmul(u, &adjoint(u));
         assert!((projector.get(0, 0).re - 1.0).abs() < 1e-10);
         for other in 1..n_band {
