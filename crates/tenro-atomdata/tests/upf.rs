@@ -1,0 +1,720 @@
+use tenro_atomdata::RadialGrid;
+use tenro_atomdata::dataset;
+use tenro_atomdata::species::{Augmentation, Convention, DatasetKind, Provenance, XcLabel};
+use tenro_atomdata::upf::{UpfError, UpfWarning, from_file_with_warnings, from_str};
+
+fn format_values(values: &[f64]) -> String {
+    values
+        .iter()
+        .map(|value| format!("{value:.16e}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn linear_grid(n: usize, r0: f64, r_max: f64) -> (Vec<f64>, Vec<f64>, RadialGrid) {
+    let dr = (r_max - r0) / (n - 1) as f64;
+    let r: Vec<f64> = (0..n).map(|i| r0 + i as f64 * dr).collect();
+    let rab = vec![dr; n];
+    let grid = RadialGrid::new(r.clone(), rab.clone()).unwrap();
+    (r, rab, grid)
+}
+
+fn normalized_rhoatom(grid: &RadialGrid, z: f64) -> Vec<f64> {
+    let raw: Vec<f64> = grid
+        .r()
+        .iter()
+        .map(|&radius| radius * radius * (-radius).exp())
+        .collect();
+    let integral = grid.integrate(&raw).unwrap();
+    raw.into_iter().map(|value| z * value / integral).collect()
+}
+
+struct NcSpec {
+    header_attrs: String,
+    projectors: Vec<(usize, usize, Vec<f64>)>,
+    dij: Vec<f64>,
+    spin_orbit: String,
+    extra_sections: String,
+    zero_origin: bool,
+}
+
+fn nc_upf(spec: NcSpec) -> String {
+    let (r, rab, grid) = if spec.zero_origin {
+        linear_grid(9, 0.0, 4.0)
+    } else {
+        linear_grid(9, 0.5, 4.5)
+    };
+    let local: Vec<f64> = r
+        .iter()
+        .map(|&radius| {
+            if radius == 0.0 {
+                -2.0 / r[1]
+            } else {
+                -2.0 / radius
+            }
+        })
+        .collect();
+    let rhoatom = normalized_rhoatom(&grid, 1.0);
+    let mut betas = String::new();
+    for (index, (l, cutoff, raw)) in spec.projectors.iter().enumerate() {
+        betas.push_str(&format!(
+            r#"<PP_BETA.{} index="{}" label="P" angular_momentum="{}" cutoff_radius_index="{}">{}</PP_BETA.{}>"#,
+            index + 1,
+            index + 1,
+            l,
+            cutoff,
+            format_values(raw),
+            index + 1
+        ));
+    }
+    format!(
+        r#"<UPF version="2.0.1">
+  <PP_HEADER {} number_of_wfc="0" number_of_proj="{}"/>
+  <PP_MESH mesh="9">
+    <PP_R>{}</PP_R>
+    <PP_RAB>{}</PP_RAB>
+  </PP_MESH>
+  {}
+  <PP_LOCAL>{}</PP_LOCAL>
+  <PP_NONLOCAL>
+    {}
+    <PP_DIJ>{}</PP_DIJ>
+  </PP_NONLOCAL>
+  {}
+  <PP_RHOATOM>{}</PP_RHOATOM>
+</UPF>"#,
+        spec.header_attrs,
+        spec.projectors.len(),
+        format_values(&r),
+        format_values(&rab),
+        spec.extra_sections,
+        format_values(&local),
+        betas,
+        format_values(&spec.dij),
+        spec.spin_orbit,
+        format_values(&rhoatom),
+    )
+}
+
+fn base_nc_header(extra: &str) -> String {
+    format!(
+        r#"element="H" pseudo_type="NC" relativistic="scalar"
+    is_ultrasoft="F" is_paw="F" is_coulomb="F" has_so="F" has_wfc="F"
+    has_gipaw="F" core_correction="false" functional="PBE" z_valence="1.0"
+    l_max="1" l_max_rho="0" l_local="0" mesh_size="9" {extra}"#
+    )
+}
+
+fn full_rel_header() -> String {
+    base_nc_header("")
+        .replace("relativistic=\"scalar\"", "relativistic=\"full\"")
+        .replace("has_so=\"F\"", "has_so=\"true\"")
+}
+
+fn single_channel_nc() -> NcSpec {
+    let (r, _, _) = linear_grid(9, 0.5, 4.5);
+    let beta: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-radius * radius).exp())
+        .collect();
+    NcSpec {
+        header_attrs: base_nc_header(""),
+        projectors: vec![(0, 6, beta)],
+        dij: vec![0.5],
+        spin_orbit: String::new(),
+        extra_sections: String::new(),
+        zero_origin: false,
+    }
+}
+
+#[test]
+fn reads_reference_paw_file() {
+    let Some(path) = dataset::test_file("Si.pbe-n-kjpaw_psl.1.0.0.UPF").expect("lookup") else {
+        return;
+    };
+    let (species, warnings) = from_file_with_warnings(&path).expect("read PAW file");
+    assert!(warnings.is_empty());
+    assert_eq!(species.kind, DatasetKind::Paw);
+    assert_eq!(species.convention, Convention::Augmented);
+    assert_eq!(species.projectors.len(), 6);
+    assert_eq!(species.z_valence, 4.0);
+    assert_eq!(species.nuclear_charge, 14.0);
+    assert_eq!(species.xc, XcLabel::Pbe);
+    assert!(species.core.is_some());
+    assert!(species.paw.is_some());
+    let Some(Augmentation::Pairwise {
+        cutoff_index,
+        q_ijl,
+    }) = &species.augmentation
+    else {
+        panic!("PAW must use pairwise augmentation");
+    };
+    // PP_AUGMENTATION cutoff_r_index="837" is a one-based endpoint.
+    assert_eq!(*cutoff_index, 836);
+    assert_eq!(q_ijl.len(), 34);
+    // PP_BETA cutoff_radius_index="829" is kept apart from the augmentation cutoff.
+    for projector in &species.projectors {
+        assert!(projector.radial[829..].iter().all(|&value| value == 0.0));
+        assert!(projector.radial[..829].iter().any(|&value| value != 0.0));
+    }
+    let waves = species.paw.as_ref().unwrap();
+    assert_eq!(waves.all_electron.len(), 6);
+    assert_eq!(waves.smooth.len(), 6);
+    let occupations = waves.reference_occupations.as_ref().unwrap();
+    assert_eq!(occupations.len(), 6);
+    assert!((occupations[2] - 2.0 / 3.0).abs() < 1e-14);
+    assert_eq!(species.atomic.orbitals.len(), 2);
+    assert_eq!(species.atomic.orbitals[0].occupation, Some(2.0));
+    assert_eq!(species.atomic.orbitals[1].occupation, Some(2.0));
+    assert!(matches!(
+        &species.provenance,
+        Provenance::File { name, sha256 }
+            if name == "Si.pbe-n-kjpaw_psl.1.0.0.UPF" && sha256.len() == 64
+    ));
+}
+
+#[test]
+fn reads_reference_ultrasoft_file_without_partial_waves() {
+    let Some(path) = dataset::test_file("Si.pbe-n-rrkjus_psl.1.0.0.UPF").expect("lookup") else {
+        return;
+    };
+    let (species, warnings) = from_file_with_warnings(&path).expect("read ultrasoft file");
+    assert!(warnings.is_empty());
+    assert_eq!(species.kind, DatasetKind::Ultrasoft);
+    assert_eq!(species.projectors.len(), 6);
+    assert!(species.core.is_some());
+    assert!(species.paw.is_none());
+    let Some(Augmentation::Pairwise { q_ijl, .. }) = &species.augmentation else {
+        panic!("ultrasoft data must use pairwise augmentation");
+    };
+    assert_eq!(q_ijl.len(), 34);
+    assert_eq!(species.atomic.orbitals.len(), 2);
+    assert_eq!(species.atomic.orbitals[0].occupation, Some(2.0));
+}
+
+#[test]
+fn reads_reference_norm_conserving_file_without_partial_waves() {
+    let Some(path) = dataset::test_file("Si.pw-mt_fhi.UPF").expect("lookup") else {
+        return;
+    };
+    let (species, warnings) = from_file_with_warnings(&path).expect("read norm-conserving file");
+    assert!(warnings.is_empty());
+    assert_eq!(species.kind, DatasetKind::NormConserving);
+    assert_eq!(species.projectors.len(), 3);
+    assert_eq!(species.projectors[2].l, 3);
+    assert!(species.core.is_none());
+    assert!(species.augmentation.is_none());
+    assert!(species.paw.is_none());
+    assert_eq!(species.xc, XcLabel::LdaPw);
+    for projector in &species.projectors {
+        assert!(projector.radial[345..].iter().all(|&value| value == 0.0));
+    }
+    assert_eq!(species.atomic.orbitals.len(), 4);
+}
+
+#[test]
+fn rejects_non_upf_input() {
+    let error = from_str("<not-upf/>").unwrap_err();
+    assert!(matches!(error, UpfError::UnsupportedVersion { .. }));
+}
+
+#[test]
+fn ignores_nlcc_when_flag_is_off_and_warns() {
+    let mut spec = single_channel_nc();
+    spec.extra_sections = "<PP_NLCC>1 2 3 4 5 6 7 8 9</PP_NLCC>".to_owned();
+    let (species, warnings) = tenro_atomdata::upf::from_str_with_warnings(&nc_upf(spec)).unwrap();
+    assert!(species.core.is_none());
+    assert_eq!(
+        warnings,
+        vec![UpfWarning::IgnoredNlcc {
+            element: "H".to_owned()
+        }]
+    );
+}
+
+#[test]
+fn reads_zero_origin_grid_and_uses_the_limit() {
+    let (r, _, _) = linear_grid(9, 0.0, 4.0);
+    let mut spec = single_channel_nc();
+    spec.zero_origin = true;
+    spec.projectors = vec![
+        (0, 9, r.clone()),
+        (1, 9, r.iter().map(|&radius| radius * radius).collect()),
+    ];
+    spec.dij = vec![0.5, 0.0, 0.0, 0.5];
+    let species = from_str(&nc_upf(spec)).expect("zero-origin file");
+    assert_eq!(species.grid.first(), 0.0);
+    for (index, &radius) in species.grid.r().iter().enumerate() {
+        assert!((species.projectors[0].radial[index] - 1.0).abs() < 1e-14);
+        assert!((species.projectors[1].radial[index] - radius).abs() < 1e-14);
+    }
+    assert_eq!(species.projectors[1].radial[0], 0.0);
+    assert!(species.atomic.density.iter().all(|value| value.is_finite()));
+}
+
+#[test]
+fn accepts_two_p_channels_with_off_diagonal_d_ion() {
+    let (r, _, _) = linear_grid(9, 0.5, 4.5);
+    let beta: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-radius * radius).exp())
+        .collect();
+    let mut spec = single_channel_nc();
+    spec.header_attrs = base_nc_header("").replace("l_max=\"1\"", "l_max=\"2\"");
+    spec.projectors = vec![
+        (1, 6, beta.clone()),
+        (1, 6, beta.iter().map(|&value| 0.5 * value).collect()),
+    ];
+    spec.dij = vec![0.5, 0.2, 0.2, 0.4];
+    let species = from_str(&nc_upf(spec)).expect("two p channels");
+    assert_eq!(species.projectors.len(), 2);
+    assert_eq!(species.d_ion.get(0, 1), 0.1);
+    assert_eq!(species.d_ion.get(1, 0), 0.1);
+}
+
+#[test]
+fn rejects_d_ion_coupling_across_l_or_j() {
+    let (r, _, _) = linear_grid(9, 0.5, 4.5);
+    let beta: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-radius * radius).exp())
+        .collect();
+    let mut spec = single_channel_nc();
+    spec.projectors = vec![(0, 6, beta.clone()), (1, 6, beta.clone())];
+    spec.dij = vec![0.5, 0.1, 0.1, 0.4];
+    let error = from_str(&nc_upf(spec)).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::CheckFailed {
+            check: "D_ion channel coupling",
+            ..
+        }
+    ));
+
+    let spin_orbit = r#"<PP_SPIN_ORB>
+    <PP_RELBETA.1 index="1" lll="1" jjj="0.5"/>
+    <PP_RELBETA.2 index="2" lll="1" jjj="1.5"/>
+  </PP_SPIN_ORB>"#;
+    let mut spec = single_channel_nc();
+    spec.header_attrs = full_rel_header();
+    spec.projectors = vec![(1, 6, beta.clone()), (1, 6, beta)];
+    spec.dij = vec![0.5, 0.1, 0.1, 0.4];
+    spec.spin_orbit = spin_orbit.to_owned();
+    let error = from_str(&nc_upf(spec)).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::CheckFailed {
+            check: "D_ion channel coupling",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn keeps_relativistic_j_labels() {
+    let (r, _, _) = linear_grid(9, 0.5, 4.5);
+    let beta: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-radius * radius).exp())
+        .collect();
+    let spin_orbit = r#"<PP_SPIN_ORB>
+    <PP_RELBETA.1 index="1" lll="1" jjj="0.5"/>
+    <PP_RELBETA.2 index="2" lll="1" jjj="1.5"/>
+  </PP_SPIN_ORB>"#;
+    let mut spec = single_channel_nc();
+    spec.header_attrs = full_rel_header();
+    spec.projectors = vec![(1, 6, beta.clone()), (1, 6, beta)];
+    spec.dij = vec![0.5, 0.0, 0.0, 0.4];
+    spec.spin_orbit = spin_orbit.to_owned();
+    let species = from_str(&nc_upf(spec)).expect("relativistic file");
+    assert_eq!(species.projectors[0].j, Some(0.5));
+    assert_eq!(species.projectors[1].j, Some(1.5));
+}
+
+#[test]
+fn rejects_semilocal_coulomb_and_gipaw_only_kinds() {
+    let mut spec = single_channel_nc();
+    spec.header_attrs = base_nc_header("").replace("pseudo_type=\"NC\"", "pseudo_type=\"SL\"");
+    spec.projectors.clear();
+    spec.dij.clear();
+    let error = from_str(&nc_upf(spec)).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::UnsupportedKind { kind, .. } if kind == "semilocal"
+    ));
+
+    let mut spec = single_channel_nc();
+    spec.header_attrs = base_nc_header("").replace("is_coulomb=\"F\"", "is_coulomb=\"true\"");
+    let error = from_str(&nc_upf(spec)).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::UnsupportedKind { kind, .. } if kind == "Coulomb"
+    ));
+
+    let header = base_nc_header("").replace("has_gipaw=\"F\"", "has_gipaw=\"true\"");
+    let text = format!(
+        r#"<UPF version="2.0.1"><PP_HEADER {header} number_of_wfc="0" number_of_proj="0"/><PP_GIPAW/></UPF>"#
+    );
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::UnsupportedKind { kind, .. } if kind == "GIPAW-only"
+    ));
+}
+
+#[test]
+fn damaged_files_return_typed_errors_naming_the_element() {
+    let mut spec = single_channel_nc();
+    spec.header_attrs = base_nc_header("").replace("element=\"H\" ", "");
+    let error = from_str(&nc_upf(spec)).unwrap_err();
+    assert!(matches!(error, UpfError::MissingElement { .. }));
+
+    let mut text = nc_upf(single_channel_nc());
+    let r_line = text
+        .split("<PP_R>")
+        .nth(1)
+        .unwrap()
+        .split("</PP_R>")
+        .next()
+        .unwrap()
+        .to_owned();
+    text = text.replace(&r_line, "0.5 1.0");
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::WrongLength { ref element, .. } if element == "H"
+    ));
+
+    let mut text = nc_upf(single_channel_nc());
+    let local = text
+        .split("<PP_LOCAL>")
+        .nth(1)
+        .unwrap()
+        .split("</PP_LOCAL>")
+        .next()
+        .unwrap()
+        .to_owned();
+    text = text.replace(&local, "not-a-number");
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::InvalidNumber { ref element, ref token, .. }
+            if element == "H" && token == "not-a-number"
+    ));
+}
+
+fn us_fixture(q_override: Option<f64>, legacy_polynomial: bool) -> String {
+    let (r, rab, grid) = linear_grid(21, 0.25, 4.25);
+    let local: Vec<f64> = r.iter().map(|&radius| -2.0 / radius).collect();
+    let rhoatom = normalized_rhoatom(&grid, 1.0);
+    let beta: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-radius * radius).exp())
+        .collect();
+    let cutoff_count = 15;
+    let (weighted, q0_values, polynomial_sections, q_with_l) = if legacy_polynomial {
+        let c0 = 1.0;
+        let c1 = -0.5;
+        let inner = 1.5;
+        let expected: Vec<f64> = r.iter().map(|&radius| c0 + c1 * radius * radius).collect();
+        let effective: Vec<f64> = r
+            .iter()
+            .zip(&expected)
+            .map(|(&radius, &value)| radius * radius * value)
+            .collect();
+        let stored: Vec<f64> = r
+            .iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if radius < inner {
+                    0.0
+                } else {
+                    radius * radius * expected[index]
+                }
+            })
+            .collect();
+        (
+            effective,
+            stored,
+            format!(
+                r#"<PP_RINNER>{}</PP_RINNER><PP_QFCOEFF>{}</PP_QFCOEFF>"#,
+                format_values(&[inner]),
+                format_values(&[c0, c1])
+            ),
+            false,
+        )
+    } else {
+        let q_values: Vec<f64> = r
+            .iter()
+            .map(|&radius| radius * radius * (-radius * radius).exp())
+            .collect();
+        (q_values.clone(), q_values, String::new(), true)
+    };
+    let q0 = q_override.unwrap_or_else(|| grid.integrate(&weighted).unwrap());
+    let augmentation = if q_with_l {
+        format!(
+            r#"<PP_AUGMENTATION q_with_l="true" nqf="0" nqlc="1" cutoff_r_index="19">
+      <PP_Q>{}</PP_Q>
+      <PP_QIJL.1.1.0 first_index="1" second_index="1" composite_index="1" angular_momentum="0">{}</PP_QIJL.1.1.0>
+    </PP_AUGMENTATION>"#,
+            format_values(&[q0]),
+            format_values(&q0_values)
+        )
+    } else {
+        format!(
+            r#"<PP_AUGMENTATION q_with_l="false" nqf="2" nqlc="1" cutoff_r_index="19">
+      <PP_Q>{}</PP_Q>
+      {}
+      <PP_QIJ.1.1 first_index="1" second_index="1" composite_index="1">{}</PP_QIJ.1.1>
+    </PP_AUGMENTATION>"#,
+            format_values(&[q0]),
+            polynomial_sections,
+            format_values(&q0_values)
+        )
+    };
+    format!(
+        r#"<UPF version="2.0.1">
+  <PP_HEADER element="H" pseudo_type="USPP" relativistic="scalar"
+    is_ultrasoft="true" is_paw="false" is_coulomb="false" has_so="false"
+    has_wfc="false" has_gipaw="false" core_correction="false" functional="PBE"
+    z_valence="1.0" l_max="0" l_max_rho="0" l_local="0" mesh_size="21"
+    number_of_wfc="0" number_of_proj="1"/>
+  <PP_MESH mesh="21">
+    <PP_R>{}</PP_R>
+    <PP_RAB>{}</PP_RAB>
+  </PP_MESH>
+  <PP_LOCAL>{}</PP_LOCAL>
+  <PP_NONLOCAL>
+    <PP_BETA.1 index="1" label="S" angular_momentum="0" cutoff_radius_index="{}">{}</PP_BETA.1>
+    <PP_DIJ>0.5</PP_DIJ>
+    {}
+  </PP_NONLOCAL>
+  <PP_RHOATOM>{}</PP_RHOATOM>
+</UPF>"#,
+        format_values(&r),
+        format_values(&rab),
+        format_values(&local),
+        cutoff_count,
+        format_values(&beta),
+        augmentation,
+        format_values(&rhoatom),
+    )
+}
+
+#[test]
+fn reads_ultrasoft_and_legacy_qij_with_polynomial_coefficients() {
+    let species = from_str(&us_fixture(None, false)).expect("US QIJL file");
+    assert_eq!(species.kind, DatasetKind::Ultrasoft);
+    let Some(Augmentation::Pairwise {
+        cutoff_index,
+        q_ijl,
+    }) = &species.augmentation
+    else {
+        panic!("missing augmentation");
+    };
+    assert_eq!(*cutoff_index, 18);
+    assert_eq!(q_ijl.len(), 1);
+
+    let species = from_str(&us_fixture(None, true)).expect("US legacy QIJ file");
+    let Some(Augmentation::Pairwise { q_ijl, .. }) = &species.augmentation else {
+        panic!("missing augmentation");
+    };
+    assert_eq!(q_ijl.len(), 1);
+    let r = species.grid.r();
+    for (index, &radius) in r.iter().enumerate() {
+        let expected = 1.0 - 0.5 * radius * radius;
+        assert!(
+            (q_ijl[0].values[index] - expected).abs() < 1e-10,
+            "Q(r={radius}) = {}, expected {expected}",
+            q_ijl[0].values[index]
+        );
+    }
+}
+
+#[test]
+fn rejects_bad_polynomial_dimensions_and_ignores_numeric_comments() {
+    let text = us_fixture(None, true).replace("nqlc=\"1\"", "nqlc=\"0\"");
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::InvalidAttribute {
+            ref attribute,
+            ..
+        } if attribute == "nqlc"
+    ));
+
+    let text = us_fixture(None, true);
+    let start = text.find("<PP_RINNER>").unwrap() + "<PP_RINNER>".len();
+    let end = start + text[start..].find("</PP_RINNER>").unwrap();
+    let text = format!("{}<!-- empty -->{}", &text[..start], &text[end..]);
+    let error = from_str(&text).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::WrongLength {
+            ref section,
+            ..
+        } if section == "PP_RINNER"
+    ));
+
+    let text = nc_upf(single_channel_nc())
+        .replace("</PP_R>", "<!-- a comment inside a numeric body --></PP_R>");
+    from_str(&text).expect("numeric body with a comment");
+}
+
+#[test]
+fn ultrasoft_q_check_fails_for_inconsistent_pp_q() {
+    let error = from_str(&us_fixture(Some(123.0), false)).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::CheckFailed {
+            check: "integral of Q^0 against PP_Q",
+            ..
+        }
+    ));
+}
+
+fn paw_fixture(projector_scale: f64) -> String {
+    let (r, rab, grid) = linear_grid(21, 0.25, 4.25);
+    let local: Vec<f64> = r.iter().map(|&radius| -2.0 / radius).collect();
+    let rhoatom = normalized_rhoatom(&grid, 1.0);
+    let smooth: Vec<f64> = r.iter().map(|&radius| (-radius * radius).exp()).collect();
+    let all_electron: Vec<f64> = r
+        .iter()
+        .map(|&radius| (1.0 + 0.3 * radius) * (-radius * radius).exp())
+        .collect();
+    let beta_cutoff_count = 15;
+    let normalization_values: Vec<f64> = r
+        .iter()
+        .zip(&smooth)
+        .map(|(&radius, &value)| radius * radius * value * value)
+        .collect();
+    let normalization: f64 = (0..beta_cutoff_count)
+        .map(|index| {
+            let weight = if index == 0 || index == beta_cutoff_count - 1 {
+                1.0 / 3.0
+            } else if index % 2 == 1 {
+                4.0 / 3.0
+            } else {
+                2.0 / 3.0
+            };
+            weight * normalization_values[index] * 0.2
+        })
+        .sum();
+    let projector: Vec<f64> = r
+        .iter()
+        .zip(&smooth)
+        .map(|(&radius, &value)| radius * projector_scale * value / normalization)
+        .collect();
+    let cutoff_count = 19;
+    let difference: Vec<f64> = r
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| {
+            if index < cutoff_count {
+                radius
+                    * radius
+                    * (all_electron[index] * all_electron[index] - smooth[index] * smooth[index])
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let q = grid.integrate(&difference).unwrap();
+    let ae_raw: Vec<f64> = r
+        .iter()
+        .zip(&all_electron)
+        .map(|(&radius, &value)| radius * value)
+        .collect();
+    let ps_raw: Vec<f64> = r
+        .iter()
+        .zip(&smooth)
+        .map(|(&radius, &value)| radius * value)
+        .collect();
+    let chi_raw: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-1.5 * radius * radius).exp())
+        .collect();
+    let nlcc: Vec<f64> = r.iter().map(|&radius| (-2.0 * radius).exp()).collect();
+    let ae_nlcc: Vec<f64> = r.iter().map(|&radius| (-radius).exp()).collect();
+    format!(
+        r#"<UPF version="2.0.1">
+  <PP_HEADER element="H" pseudo_type="PAW" relativistic="scalar"
+    is_ultrasoft="true" is_paw="true" is_coulomb="false" has_so="false"
+    has_wfc="true" has_gipaw="false" core_correction="true" functional="PBE"
+    z_valence="1.0" l_max="0" l_max_rho="0" l_local="0" mesh_size="21"
+    number_of_wfc="1" number_of_proj="1"/>
+  <PP_MESH mesh="21">
+    <PP_R>{}</PP_R>
+    <PP_RAB>{}</PP_RAB>
+  </PP_MESH>
+  <PP_NLCC>{}</PP_NLCC>
+  <PP_LOCAL>{}</PP_LOCAL>
+  <PP_NONLOCAL>
+    <PP_BETA.1 index="1" label="S" angular_momentum="0" cutoff_radius_index="{}">{}</PP_BETA.1>
+    <PP_DIJ>0.5</PP_DIJ>
+    <PP_AUGMENTATION q_with_l="true" nqf="0" nqlc="1" cutoff_r_index="{}">
+      <PP_Q>{}</PP_Q>
+      <PP_QIJL.1.1.0 first_index="1" second_index="1" composite_index="1" angular_momentum="0">{}</PP_QIJL.1.1.0>
+    </PP_AUGMENTATION>
+  </PP_NONLOCAL>
+  <PP_PSWFC>
+    <PP_CHI.1 index="1" label="S" l="0" occupation="0.75">{}</PP_CHI.1>
+  </PP_PSWFC>
+  <PP_FULL_WFC number_of_wfc="1">
+    <PP_AEWFC.1 index="1" label="S" l="0">{}</PP_AEWFC.1>
+    <PP_PSWFC.1 index="1" label="S" l="0">{}</PP_PSWFC.1>
+  </PP_FULL_WFC>
+  <PP_RHOATOM>{}</PP_RHOATOM>
+  <PP_PAW paw_data_format="2" core_energy="-10.0">
+    <PP_OCCUPATIONS>2.0</PP_OCCUPATIONS>
+    <PP_AE_NLCC>{}</PP_AE_NLCC>
+  </PP_PAW>
+</UPF>"#,
+        format_values(&r),
+        format_values(&rab),
+        format_values(&nlcc),
+        format_values(&local),
+        beta_cutoff_count,
+        format_values(&projector),
+        cutoff_count,
+        format_values(&[q]),
+        format_values(&difference),
+        format_values(&chi_raw),
+        format_values(&ae_raw),
+        format_values(&ps_raw),
+        format_values(&rhoatom),
+        format_values(&ae_nlcc),
+    )
+}
+
+#[test]
+fn reads_paw_with_dual_projectors_occupations_and_checks() {
+    let species = from_str(&paw_fixture(1.0)).expect("PAW fixture");
+    assert_eq!(species.kind, DatasetKind::Paw);
+    let waves = species.paw.as_ref().unwrap();
+    assert_eq!(waves.core_energy, Some(-5.0));
+    assert_eq!(waves.reference_occupations, Some(vec![2.0]));
+    assert_eq!(species.atomic.orbitals.len(), 1);
+    assert_eq!(species.atomic.orbitals[0].occupation, Some(0.75));
+    assert!(
+        species.atomic.orbitals[0]
+            .radial
+            .iter()
+            .all(|value| value.is_finite())
+    );
+    assert!(species.atomic.density.iter().all(|value| value.is_finite()));
+    let core = species.core.as_ref().unwrap();
+    assert!(core.all_electron.is_some());
+}
+
+#[test]
+fn paw_duality_failure_is_reported() {
+    let error = from_str(&paw_fixture(2.0)).unwrap_err();
+    assert!(matches!(
+        error,
+        UpfError::CheckFailed {
+            check: "projector duality",
+            ..
+        }
+    ));
+}

@@ -11,6 +11,7 @@ pub mod species;
 pub mod spline;
 pub mod synthetic;
 pub mod transform;
+pub mod upf;
 
 pub use bessel::{
     BesselError, BesselTransformTable, DEFAULT_Q_SPACING, extended_q_max, radial_bessel_transform,
@@ -32,4 +33,7 @@ pub use species::{
 pub use spline::{CubicSpline, SplineError};
 pub use transform::{
     AugmentationTransform, ComplexValue, OverlapTransform, PairRadialFunction, PairTransformError,
+};
+pub use upf::{
+    UpfError, UpfWarning, from_file, from_file_with_warnings, from_str, from_str_with_warnings,
 };
