@@ -58,8 +58,8 @@ modules, so it can leave later.
 |---|---|---|
 | Species | radial tables, Gaunt data, on-site tensors | never; the q range of a table is extended when a cell needs it, before the cell is evaluated |
 | Basis | integer G lists of the spheres, FFT plans, layout over ranks | a new cutoff or an explicit new basis. **Not** when the cell changes during a relaxation: energy and stress belong to a fixed set of plane waves |
-| Cell | Cartesian k + G, kinetic energies, radial tables at the new lengths, volume factors | the cell changes |
-| Atoms | phases, projector blocks, Q(G), V_loc(G), Ewald terms | the atoms or the cell move |
+| Cell | Cartesian k + G, kinetic energies, radial tables at the new lengths, Q_ij(G) of each species without phase, volume factors | the cell changes |
+| Atoms | phases, projector blocks, sums over atoms (total V_loc(G), core density), Ewald terms | the atoms or the cell move |
 | SCF step | V_eff, D, wavefunctions, density | every step |
 
 During a run with a fixed basis and changing cell only operations are used that map every retained G list onto the list of the image k point. A strain can make the cell more symmetric than the basis.
@@ -174,7 +174,7 @@ the kernels. Therefore functions are ported and the structure is not.
 | `onsite` | `potential/paw_potential.cpp` | Coulomb part by precomputed tensors; XC batched over atoms |
 | `scf-tools` | `mixer` (stabilized Anderson) | a trait for the vector space; no fields inside |
 | `planewave::forces` | `geometry` | one function per term |
-| `tenro` (relaxation) | `vcsqnm` | check its own notice first; the gradient of the atomic coordinates is wrong under shear (see the book, forces and stress) and is replaced |
+| `tenro` (relaxation) | `vcsqnm` | check its own notice first; coordinates, gradients and signs are those of the book (forces and stress), not those of the source |
 
 `lebedev_grids.hpp` is third-party code distributed through CCL, whose header asks for a citation and states no licence. It is not ported. The Gaunt routine in `core/sht/sht.hpp` calls the GNU Scientific Library (GPL); the coefficients are computed from the
 published formula or by quadrature, and GSL is linked only to the reference build of SIRIUS. Lebedev rules are generated from published

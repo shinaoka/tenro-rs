@@ -65,7 +65,7 @@ threads instead, and the block size is normally one.
 
 ## CPU
 
-- Thread the bands, not the inside of one FFT, as long as there are at least as many transforms as threads: bands of the active block, or half as many (rounded up) with band pairs at Γ. For fewer, thread the FFT.
+- Thread the bands, not the inside of one FFT, as long as there are at least as many transforms as threads: counted after the redistribution, for the transforms this team can run at the same time (bands of its part of the block, or half as many, rounded up, with band pairs at Γ). For fewer, thread the FFT.
 - One rank per NUMA domain. Work arrays are first touched by the threads that use them.
 - FFTs work on small batches of bands that fit in the cache; the batch size is a tuning parameter.
 - One thread team for FFT, GEMM and pointwise loops. Libraries do not start their own threads.
@@ -93,7 +93,7 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 **Weights.** `scf-tools` returns two arrays with different types: the occupation of the level $f_{nk}$ and the integration weight $F_{nk}=w_kf_{nk}$. $F$ is the $f_n$ of the book and is the only one used in density,
 $\rho_{ij}$, band sum and derivatives. The weight $w_k$ appears nowhere else, except once in the entropy.
 
-**Half spectra.** If the dense grid uses real-to-complex FFTs, sums over G in the table need the weights of that layout: 2 inside, 1 on the planes 0 and N/2 of the compressed axis, where both partners are
+**Half spectra.** A partner that is not stored contributes the complex conjugate: a pair gives 2 Re z. This holds also for D, whose sum is real (test: a sine potential and an even Q give zero). If the dense grid uses real-to-complex FFTs, sums over G in the table need the weights of that layout: 2 inside, 1 on the planes 0 and N/2 of the compressed axis, where both partners are
 stored. This is a different rule from that of the Γ mode of wavefunctions. Tests with a cosine along and across the compressed axis.
 
 ### Exchanges
