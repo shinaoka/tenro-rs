@@ -414,18 +414,18 @@ source = "SG15 ONCV 1.2"
 id = "si-nc-lda"
 element = "Si"
 kind = "norm-conserving"
-functional = "LDA-PZ"
+functional = "LDA-PW"
 role = "reference"
 relativistic = "scalar"
 core_correction = false
 augmented = false
 has_qijl = false
 has_partial_waves = false
-filename = "Si.pz-hgh.UPF"
-url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pz-hgh.UPF"
-sha256 = "023bc596131fda87c23bfdf3a8389af19f280ef56d390d701163e68a56ead1a8"
+filename = "Si.pw-mt_fhi.UPF"
+url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pw-mt_fhi.UPF"
+sha256 = "6af85a098ae3dbc4b76c3995bda941d2b67950df43d4a4c3dc7db41bae27e35c"
 license = "not stated by source"
-source = "Hartwigsen-Goedecker-Hutter (QE pseudopotentials legacy table)"
+source = "FHI98PP via Abinit web site, QE legacy pseudopotential table"
 
 [[dataset]]
 id = "si-paw-lda"

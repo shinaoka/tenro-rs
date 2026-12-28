@@ -60,8 +60,8 @@ REQUIRED_BOOLS = (
 # Explicit calculations required by the stage plan; T0.2 dataset combinations
 # and isolated PAW atoms are added from the manifest below.
 REQUIRED_CALCULATIONS = {
-    "2a.8-si-nc-lda": ("LDA-PZ", ("si-nc-lda",)),
-    "stage2-gate-nc-lda": ("LDA-PZ", ("si-nc-lda",)),
+    "2a.8-si-nc-lda": ("LDA-PW", ("si-nc-lda",)),
+    "stage2-gate-nc-lda": ("LDA-PW", ("si-nc-lda",)),
     "stage2-gate-us-lda": ("LDA-PZ", ("si-us-lda",)),
     "stage2-gate-paw-lda": ("LDA-PZ", ("si-paw-lda",)),
     "t3.1-si-nc": ("PBE", ("si-nc-pbe",)),
@@ -119,7 +119,9 @@ def load_toml(path: Path) -> dict:
         raise DatasetError(f"{path}: invalid TOML: {error}") from error
 
 
-def validate(manifest_path: Path, calculations_path: Path) -> tuple[dict[str, dict], list[dict]]:
+def validate(
+    manifest_path: Path, calculations_path: Path, *, allow_file_urls: bool = False
+) -> tuple[dict[str, dict], list[dict]]:
     manifest = load_toml(manifest_path)
     calculations_doc = load_toml(calculations_path)
     errors: list[str] = []
@@ -135,6 +137,7 @@ def validate(manifest_path: Path, calculations_path: Path) -> tuple[dict[str, di
         raw_datasets = []
 
     datasets: dict[str, dict] = {}
+    seen_filenames: set[str] = set()
     for index, entry in enumerate(raw_datasets):
         label = f"dataset[{index}]"
         if not isinstance(entry, dict):
@@ -165,13 +168,20 @@ def validate(manifest_path: Path, calculations_path: Path) -> tuple[dict[str, di
         if isinstance(entry.get("sha256"), str) and not SHA256_RE.fullmatch(entry["sha256"]):
             errors.append(f"{label}: sha256 must be 64 lowercase hexadecimal digits")
         url = entry.get("url")
-        if isinstance(url, str) and not url.startswith(("http://", "https://", "file://")):
-            errors.append(f"{label}: url must use http, https or file")
+        if isinstance(url, str):
+            if url.startswith("file://"):
+                if not allow_file_urls:
+                    errors.append(f"{label}: file:// URLs are only allowed with --allow-file-urls")
+            elif not url.startswith(("http://", "https://")):
+                errors.append(f"{label}: url must use http or https")
         filename = entry.get("filename")
-        if isinstance(filename, str) and (
-            not filename.strip() or Path(filename).name != filename or filename in (".", "..")
-        ):
-            errors.append(f"{label}: filename must be a plain file name")
+        if isinstance(filename, str):
+            if not filename.strip() or Path(filename).name != filename or filename in (".", ".."):
+                errors.append(f"{label}: filename must be a plain file name")
+            elif filename in seen_filenames:
+                errors.append(f"{label}: duplicate filename {filename}")
+            else:
+                seen_filenames.add(filename)
 
         augmented_kind = kind in ("paw", "ultrasoft")
         if isinstance(kind, str) and kind in KINDS:
@@ -224,6 +234,10 @@ def validate(manifest_path: Path, calculations_path: Path) -> tuple[dict[str, di
             if ref not in datasets:
                 errors.append(f"{label}: missing manifest entry {ref}")
                 continue
+            if datasets[ref].get("role") == "reader-test":
+                errors.append(
+                    f"{label}: dataset {ref} has role 'reader-test' and cannot be used by calculations"
+                )
             dataset_functional = datasets[ref].get("functional")
             if dataset_functional != functional:
                 errors.append(
@@ -364,6 +378,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache", type=Path, default=None)
     parser.add_argument("--check", action="store_true", help="validate only, do not fetch")
     parser.add_argument(
+        "--allow-file-urls",
+        action="store_true",
+        help="allow file:// URLs in the manifest (tests only)",
+    )
+    parser.add_argument(
         "--only",
         action="append",
         default=[],
@@ -373,7 +392,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        datasets, calculations = validate(args.manifest, args.calculations)
+        datasets, calculations = validate(
+            args.manifest, args.calculations, allow_file_urls=args.allow_file_urls
+        )
         if args.check:
             print(
                 f"fetch-datasets: ok: {len(datasets)} datasets, {len(calculations)} calculations"
@@ -384,6 +405,10 @@ def main(argv: list[str] | None = None) -> int:
         if missing:
             raise DatasetError(f"unknown dataset id(s): {', '.join(missing)}")
         cache = args.cache if args.cache is not None else default_cache_dir()
+        if cache.resolve().is_relative_to(REPO_ROOT):
+            raise DatasetError(
+                f"cache directory {cache} resolves inside the repository {REPO_ROOT}"
+            )
         fetched = 0
         cached = 0
         for dataset_id in selected:

@@ -5,13 +5,13 @@ version = 1
 [[calculation]]
 id = "2a.8-si-nc-lda"
 description = "Part 2a thin path: Si SCF with LDA norm-conserving data without core correction"
-functional = "LDA-PZ"
+functional = "LDA-PW"
 datasets = ["si-nc-lda"]
 
 [[calculation]]
 id = "stage2-gate-nc-lda"
 description = "Stage 2 gate: norm-conserving LDA case replayed from a stored SIRIUS SCF step"
-functional = "LDA-PZ"
+functional = "LDA-PW"
 datasets = ["si-nc-lda"]
 
 [[calculation]]
@@ -271,6 +271,7 @@ id = "t4.3-fe-two-spins"
 description = "T4.3 complete Wannier run for Fe with both spins"
 functional = "PBE"
 datasets = ["fe-paw-pbe"]
+
 [[calculation]]
 id = "t0.2-isolated-si-paw"
 description = "T0.2 isolated-atom reference for Si PAW (energy zero)"

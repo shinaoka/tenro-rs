@@ -164,27 +164,74 @@ datasets = ["si-paw-pbe"]
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
         self.replace_in_dataset(
             "si-nc-lda",
-            'url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pz-hgh.UPF"',
+            'url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pw-mt_fhi.UPF"',
             f'url = "{source.as_uri()}"',
         )
         self.replace_in_dataset(
             "si-nc-lda",
-            "sha256 = \"023bc596131fda87c23bfdf3a8389af19f280ef56d390d701163e68a56ead1a8\"",
+            "sha256 = \"6af85a098ae3dbc4b76c3995bda941d2b67950df43d4a4c3dc7db41bae27e35c\"",
             f'sha256 = "{digest}"',
         )
         cache = self.root / "cache"
         return source, cache, digest
 
+    def test_file_urls_require_the_test_only_flag(self) -> None:
+        self.prepare_local_download()
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: dataset si-nc-lda: file:// URLs are only allowed with --allow-file-urls",
+            result.stderr,
+        )
+        result = self.run_script("--check", "--allow-file-urls")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cache_inside_repository_is_rejected(self) -> None:
+        inside = REPO_ROOT / "target-dataset-cache-should-not-exist"
+        result = self.run_script("--cache", str(inside), "--only", "si-nc-lda")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("resolves inside the repository", result.stderr)
+        self.assertFalse(inside.exists())
+
+        env = os.environ.copy()
+        env["TENRO_DATASET_CACHE"] = str(inside)
+        result = self.run_script("--only", "si-nc-lda", env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("resolves inside the repository", result.stderr)
+        self.assertFalse(inside.exists())
+
+    def test_duplicate_filename_is_rejected(self) -> None:
+        self.replace_in_dataset(
+            "si-nc-lda",
+            'filename = "Si.pw-mt_fhi.UPF"',
+            'filename = "Si.pbe-n-kjpaw_psl.1.0.0.UPF"',
+        )
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: dataset si-nc-lda: duplicate filename Si.pbe-n-kjpaw_psl.1.0.0.UPF",
+            result.stderr,
+        )
+
+    def test_reader_test_dataset_cannot_be_used_by_calculation(self) -> None:
+        self.replace_in_dataset("sr-us-pbe", 'role = "reference"', 'role = "reader-test"')
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: calculation t0.2-sr-us-pbe: dataset sr-us-pbe has role 'reader-test' and cannot be used by calculations",
+            result.stderr,
+        )
+
     def test_clean_fetch_verifies_and_caches(self) -> None:
         source, cache, _ = self.prepare_local_download()
-        result = self.run_script("--cache", str(cache), "--only", "si-nc-lda")
+        result = self.run_script("--allow-file-urls", "--cache", str(cache), "--only", "si-nc-lda")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("fetch-datasets: ok: 1 datasets (1 fetched, 0 cached)", result.stdout)
-        destination = cache / "Si.pz-hgh.UPF"
+        destination = cache / "Si.pw-mt_fhi.UPF"
         self.assertEqual(destination.read_bytes(), source.read_bytes())
         self.assertEqual(list(cache.glob("*.tmp")), [])
 
-        result = self.run_script("--cache", str(cache), "--only", "si-nc-lda")
+        result = self.run_script("--allow-file-urls", "--cache", str(cache), "--only", "si-nc-lda")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("fetch-datasets: ok: 1 datasets (0 fetched, 1 cached)", result.stdout)
 
@@ -195,17 +242,17 @@ datasets = ["si-paw-pbe"]
             f'sha256 = "{digest}"',
             f'sha256 = "{"0" * 64}"',
         )
-        result = self.run_script("--cache", str(cache), "--only", "si-nc-lda")
+        result = self.run_script("--allow-file-urls", "--cache", str(cache), "--only", "si-nc-lda")
         self.assertEqual(result.returncode, 1)
         self.assertIn("fetch-datasets: si-nc-lda: sha256 mismatch", result.stderr)
-        self.assertFalse((cache / "Si.pz-hgh.UPF").exists())
+        self.assertFalse((cache / "Si.pw-mt_fhi.UPF").exists())
         self.assertEqual(list(cache.glob("*.tmp")), [])
 
     def test_corrupted_cache_file_is_an_error(self) -> None:
         _, cache, _ = self.prepare_local_download()
         cache.mkdir()
-        (cache / "Si.pz-hgh.UPF").write_bytes(b"corrupted\n")
-        result = self.run_script("--cache", str(cache), "--only", "si-nc-lda")
+        (cache / "Si.pw-mt_fhi.UPF").write_bytes(b"corrupted\n")
+        result = self.run_script("--allow-file-urls", "--cache", str(cache), "--only", "si-nc-lda")
         self.assertEqual(result.returncode, 1)
         self.assertIn("fetch-datasets: si-nc-lda: cached", result.stderr)
         self.assertIn("has sha256", result.stderr)

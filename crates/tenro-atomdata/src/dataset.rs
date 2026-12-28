@@ -15,6 +15,20 @@ use std::path::{Path, PathBuf};
 pub const DATASET_CACHE_ENV: &str = "TENRO_DATASET_CACHE";
 
 /// Errors from locating a dataset file.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::dataset::{self, DatasetError};
+///
+/// match dataset::find("example.UPF") {
+///     Ok(path) => println!("using {}", path.display()),
+///     Err(DatasetError::Missing { name, path }) => {
+///         println!("{name} is missing at {}", path.display())
+///     }
+///     Err(DatasetError::NoCacheDirectory) => println!("no cache directory is configured"),
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatasetError {
     /// Neither the cache variable nor the usual home/cache variables are set.
@@ -59,10 +73,19 @@ impl std::error::Error for DatasetError {}
 /// # Examples
 ///
 /// ```
+/// use std::env;
+/// use std::path::PathBuf;
 /// use tenro_atomdata::dataset;
 ///
 /// let directory = dataset::cache_dir().expect("cache location");
-/// assert!(directory.ends_with("datasets") || !directory.as_os_str().is_empty());
+/// if let Some(explicit) = env::var_os(dataset::DATASET_CACHE_ENV).filter(|v| !v.is_empty()) {
+///     assert_eq!(directory, PathBuf::from(explicit));
+/// } else if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+///     assert_eq!(directory, PathBuf::from(xdg).join("tenro").join("datasets"));
+/// } else {
+///     let home = PathBuf::from(env::var_os("HOME").expect("HOME"));
+///     assert_eq!(directory, home.join(".cache").join("tenro").join("datasets"));
+/// }
 /// ```
 pub fn cache_dir() -> Result<PathBuf, DatasetError> {
     cache_dir_from(
