@@ -269,3 +269,35 @@ fn closure_identity_covers_all_l_up_to_8() {
     }
     assert!(worst < 1e-13, "Gaunt closure identity residual {worst:e}");
 }
+
+#[test]
+fn table_contains_no_cancellation_noise() {
+    let table = GauntTable::new(8, 8).unwrap();
+    let mut smallest = f64::INFINITY;
+    for l1 in 0..=8 {
+        for l2 in 0..=8 {
+            for (_, entries) in table.l_blocks(l1, l2).unwrap() {
+                for entry in entries {
+                    smallest = smallest.min(entry.coeff.abs());
+                }
+            }
+        }
+    }
+    assert!(
+        smallest > 1e-12,
+        "stored Gaunt coefficient {smallest:e} is cancellation noise"
+    );
+    // These four rounding-level entries were kept by the old 1e-15 cutoff.
+    for (l1, mu1, l2, mu2, big_l, lambda) in [
+        (3, 0, 8, 7, 9, 7),
+        (3, 0, 8, 8, 9, 8),
+        (8, 7, 3, 0, 9, 7),
+        (8, 8, 3, 0, 9, 8),
+    ] {
+        assert_eq!(
+            table.coefficient(l1, mu1, l2, mu2, big_l, lambda).unwrap(),
+            0.0,
+            "cancellation noise stored at ({l1} {mu1}, {l2} {mu2}, {big_l} {lambda})"
+        );
+    }
+}
