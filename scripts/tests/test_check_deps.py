@@ -207,7 +207,7 @@ license = "MIT"
 
     def test_mit_port_outside_src_needs_notice(self) -> None:
         ported = self.root / "crates" / "tenro-atomdata" / "tests" / "ported.rs"
-        ported.parent.mkdir(parents=True)
+        ported.parent.mkdir(parents=True, exist_ok=True)
         ported.write_text("// SPDX-License-Identifier: MIT\n//! Ported fixture.\n", encoding="utf-8")
         result = self.run_check()
         self.assertEqual(result.returncode, 1)

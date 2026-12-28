@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Tests for scripts/fetch-datasets.py using temporary manifests and caches."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "fetch-datasets.py"
+MANIFEST = REPO_ROOT / "datasets" / "manifest.toml"
+CALCULATIONS = REPO_ROOT / "datasets" / "calculations.toml"
+
+
+class DatasetsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.manifest = self.root / "manifest.toml"
+        self.calculations = self.root / "calculations.toml"
+        shutil.copy(MANIFEST, self.manifest)
+        shutil.copy(CALCULATIONS, self.calculations)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def run_script(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--manifest",
+                str(self.manifest),
+                "--calculations",
+                str(self.calculations),
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def replace_in_dataset(self, dataset_id: str, old: str, new: str) -> None:
+        text = self.manifest.read_text(encoding="utf-8")
+        pattern = re.compile(
+            rf"(id = \"{re.escape(dataset_id)}\"\n(?:.*\n)*?)(?=\n\[\[dataset\]\]|\Z)"
+        )
+        match = pattern.search(text)
+        self.assertIsNotNone(match, dataset_id)
+        block = match.group(1)
+        self.assertIn(old, block)
+        self.manifest.write_text(
+            text[: match.start(1)] + block.replace(old, new, 1) + text[match.end(1) :],
+            encoding="utf-8",
+        )
+
+    def test_repository_check_passes(self) -> None:
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(
+            result.stdout,
+            r"^fetch-datasets: ok: 27 datasets, 45 calculations\n$",
+        )
+        self.assertEqual(result.stderr, "")
+
+    def test_missing_table_entry_fails(self) -> None:
+        text = self.calculations.read_text(encoding="utf-8")
+        text += """
+[[calculation]]
+id = "fixture-missing"
+description = "References an entry that is not in the manifest"
+functional = "PBE"
+datasets = ["does-not-exist"]
+"""
+        self.calculations.write_text(text, encoding="utf-8")
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: calculation fixture-missing: missing manifest entry does-not-exist",
+            result.stderr,
+        )
+
+    def test_mixed_functional_in_one_calculation_fails(self) -> None:
+        text = self.calculations.read_text(encoding="utf-8")
+        text += """
+[[calculation]]
+id = "fixture-mixed"
+description = "Mixes LDA and PBE datasets"
+functional = "LDA-PZ"
+datasets = ["si-paw-pbe"]
+"""
+        self.calculations.write_text(text, encoding="utf-8")
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: calculation fixture-mixed: dataset si-paw-pbe has functional 'PBE', expected 'LDA-PZ'",
+            result.stderr,
+        )
+
+    def test_reference_must_be_scalar_and_augmented_needs_qijl(self) -> None:
+        self.replace_in_dataset("si-paw-pbe", 'relativistic = "scalar"', 'relativistic = "full"')
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: dataset si-paw-pbe: reference dataset must be scalar relativistic",
+            result.stderr,
+        )
+
+        shutil.copy(MANIFEST, self.manifest)
+        self.replace_in_dataset("si-paw-pbe", "has_qijl = true", "has_qijl = false")
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: dataset si-paw-pbe: has_qijl must match kind paw",
+            result.stderr,
+        )
+
+    def test_lda_silicon_without_core_correction_is_required(self) -> None:
+        self.replace_in_dataset("si-nc-lda", "core_correction = false", "core_correction = true")
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: manifest: missing LDA norm-conserving Si reference dataset without core correction",
+            result.stderr,
+        )
+
+    def prepare_local_download(self) -> tuple[Path, Path, str]:
+        source = self.root / "source.UPF"
+        source.write_bytes(b"fixture dataset\n")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        self.replace_in_dataset(
+            "si-nc-lda",
+            'url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pz-hgh.UPF"',
+            f'url = "{source.as_uri()}"',
+        )
+        self.replace_in_dataset(
+            "si-nc-lda",
+            "sha256 = \"023bc596131fda87c23bfdf3a8389af19f280ef56d390d701163e68a56ead1a8\"",
+            f'sha256 = "{digest}"',
+        )
+        cache = self.root / "cache"
+        return source, cache, digest
+
+    def test_clean_fetch_verifies_and_caches(self) -> None:
+        source, cache, _ = self.prepare_local_download()
+        result = self.run_script("--cache", str(cache), "--only", "si-nc-lda")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fetch-datasets: ok: 1 datasets (1 fetched, 0 cached)", result.stdout)
+        destination = cache / "Si.pz-hgh.UPF"
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+        self.assertEqual(list(cache.glob("*.tmp")), [])
+
+        result = self.run_script("--cache", str(cache), "--only", "si-nc-lda")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fetch-datasets: ok: 1 datasets (0 fetched, 1 cached)", result.stdout)
+
+    def test_wrong_hash_is_an_error(self) -> None:
+        _, cache, digest = self.prepare_local_download()
+        self.replace_in_dataset(
+            "si-nc-lda",
+            f'sha256 = "{digest}"',
+            f'sha256 = "{"0" * 64}"',
+        )
+        result = self.run_script("--cache", str(cache), "--only", "si-nc-lda")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("fetch-datasets: si-nc-lda: sha256 mismatch", result.stderr)
+        self.assertFalse((cache / "Si.pz-hgh.UPF").exists())
+        self.assertEqual(list(cache.glob("*.tmp")), [])
+
+    def test_corrupted_cache_file_is_an_error(self) -> None:
+        _, cache, _ = self.prepare_local_download()
+        cache.mkdir()
+        (cache / "Si.pz-hgh.UPF").write_bytes(b"corrupted\n")
+        result = self.run_script("--cache", str(cache), "--only", "si-nc-lda")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("fetch-datasets: si-nc-lda: cached", result.stderr)
+        self.assertIn("has sha256", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

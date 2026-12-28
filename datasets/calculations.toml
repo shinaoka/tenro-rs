@@ -1,0 +1,273 @@
+# Calculations that need datasets, mapped to manifest entry ids.
+# Each calculation uses one common functional for all its datasets.
+version = 1
+
+[[calculation]]
+id = "2a.8-si-nc-lda"
+description = "Part 2a thin path: Si SCF with LDA norm-conserving data without core correction"
+functional = "LDA-PZ"
+datasets = ["si-nc-lda"]
+
+[[calculation]]
+id = "stage2-gate-nc-lda"
+description = "Stage 2 gate: norm-conserving LDA case replayed from a stored SIRIUS SCF step"
+functional = "LDA-PZ"
+datasets = ["si-nc-lda"]
+
+[[calculation]]
+id = "stage2-gate-us-lda"
+description = "Stage 2 gate: ultrasoft LDA case replayed from a stored SIRIUS SCF step"
+functional = "LDA-PZ"
+datasets = ["si-us-lda"]
+
+[[calculation]]
+id = "stage2-gate-paw-lda"
+description = "Stage 2 gate: PAW LDA case replayed from a stored SIRIUS SCF step"
+functional = "LDA-PZ"
+datasets = ["si-paw-lda"]
+
+[[calculation]]
+id = "t0.2-si-paw-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Si paw (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-si-us-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Si ultrasoft (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["si-us-pbe"]
+
+[[calculation]]
+id = "t0.2-si-nc-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Si norm-conserving (SG15 ONCV 1.2)"
+functional = "PBE"
+datasets = ["si-nc-pbe"]
+
+[[calculation]]
+id = "t0.2-o-paw-pbe"
+description = "T0.2 reference run in SIRIUS and QE for O paw (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["o-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-o-us-pbe"
+description = "T0.2 reference run in SIRIUS and QE for O ultrasoft (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["o-us-pbe"]
+
+[[calculation]]
+id = "t0.2-o-nc-pbe"
+description = "T0.2 reference run in SIRIUS and QE for O norm-conserving (SG15 ONCV 1.2)"
+functional = "PBE"
+datasets = ["o-nc-pbe"]
+
+[[calculation]]
+id = "t0.2-al-paw-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Al paw (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["al-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-al-us-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Al ultrasoft (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["al-us-pbe"]
+
+[[calculation]]
+id = "t0.2-al-nc-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Al norm-conserving (SG15 ONCV 1.2)"
+functional = "PBE"
+datasets = ["al-nc-pbe"]
+
+[[calculation]]
+id = "t0.2-fe-paw-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Fe paw (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["fe-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-fe-us-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Fe ultrasoft (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["fe-us-pbe"]
+
+[[calculation]]
+id = "t0.2-fe-nc-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Fe norm-conserving (SG15 ONCV 1.2)"
+functional = "PBE"
+datasets = ["fe-nc-pbe"]
+
+[[calculation]]
+id = "t0.2-ti-paw-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Ti paw (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["ti-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-ti-us-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Ti ultrasoft (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["ti-us-pbe"]
+
+[[calculation]]
+id = "t0.2-ti-nc-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Ti norm-conserving (SG15 ONCV 1.2)"
+functional = "PBE"
+datasets = ["ti-nc-pbe"]
+
+[[calculation]]
+id = "t0.2-cu-paw-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Cu paw (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["cu-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-cu-us-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Cu ultrasoft (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["cu-us-pbe"]
+
+[[calculation]]
+id = "t0.2-cu-nc-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Cu norm-conserving (SG15 ONCV 1.2)"
+functional = "PBE"
+datasets = ["cu-nc-pbe"]
+
+[[calculation]]
+id = "t0.2-sr-paw-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Sr paw (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["sr-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-sr-us-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Sr ultrasoft (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["sr-us-pbe"]
+
+[[calculation]]
+id = "t0.2-sr-nc-pbe"
+description = "T0.2 reference run in SIRIUS and QE for Sr norm-conserving (SG15 ONCV 1.2)"
+functional = "PBE"
+datasets = ["sr-nc-pbe"]
+
+[[calculation]]
+id = "t0.2-v-paw-pbe"
+description = "T0.2 reference run in SIRIUS and QE for V paw (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["v-paw-pbe"]
+
+[[calculation]]
+id = "t0.2-v-us-pbe"
+description = "T0.2 reference run in SIRIUS and QE for V ultrasoft (pslibrary 1.0.0)"
+functional = "PBE"
+datasets = ["v-us-pbe"]
+
+[[calculation]]
+id = "t0.2-v-nc-pbe"
+description = "T0.2 reference run in SIRIUS and QE for V norm-conserving (SG15 ONCV 1.2)"
+functional = "PBE"
+datasets = ["v-nc-pbe"]
+
+[[calculation]]
+id = "t3.1-si-nc"
+description = "T3.1 norm-conserving SCF for Si"
+functional = "PBE"
+datasets = ["si-nc-pbe"]
+
+[[calculation]]
+id = "t3.1-al-nc"
+description = "T3.1 norm-conserving SCF for Al"
+functional = "PBE"
+datasets = ["al-nc-pbe"]
+
+[[calculation]]
+id = "t3.2-si-us"
+description = "T3.2 ultrasoft SCF for Si"
+functional = "PBE"
+datasets = ["si-us-pbe"]
+
+[[calculation]]
+id = "t3.2-o-us"
+description = "T3.2 ultrasoft SCF for O"
+functional = "PBE"
+datasets = ["o-us-pbe"]
+
+[[calculation]]
+id = "t3.2-al-us"
+description = "T3.2 ultrasoft SCF for Al"
+functional = "PBE"
+datasets = ["al-us-pbe"]
+
+[[calculation]]
+id = "t3.3-fe-paw-magnetic"
+description = "T3.3 PAW collinear-spin SCF for magnetic Fe"
+functional = "PBE"
+datasets = ["fe-paw-pbe"]
+
+[[calculation]]
+id = "t3.3-fe-paw-antiferromagnetic"
+description = "T3.3 PAW SCF for an antiferromagnetic Fe cell"
+functional = "PBE"
+datasets = ["fe-paw-pbe"]
+
+[[calculation]]
+id = "t3.4-forces-nc"
+description = "T3.4 forces for a norm-conserving dataset"
+functional = "PBE"
+datasets = ["si-nc-pbe"]
+
+[[calculation]]
+id = "t3.4-forces-us"
+description = "T3.4 forces for an ultrasoft dataset"
+functional = "PBE"
+datasets = ["si-us-pbe"]
+
+[[calculation]]
+id = "t3.4-forces-paw"
+description = "T3.4 forces for a PAW dataset"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t4.1-bands-si"
+description = "T4.1 nscf and bands sample for Si"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t4.2-m-a-si-paw"
+description = "T4.2 M and A from PAW states of Si"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t4.2-m-a-si-us"
+description = "T4.2 M and A from ultrasoft states of Si"
+functional = "PBE"
+datasets = ["si-us-pbe"]
+
+[[calculation]]
+id = "t4.3-si"
+description = "T4.3 complete Wannier run for Si"
+functional = "PBE"
+datasets = ["si-paw-pbe"]
+
+[[calculation]]
+id = "t4.3-cu"
+description = "T4.3 complete Wannier run for Cu"
+functional = "PBE"
+datasets = ["cu-paw-pbe"]
+
+[[calculation]]
+id = "t4.3-srvo3"
+description = "T4.3 complete Wannier run for SrVO3"
+functional = "PBE"
+datasets = ["sr-paw-pbe", "v-paw-pbe", "o-paw-pbe"]
+
+[[calculation]]
+id = "t4.3-fe-two-spins"
+description = "T4.3 complete Wannier run for Fe with both spins"
+functional = "PBE"
+datasets = ["fe-paw-pbe"]
