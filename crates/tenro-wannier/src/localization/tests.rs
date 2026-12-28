@@ -119,8 +119,11 @@ fn symmetric_problem(
     (shells, overlaps, neighbors, taus)
 }
 
-fn tight_binding_diagonal_overlaps(shells: &Shells, taus: &[[f64; 3]; 2]) -> Vec<ComplexMatrix> {
-    let widths = [0.22_f64, 0.31_f64];
+fn tight_binding_diagonal_overlaps(
+    shells: &Shells,
+    taus: &[[f64; 3]; 2],
+    widths: [f64; 2],
+) -> Vec<ComplexMatrix> {
     shells
         .links()
         .iter()
@@ -186,7 +189,7 @@ fn tight_binding_model() -> (Shells, Vec<ComplexMatrix>, Vec<usize>, [[f64; 3]; 
 
     let taus = [[0.13, 0.21, 0.07], [0.37, -0.18, 0.29]];
     let widths = [0.22_f64, 0.31_f64];
-    let link_diagonals = tight_binding_diagonal_overlaps(&shells, &taus);
+    let link_diagonals = tight_binding_diagonal_overlaps(&shells, &taus, widths);
     let mut engine = CpuEngine::serial();
     let mut eigenvectors = Vec::with_capacity(n_k);
     for k in &kpoints {
@@ -482,7 +485,7 @@ fn localize_converges_from_near_minimum_starts() {
     let (shells, _base, neighbors, taus, _expected_omega_i) = tight_binding_model();
     let n_k = 64usize;
     let n_links = shells.n_links();
-    let link_diagonals = tight_binding_diagonal_overlaps(&shells, &taus);
+    let link_diagonals = tight_binding_diagonal_overlaps(&shells, &taus, [0.22_f64, 0.31_f64]);
     let diagonal: Vec<ComplexMatrix> = (0..n_k)
         .flat_map(|_| link_diagonals.iter().cloned())
         .collect();
@@ -501,6 +504,47 @@ fn localize_converges_from_near_minimum_starts() {
         assert!(result.converged, "seed {seed}: {:?}", result);
         assert!(result.gradient_norm <= options.gradient_tolerance);
         assert!(result.spread.omega_d + result.spread.omega_od < 1e-8);
+        for tau in &taus {
+            let found = result.centers.iter().any(|center| {
+                (center[0] - tau[0]).abs() + (center[1] - tau[1]).abs() + (center[2] - tau[2]).abs()
+                    < 1e-5
+            });
+            assert!(found, "seed {seed}: centers {:?}", result.centers);
+        }
+    }
+}
+
+#[test]
+fn localize_converges_for_point_orbitals_with_zero_total_spread() {
+    let (shells, _base, neighbors, taus, _expected_omega_i) = tight_binding_model();
+    let n_k = 64usize;
+    let n_links = shells.n_links();
+    let link_diagonals = tight_binding_diagonal_overlaps(&shells, &taus, [0.0, 0.0]);
+    let base: Vec<ComplexMatrix> = (0..n_k)
+        .flat_map(|_| link_diagonals.iter().cloned())
+        .collect();
+    let options = LocalizationOptions::default();
+    let mut centers = [[0.0; 3]; 2];
+    let base_spread = spread(&shells, n_k, &base, 0, &mut centers).unwrap();
+    assert!(base_spread.total() < 1e-12, "{:?}", base_spread);
+    let epsilon = 1.0e-7;
+    for seed in [0u64, 4, 7, 10, 15, 19, 23, 31] {
+        let mut rng = Lcg(0x1234_5678_u64 ^ seed);
+        let gauge: Vec<ComplexMatrix> = (0..n_k)
+            .map(|_| {
+                let h = random_anti_hermitian(&mut rng, 2);
+                exp_anti_hermitian(&scale(&h, epsilon))
+            })
+            .collect();
+        let gauged = gauge_overlaps(&base, &neighbors, &gauge, n_k, n_links);
+        let result = localize(&shells, n_k, &gauged, &neighbors, 0, &options).unwrap();
+        assert!(result.converged, "seed {seed}: {:?}", result);
+        assert!(result.gradient_norm <= options.gradient_tolerance);
+        assert!(
+            result.spread.omega_d + result.spread.omega_od < 1e-8,
+            "seed {seed}: {:?}",
+            result
+        );
         for tau in &taus {
             let found = result.centers.iter().any(|center| {
                 (center[0] - tau[0]).abs() + (center[1] - tau[1]).abs() + (center[2] - tau[2]).abs()
