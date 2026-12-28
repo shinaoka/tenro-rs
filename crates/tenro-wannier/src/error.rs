@@ -92,6 +92,54 @@ pub enum WannierError {
         /// Zero-based band index.
         band: usize,
     },
+    /// A band was marked both frozen and excluded at the same k point.
+    BandFrozenAndExcluded {
+        /// Zero-based k-point index.
+        k: usize,
+        /// Spin index.
+        spin: usize,
+        /// Zero-based band index.
+        band: usize,
+    },
+    /// More bands were frozen than there are Wannier functions.
+    TooManyFrozenBands {
+        /// Zero-based k-point index.
+        k: usize,
+        /// Spin index.
+        spin: usize,
+        /// Zero-based band index that exceeds the frozen capacity.
+        band: usize,
+        /// Number of frozen bands at this k point.
+        frozen: usize,
+        /// Number of Wannier functions.
+        n_wann: usize,
+    },
+    /// Fewer bands are allowed in the subspace than there are Wannier functions.
+    TooFewAllowedBands {
+        /// Zero-based k-point index.
+        k: usize,
+        /// Spin index.
+        spin: usize,
+        /// Zero-based band index at which the allowed set is insufficient.
+        band: usize,
+        /// Number of allowed bands at this k point.
+        allowed: usize,
+        /// Number of Wannier functions.
+        n_wann: usize,
+    },
+    /// The starting projections do not span the required free subspace.
+    InsufficientStartRank {
+        /// Zero-based k-point index.
+        k: usize,
+        /// Spin index.
+        spin: usize,
+        /// Zero-based band index of the last allowed band (or 0 if none).
+        band: usize,
+        /// Rank available among the allowed free bands.
+        rank: usize,
+        /// Number of free directions required.
+        required: usize,
+    },
     /// A shell contains a b vector but not its opposite `-b`.
     MissingOppositeVector {
         /// Zero-based shell index.
@@ -146,6 +194,43 @@ impl fmt::Display for WannierError {
                 f,
                 "vanishing diagonal overlap M_{band},{band} at k={k}, spin={spin}, \
                  link={link}; try a finer mesh or another subspace"
+            ),
+            Self::BandFrozenAndExcluded { k, spin, band } => write!(
+                f,
+                "band {band} at k={k}, spin={spin} is both frozen and excluded"
+            ),
+            Self::TooManyFrozenBands {
+                k,
+                spin,
+                band,
+                frozen,
+                n_wann,
+            } => write!(
+                f,
+                "too many frozen bands at k={k}, spin={spin}: {frozen} frozen bands \
+                 (band {band} exceeds the capacity of {n_wann} Wannier functions)"
+            ),
+            Self::TooFewAllowedBands {
+                k,
+                spin,
+                band,
+                allowed,
+                n_wann,
+            } => write!(
+                f,
+                "too few allowed bands at k={k}, spin={spin}: {allowed} allowed bands \
+                 (band {band}; need {n_wann} Wannier functions)"
+            ),
+            Self::InsufficientStartRank {
+                k,
+                spin,
+                band,
+                rank,
+                required,
+            } => write!(
+                f,
+                "starting projections at k={k}, spin={spin} (band {band}) supply rank \
+                 {rank}, but {required} independent free directions are required"
             ),
             Self::MissingOppositeVector { shell, b } => write!(
                 f,
