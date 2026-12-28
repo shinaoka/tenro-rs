@@ -18,7 +18,6 @@ import datetime as dt
 import json
 import os
 import platform
-import re
 import shutil
 import socket
 import subprocess
@@ -42,12 +41,6 @@ CMAKE_OPTIONS = [
     "-DBUILD_TESTING=OFF",
     "-DSIRIUS_USE_OPENMP=ON",
 ]
-
-CACHE_KEY_RE = re.compile(
-    r"^(CMAKE_BUILD_TYPE|CMAKE_INSTALL_PREFIX|CMAKE_PREFIX_PATH|"
-    r"CMAKE_C_COMPILER|CMAKE_CXX_COMPILER|MPI_|GSL_|Libxc_|Spglib_|HDF5_|"
-    r"SpFFT_|SPLA_|costa_|fmt_|pugixml_|BLAS_|LAPACK_|OpenMP_|SIRIUS_)"
-)
 
 
 class BuildError(Exception):
@@ -127,6 +120,13 @@ def ensure_source(src: Path, env: dict[str, str]) -> None:
         head = run(["git", "-C", str(src), "rev-parse", "HEAD"], env=env).stdout.strip()
     if head != SIRIUS_COMMIT:
         raise BuildError(f"SIRIUS checkout is at {head}, expected {SIRIUS_COMMIT}")
+    dirty = run(
+        ["git", "-C", str(src), "status", "--porcelain", "--untracked-files=no"], env=env
+    ).stdout.strip()
+    if dirty:
+        raise BuildError(
+            f"SIRIUS source {src} has modified tracked files; refusing to build:\n{dirty}"
+        )
 
 
 def conda_packages(deps_prefix: Path | None) -> list[str]:
@@ -149,18 +149,11 @@ def conda_packages(deps_prefix: Path | None) -> list[str]:
     return packages
 
 
-def cmake_cache_entries(build_dir: Path) -> list[str]:
+def cmake_cache_text(build_dir: Path) -> str:
     cache = build_dir / "CMakeCache.txt"
     if not cache.is_file():
-        return []
-    entries: list[str] = []
-    for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith("#") or "=" not in line:
-            continue
-        key = line.split("=", 1)[0].split(":", 1)[0]
-        if CACHE_KEY_RE.match(key):
-            entries.append(line)
-    return entries
+        return ""
+    return cache.read_text(encoding="utf-8", errors="replace")
 
 
 def write_manifest(
@@ -202,9 +195,9 @@ def write_manifest(
     packages = conda_packages(deps_prefix)
     if packages:
         lines += ["", "conda_packages:"] + [f"  {package}" for package in packages]
-    cache_entries = cmake_cache_entries(build_dir)
-    if cache_entries:
-        lines += ["", "cmake_cache:"] + [f"  {entry}" for entry in cache_entries]
+    cache_text = cmake_cache_text(build_dir)
+    if cache_text:
+        lines += ["", "cmake_cache:"] + cache_text.splitlines()
     manifest = prefix / "sirius-build-manifest.txt"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -216,9 +209,13 @@ def build(args: argparse.Namespace) -> int:
     deps_prefix = Path(args.deps_prefix) if args.deps_prefix else None
     if deps_prefix is not None:
         deps_prefix = outside_repo(deps_prefix, "dependency prefix")
-    src = outside_repo(args.src, "source directory") if args.src else root / "src"
-    build_dir = outside_repo(args.build, "build directory") if args.build else root / "build"
-    prefix = outside_repo(args.prefix, "install prefix") if args.prefix else root / "install"
+    src = outside_repo(root / "src", "source directory")
+    build_dir = outside_repo(root / "build", "build directory")
+    prefix = outside_repo(root / "install", "install prefix")
+    if build_dir.is_relative_to(src) or src.is_relative_to(build_dir):
+        raise BuildError(f"build directory {build_dir} must be outside the source tree {src}")
+    if prefix.is_relative_to(src) or src.is_relative_to(prefix):
+        raise BuildError(f"install prefix {prefix} must be outside the source tree {src}")
 
     env, compiler_info = dependency_environment(deps_prefix)
     ensure_source(src, env)
@@ -259,9 +256,6 @@ def main(argv: list[str] | None = None) -> int:
         default=Path.home() / ".cache" / "tenro" / "reference" / "sirius",
         help="directory holding src/, build/ and install/ (default: %(default)s)",
     )
-    parser.add_argument("--src", type=Path, help="source checkout (default: ROOT/src)")
-    parser.add_argument("--build", type=Path, help="out-of-tree build directory (default: ROOT/build)")
-    parser.add_argument("--prefix", type=Path, help="install prefix (default: ROOT/install)")
     parser.add_argument(
         "--deps-prefix",
         type=Path,

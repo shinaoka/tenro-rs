@@ -56,14 +56,27 @@ class InputGenerationTest(unittest.TestCase):
             self.assertEqual(sirius["parameters"]["gk_cutoff"], RUNNER.GK_CUTOFF_BOHR)
             self.assertEqual(sirius["parameters"]["pw_cutoff"], RUNNER.PW_CUTOFF_BOHR)
             self.assertEqual(sirius["parameters"]["ngridk"], [1, 1, 1])
-            self.assertEqual(sirius["unit_cell"]["atom_types"], [
-                self.datasets[ref]["element"] for ref in calculation["datasets"]
-            ])
+            elements = [self.datasets[ref]["element"] for ref in calculation["datasets"]]
+            expected_types = (
+                ["Fe1", "Fe2"]
+                if calc_id == "t3.3-fe-paw-antiferromagnetic"
+                else elements
+            )
+            self.assertEqual(sirius["unit_cell"]["atom_types"], expected_types)
+            expected_paths = {
+                str((self.cache / self.datasets[ref]["filename"]).resolve())
+                for ref in calculation["datasets"]
+            }
+            self.assertEqual(set(sirius["unit_cell"]["atom_files"].values()), expected_paths)
             for ref in calculation["datasets"]:
                 entry = self.datasets[ref]
-                expected_path = str((self.cache / entry["filename"]).resolve())
-                self.assertEqual(sirius["unit_cell"]["atom_files"][entry["element"]], expected_path)
-                self.assertIn(f"{entry['element']} {RUNNER.MASSES[entry['element']]} {entry['filename']}", qe)
+                self.assertIn(entry["filename"], qe)
+                self.assertIn(str(RUNNER.MASSES[entry["element"]]), qe)
+                if calc_id != "t3.3-fe-paw-antiferromagnetic":
+                    self.assertIn(
+                        f"{entry['element']} {RUNNER.MASSES[entry['element']]} {entry['filename']}",
+                        qe,
+                    )
 
             self.assertIn("&CONTROL", qe)
             self.assertIn("&SYSTEM", qe)
@@ -98,10 +111,15 @@ class InputGenerationTest(unittest.TestCase):
         self.assertIn("  starting_magnetization(1) = 0.5", qe)
 
         sirius, qe = RUNNER.generate_inputs(by_id["t3.3-fe-paw-antiferromagnetic"], self.datasets, self.cache)
-        self.assertEqual(len(sirius["unit_cell"]["atoms"]["Fe"]), 2)
-        self.assertEqual(sirius["unit_cell"]["atoms"]["Fe"][0][5], 1.0)
-        self.assertEqual(sirius["unit_cell"]["atoms"]["Fe"][1][5], -1.0)
+        self.assertEqual(sirius["unit_cell"]["atom_types"], ["Fe1", "Fe2"])
+        self.assertEqual(sirius["unit_cell"]["atoms"]["Fe1"][0][5], 1.0)
+        self.assertEqual(sirius["unit_cell"]["atoms"]["Fe2"][0][5], -1.0)
         self.assertIn("  nspin = 2", qe)
+        self.assertIn("  ntyp = 2", qe)
+        self.assertIn("  starting_magnetization(1) = 0.5", qe)
+        self.assertIn("  starting_magnetization(2) = -0.5", qe)
+        self.assertIn("Fe1 55.845 Fe.pbe-spn-kjpaw_psl.1.0.0.UPF", qe)
+        self.assertIn("Fe2 55.845 Fe.pbe-spn-kjpaw_psl.1.0.0.UPF", qe)
 
     def test_missing_dataset_file_is_an_error(self) -> None:
         by_id = {calculation["id"]: calculation for calculation in self.calculations}
@@ -151,7 +169,7 @@ class RunnerWithFakeProgramsTest(unittest.TestCase):
         self.workdir = self.root / "work"
         fetch_datasets = RUNNER.load_fetch_datasets()
         datasets, _ = fetch_datasets.validate(MANIFEST, CALCULATIONS)
-        for dataset_id in ("si-nc-lda", "al-paw-pbe", "fe-paw-pbe"):
+        for dataset_id in ("si-nc-lda", "al-paw-pbe", "fe-paw-pbe", "ti-paw-pbe"):
             (self.cache / datasets[dataset_id]["filename"]).write_text("fixture\n", encoding="utf-8")
         self.sirius = self.root / "fake_sirius"
         self.qe = self.root / "fake_qe"
@@ -168,6 +186,9 @@ if "Al" in types:
     print("SIRIUS error: fake failure")
     sys.exit(3)
 if "Fe" in types:
+    time.sleep(5)
+if "Ti" in types:
+    print("SIRIUS error: fake hang", flush=True)
     time.sleep(5)
 print("SIRIUS ok")
 """,
@@ -212,11 +233,13 @@ print("QE ok")
             )
 
     def test_sweep_table_records_started_failed_and_timeout(self) -> None:
-        result = self._run("2a.8-si-nc-lda,t0.2-al-paw-pbe,t0.2-fe-paw-pbe")
+        result = self._run(
+            "2a.8-si-nc-lda,t0.2-al-paw-pbe,t0.2-fe-paw-pbe,t0.2-ti-paw-pbe"
+        )
         self.assertEqual(result, 0)
         with (self.workdir / "sweep.tsv").open(encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle, delimiter="\t"))
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 8)
         by_key = {(row["combination"], row["program"]): row for row in rows}
 
         self.assertEqual(by_key[("2a.8-si-nc-lda", "sirius")]["status"], "started")
@@ -232,11 +255,17 @@ print("QE ok")
 
         self.assertEqual(by_key[("t0.2-fe-paw-pbe", "sirius")]["status"], "started")
         self.assertEqual(by_key[("t0.2-fe-paw-pbe", "sirius")]["exit_status"], "timeout")
+        self.assertEqual(by_key[("t0.2-fe-paw-pbe", "sirius")]["first_error_line"], "")
         self.assertEqual(by_key[("t0.2-fe-paw-pbe", "qe")]["status"], "started")
 
+        self.assertEqual(by_key[("t0.2-ti-paw-pbe", "sirius")]["status"], "failed")
+        self.assertEqual(by_key[("t0.2-ti-paw-pbe", "sirius")]["exit_status"], "timeout")
+        self.assertIn("fake hang", by_key[("t0.2-ti-paw-pbe", "sirius")]["first_error_line"])
+        self.assertEqual(by_key[("t0.2-ti-paw-pbe", "qe")]["status"], "started")
+
         summary = json.loads((self.workdir / "sweep-summary.json").read_text(encoding="utf-8"))
-        self.assertEqual(summary["counts"]["sirius"], {"started": 2, "failed": 1})
-        self.assertEqual(summary["counts"]["qe"], {"started": 2, "failed": 1})
+        self.assertEqual(summary["counts"]["sirius"], {"started": 2, "failed": 2})
+        self.assertEqual(summary["counts"]["qe"], {"started": 3, "failed": 1})
         self.assertEqual(summary["mpi_ranks"], 1)
 
     def test_missing_dataset_is_recorded_not_hidden(self) -> None:

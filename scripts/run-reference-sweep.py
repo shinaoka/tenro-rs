@@ -133,6 +133,7 @@ def build_model(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -
         species.append(
             {
                 "id": ref,
+                "label": entry["element"],
                 "element": entry["element"],
                 "filename": entry["filename"],
                 "path": path,
@@ -153,7 +154,9 @@ def build_model(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -
     if "isolated" in calc_id:
         cell_a = 12.0
         for index, element in enumerate(elements):
-            atoms.append({"element": element, "frac": (0.0, 0.0, 0.0), "mag": 0.0})
+            atoms.append(
+                {"species": element, "element": element, "frac": (0.0, 0.0, 0.0), "mag": 0.0}
+            )
     elif calc_id == "t4.3-srvo3":
         cell_a = 7.26
         positions = {
@@ -165,19 +168,20 @@ def build_model(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -
             if element not in positions:
                 raise SweepError(f"{calc_id}: no positions for {element}")
             for frac in positions[element]:
-                atoms.append({"element": element, "frac": frac, "mag": 0.0})
+                atoms.append({"species": element, "element": element, "frac": frac, "mag": 0.0})
     else:
         cell_a = 5.43
         generic_positions = [(0.0, 0.0, 0.0), (0.5, 0.5, 0.5), (0.5, 0.0, 0.0), (0.0, 0.5, 0.0)]
         for index, element in enumerate(elements):
             frac = generic_positions[index % len(generic_positions)]
             mag = 1.0 if spin and element == "Fe" else 0.0
-            atoms.append({"element": element, "frac": frac, "mag": mag})
+            atoms.append({"species": element, "element": element, "frac": frac, "mag": mag})
         if antiferromagnetic:
             fe_atoms = [atom for atom in atoms if atom["element"] == "Fe"]
             if len(fe_atoms) == 1:
                 atoms.append(
                     {
+                        "species": "Fe",
                         "element": "Fe",
                         "frac": (0.5, 0.5, 0.5),
                         "mag": -1.0,
@@ -186,6 +190,23 @@ def build_model(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -
             else:
                 for index, atom in enumerate(fe_atoms):
                     atom["mag"] = 1.0 if index % 2 == 0 else -1.0
+            fe_atoms = [atom for atom in atoms if atom["element"] == "Fe"]
+            if not fe_atoms:
+                raise SweepError(f"{calc_id}: antiferromagnetic calculation has no Fe dataset")
+            new_species = []
+            for item in species:
+                if item["element"] != "Fe":
+                    new_species.append(item)
+                    continue
+                for index, atom in enumerate(fe_atoms, start=1):
+                    label = f"Fe{index}"
+                    new_species.append({**item, "label": label})
+                    atom["species"] = label
+            species = new_species
+
+    for item in species:
+        mags = [atom["mag"] for atom in atoms if atom["species"] == item["label"]]
+        item["mag"] = mags[0] if mags else 0.0
 
     return {
         "id": calc_id,
@@ -201,13 +222,13 @@ def build_model(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -
 
 
 def generate_sirius_input(model: dict) -> dict:
-    elements = [species["element"] for species in model["species"]]
-    atoms_by_element: dict[str, list[list[float]]] = {element: [] for element in elements}
+    labels = [species["label"] for species in model["species"]]
+    atoms_by_label: dict[str, list[list[float]]] = {label: [] for label in labels}
     for atom in model["atoms"]:
         coords = [float(value) for value in atom["frac"]]
         if model["spin"]:
             coords.extend([0.0, 0.0, float(atom["mag"])])
-        atoms_by_element[atom["element"]].append(coords)
+        atoms_by_label[atom["species"]].append(coords)
     return {
         "control": {
             "processing_unit": "cpu",
@@ -231,11 +252,11 @@ def generate_sirius_input(model: dict) -> dict:
         "unit_cell": {
             "lattice_vectors": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             "lattice_vectors_scale": model["cell_angstrom"] / BOHR_TO_ANGSTROM,
-            "atom_types": elements,
+            "atom_types": labels,
             "atom_files": {
-                species["element"]: str(species["path"]) for species in model["species"]
+                species["label"]: str(species["path"]) for species in model["species"]
             },
-            "atoms": atoms_by_element,
+            "atoms": atoms_by_label,
         },
         "mixer": {
             "beta": 0.7,
@@ -268,12 +289,10 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
     ]
     if model["spin"]:
         lines.append("  nspin = 2")
-        magnetic_elements = {
-            atom["element"] for atom in model["atoms"] if abs(atom["mag"]) > 1e-12
-        }
         for index, species in enumerate(model["species"], start=1):
-            if species["element"] in magnetic_elements:
-                lines.append(f"  starting_magnetization({index}) = 0.5")
+            if abs(species["mag"]) > 1e-12:
+                value = 0.5 if species["mag"] > 0 else -0.5
+                lines.append(f"  starting_magnetization({index}) = {value:.1f}")
     lines += [
         "/",
         "&ELECTRONS",
@@ -284,7 +303,7 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
         "ATOMIC_SPECIES",
     ]
     for species in model["species"]:
-        lines.append(f"{species['element']} {species['mass']} {species['filename']}")
+        lines.append(f"{species['label']} {species['mass']} {species['filename']}")
     lines += [
         "CELL_PARAMETERS angstrom",
         f"{model['cell_angstrom']:.10f} 0.0 0.0",
@@ -294,7 +313,7 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
     ]
     for atom in model["atoms"]:
         x, y, z = atom["frac"]
-        lines.append(f"{atom['element']} {x:.10f} {y:.10f} {z:.10f}")
+        lines.append(f"{atom['species']} {x:.10f} {y:.10f} {z:.10f}")
     lines += [
         "K_POINTS automatic",
         f"{KG_RID[0]} {KG_RID[1]} {KG_RID[2]} 0 0 0",
@@ -323,18 +342,25 @@ def write_inputs(workdir: Path, calculation: dict, datasets: dict[str, dict], ca
     return {"sirius": sirius_dir, "qe": qe_dir, "sirius_input": sirius_path, "qe_input": qe_path}
 
 
+def find_error_line(stdout: str, stderr: str) -> str:
+    for text in (stderr, stdout):
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            lowered = stripped.lower()
+            if any(keyword in lowered for keyword in ERROR_KEYWORDS):
+                return stripped
+    return ""
+
+
 def first_error_line(stdout: str, stderr: str) -> str:
     def nonempty(text: str) -> list[str]:
         return [line.strip() for line in text.splitlines() if line.strip()]
 
-    def looks_like_error(line: str) -> bool:
-        lowered = line.lower()
-        return any(keyword in lowered for keyword in ERROR_KEYWORDS)
-
-    for text in (stderr, stdout):
-        for line in nonempty(text):
-            if looks_like_error(line):
-                return line
+    line = find_error_line(stdout, stderr)
+    if line:
+        return line
     stderr_lines = nonempty(stderr)
     if stderr_lines:
         return stderr_lines[0]
@@ -367,19 +393,29 @@ def run_program(command: list[str], cwd: Path, timeout: float) -> tuple[str, str
             except subprocess.TimeoutExpired:
                 timed_out = True
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
                 try:
-                    returncode = process.wait(timeout=5)
+                    returncode = process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    returncode = None
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        returncode = process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        returncode = None
     except OSError as error:
         return "failed", "not-run", str(error)
 
     stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
     stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
     if timed_out:
+        error_line = find_error_line(stdout_text, stderr_text)
+        if error_line:
+            return "failed", "timeout", error_line
         return "started", "timeout", ""
     if returncode == 0:
         return "started", "0", ""
