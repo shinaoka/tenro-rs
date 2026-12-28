@@ -384,39 +384,43 @@ pub fn localize(
                     let armijo =
                         candidate.total() <= current_spread.total() + 1.0e-4 * alpha * slope;
                     let predicted_decrease = -alpha * slope;
-                    let directional_accept =
-                        if predicted_decrease <= 1.0e-12 * current_spread.total().abs() {
-                            // Near the minimum the decrease is below the resolution
-                            // of the total spread. Check the approximate Wolfe
-                            // conditions on the directional derivative instead.
-                            let mut trial_gradient = vec![ComplexMatrix::zeros(n_w, n_w); n_k];
-                            gradient(
-                                shells,
-                                n_k,
-                                &trial_overlaps,
-                                spin,
-                                &trial_centers,
-                                &mut trial_gradient,
-                            )?;
-                            let mut transported_direction = Vec::with_capacity(n_k);
-                            for k in 0..n_k {
-                                let left = adjoint(&exponents[k]);
-                                transported_direction
-                                    .push(matmul(&matmul(&left, &direction[k]), &exponents[k]));
-                            }
-                            let trial_slope = -step_scale
-                                * inner_product(&trial_gradient, &transported_direction)
-                                / n_k as f64;
-                            let curvature = 0.9 * slope;
-                            if trial_slope < curvature {
-                                // The step is too short for the curvature
-                                // condition; enlarge it instead of backtracking.
-                                expand = true;
-                            }
-                            trial_slope >= curvature && trial_slope <= (2.0 * 1.0e-4 - 1.0) * slope
-                        } else {
-                            armijo
-                        };
+                    let spread_scale = current_spread
+                        .total()
+                        .abs()
+                        .max(weight_total.abs() * n_w as f64);
+                    let directional_accept = if predicted_decrease <= 1.0e-12 * spread_scale {
+                        // Near the minimum the decrease is below the resolution
+                        // of the total spread (or the total spread is zero for
+                        // point orbitals). Check the approximate Wolfe
+                        // conditions on the directional derivative instead.
+                        let mut trial_gradient = vec![ComplexMatrix::zeros(n_w, n_w); n_k];
+                        gradient(
+                            shells,
+                            n_k,
+                            &trial_overlaps,
+                            spin,
+                            &trial_centers,
+                            &mut trial_gradient,
+                        )?;
+                        let mut transported_direction = Vec::with_capacity(n_k);
+                        for k in 0..n_k {
+                            let left = adjoint(&exponents[k]);
+                            transported_direction
+                                .push(matmul(&matmul(&left, &direction[k]), &exponents[k]));
+                        }
+                        let trial_slope = -step_scale
+                            * inner_product(&trial_gradient, &transported_direction)
+                            / n_k as f64;
+                        let curvature = 0.9 * slope;
+                        if trial_slope < curvature {
+                            // The step is too short for the curvature
+                            // condition; enlarge it instead of backtracking.
+                            expand = true;
+                        }
+                        trial_slope >= curvature && trial_slope <= (2.0 * 1.0e-4 - 1.0) * slope
+                    } else {
+                        armijo
+                    };
                     if directional_accept {
                         trial_spread = candidate;
                         accepted = true;
