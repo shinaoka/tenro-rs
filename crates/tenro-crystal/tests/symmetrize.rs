@@ -37,12 +37,28 @@ fn hexagonal() -> Cell {
     .unwrap()
 }
 
-fn zincblende() -> Cell {
+fn two_atom_cubic() -> Cell {
     Cell::new(
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         vec![
             Atom::new([0.0, 0.0, 0.0], 0).unwrap(),
             Atom::new([0.25, 0.25, 0.25], 1).unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+fn trigonal_three_atoms() -> Cell {
+    Cell::new(
+        [
+            [1.0, 0.0, 0.0],
+            [-0.5, 3.0_f64.sqrt() / 2.0, 0.0],
+            [0.0, 0.0, 1.5],
+        ],
+        vec![
+            Atom::new([0.125, 0.25, 0.125], 0).unwrap(),
+            Atom::new([0.75, 0.875, 0.125], 0).unwrap(),
+            Atom::new([0.125, 0.875, 0.125], 0).unwrap(),
         ],
     )
     .unwrap()
@@ -192,7 +208,7 @@ fn check_g_vector_action(cell: &Cell) {
 fn g_vector_action_matches_cartesian_rotation_and_group_composition() {
     check_g_vector_action(&simple_cubic());
     check_g_vector_action(&hexagonal());
-    check_g_vector_action(&zincblende());
+    check_g_vector_action(&two_atom_cubic());
 }
 
 #[test]
@@ -200,7 +216,7 @@ fn g_vector_phase_is_consistent_with_images_and_group_composition() {
     let cells = [
         simple_cubic(),
         hexagonal(),
-        zincblende(),
+        two_atom_cubic(),
         bcc_same_species(),
     ];
     let vectors = [[1, 0, 0], [1, 2, -1], [-2, 1, 3]];
@@ -364,13 +380,20 @@ fn mesh_filtered_group_is_used_for_symmetrization() {
 
 #[test]
 fn spatial_operations_collapse_time_reversal_duplicates() {
-    let cell = zincblende();
+    let cell = two_atom_cubic();
     let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
-    let mesh = UniformMesh::new([4, 4, 4], [0.25, 0.75, 0.0]).unwrap();
+    let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
     let filtered = symmetry.filter_for_uniform_mesh(&mesh).unwrap();
+    assert!(
+        filtered
+            .operations()
+            .iter()
+            .any(|operation| operation.time_reversal())
+    );
     let spatial = filtered.spatial_operations();
     assert!(!spatial.is_empty());
-    assert!(spatial.len() <= filtered.len());
+    assert!(spatial.len() < filtered.len());
+    assert_eq!(spatial.len(), symmetry.len());
     for (index, left) in spatial.iter().enumerate() {
         for right in spatial.iter().skip(index + 1) {
             assert!(
@@ -401,6 +424,59 @@ fn spatial_operations_collapse_time_reversal_duplicates() {
         let map = operation.atom_map();
         let rotation = operation.cartesian_rotation();
         for atom in 0..2 {
+            let expected = mat_vec(rotation, forces[atom]);
+            assert_vec_close(forces[map[atom]], expected, 1e-12);
+        }
+    }
+}
+
+#[test]
+fn g_vector_action_ignores_time_reversal_on_filtered_group() {
+    let cell = simple_cubic();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
+    let filtered = symmetry.filter_for_uniform_mesh(&mesh).unwrap();
+    assert!(
+        filtered
+            .operations()
+            .iter()
+            .any(|operation| operation.time_reversal())
+    );
+    let vectors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, -2, 3], [-2, 1, 0]];
+    for g in vectors {
+        let g_cart = cell.reciprocal_to_cartesian([g[0] as f64, g[1] as f64, g[2] as f64]);
+        for operation in filtered.operations() {
+            let image = operation.map_g_vector(g).unwrap();
+            let image_cart =
+                cell.reciprocal_to_cartesian([image[0] as f64, image[1] as f64, image[2] as f64]);
+            let rotated = mat_vec(operation.cartesian_rotation(), g_cart);
+            assert_vec_close(image_cart, rotated, 1e-10);
+        }
+    }
+}
+
+#[test]
+fn threefold_force_symmetrization_follows_rotation_and_atom_map() {
+    let cell = trigonal_three_atoms();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let threefold = symmetry
+        .operations()
+        .iter()
+        .find(|operation| operation.rotation() == [[0, -1, 0], [1, -1, 0], [0, 0, 1]])
+        .expect("three-fold rotation");
+    let map = threefold.atom_map();
+    assert_eq!(map.len(), 3);
+    for (atom, &image) in map.iter().enumerate() {
+        assert_ne!(atom, image, "three-fold map must cycle all atoms");
+    }
+
+    let input = [[0.7, -0.3, 1.1], [-0.4, 0.9, -0.2], [0.2, 0.5, 0.8]];
+    let mut forces = input;
+    symmetry.symmetrize_forces(&mut forces).unwrap();
+    for operation in symmetry.operations() {
+        let map = operation.atom_map();
+        let rotation = operation.cartesian_rotation();
+        for atom in 0..3 {
             let expected = mat_vec(rotation, forces[atom]);
             assert_vec_close(forces[map[atom]], expected, 1e-12);
         }
@@ -466,7 +542,7 @@ fn identity_only_group_returns_the_symmetric_part_of_stress() {
 
 #[test]
 fn gamma_mesh_filter_keeps_time_reversal_duplicates_before_spatial_projection() {
-    let cell = zincblende();
+    let cell = two_atom_cubic();
     let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
     let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
     let filtered = symmetry.filter_for_uniform_mesh(&mesh).unwrap();

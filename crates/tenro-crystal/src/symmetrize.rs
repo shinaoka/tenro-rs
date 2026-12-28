@@ -108,6 +108,24 @@ impl Symmetry {
     /// record acts on k points by `-R^{-T}` but on time-even quantities
     /// (G-space fields, forces and stress) by the spatial rotation `R^{-T}`
     /// and translation `t`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::{Atom, Cell, Symmetry, SymmetryOptions, UniformMesh};
+    ///
+    /// let cell = Cell::new(
+    ///     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ///     vec![Atom::new([0.0, 0.0, 0.0], 0).unwrap()],
+    /// )
+    /// .unwrap();
+    /// let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1.0e-5)).unwrap();
+    /// let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
+    /// let filtered = symmetry.filter_for_uniform_mesh(&mesh).unwrap();
+    /// let spatial = filtered.spatial_operations();
+    /// assert!(filtered.len() > spatial.len());
+    /// assert_eq!(spatial.len(), symmetry.len());
+    /// ```
     pub fn spatial_operations(&self) -> Vec<&SymmetryOperation> {
         let mut seen: HashSet<([[i32; 3]; 3], [u64; 3])> = HashSet::new();
         let mut operations = Vec::new();
@@ -193,6 +211,9 @@ impl Symmetry {
     /// [`Symmetry::spatial_operations`], the spatial projection of the
     /// accepted k-reduction records when the symmetry was filtered for a k
     /// mesh.
+    ///
+    /// A later step (cell gradient) will need the group average before this
+    /// final symmetrization; this method returns only the symmetric part.
     ///
     /// # Examples
     ///
