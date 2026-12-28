@@ -39,6 +39,8 @@ pub enum RadialGridError {
     NonFiniteDrDi { index: usize },
     /// `dr/di` is negative.
     NegativeDrDi { index: usize, value: f64 },
+    /// `dr/di` is zero at every grid point.
+    ZeroDrDi,
     /// The requested range or exponent is invalid.
     InvalidParameter { name: &'static str, value: f64 },
 }
@@ -76,6 +78,9 @@ impl fmt::Display for RadialGridError {
             Self::NegativeDrDi { index, value } => {
                 write!(f, "dr/di[{index}] = {value} is negative")
             }
+            Self::ZeroDrDi => {
+                write!(f, "dr/di is zero at every grid point")
+            }
             Self::InvalidParameter { name, value } => {
                 write!(f, "invalid radial grid parameter {name} = {value}")
             }
@@ -87,6 +92,24 @@ impl std::error::Error for RadialGridError {}
 
 impl RadialGrid {
     /// Build a grid from the points `r` and the derivative `dr/di`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadialGridError::TooFewPoints`] for fewer than two points,
+    /// [`RadialGridError::LengthMismatch`] if the vectors differ in length,
+    /// [`RadialGridError::NonFiniteRadius`], [`RadialGridError::NegativeRadius`]
+    /// or [`RadialGridError::NonIncreasingRadius`] for invalid radii,
+    /// [`RadialGridError::NonFiniteDrDi`], [`RadialGridError::NegativeDrDi`]
+    /// or [`RadialGridError::ZeroDrDi`] for invalid derivatives.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::new(vec![0.0, 1.0], vec![0.0, 1.0]).unwrap();
+    /// assert_eq!(grid.len(), 2);
+    /// ```
     pub fn new(r: Vec<f64>, dr_di: Vec<f64>) -> Result<Self, RadialGridError> {
         let len = r.len();
         if len < 2 {
@@ -121,16 +144,31 @@ impl RadialGrid {
                 return Err(RadialGridError::NegativeDrDi { index, value });
             }
         }
+        if dr_di.iter().all(|&value| value == 0.0) {
+            return Err(RadialGridError::ZeroDrDi);
+        }
         Ok(Self { r, dr_di })
     }
 
     /// Build a uniform grid with `num_points` points from `r_min` to `r_max`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadialGridError`] if `num_points` is below two, if `r_min` or
+    /// `r_max` is not finite or does not satisfy `0 <= r_min < r_max`, or if the
+    /// generated grid fails [`RadialGrid::new`] validation.
     pub fn linear(num_points: usize, r_min: f64, r_max: f64) -> Result<Self, RadialGridError> {
         Self::power(num_points, r_min, r_max, 1.0)
     }
 
     /// Build a power grid `r_i = r_min + (r_max - r_min) t^p`,
     /// `t = i / (num_points - 1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadialGridError`] if `num_points` is below two, if `r_min`,
+    /// `r_max` or `p` is not finite or violates `0 <= r_min < r_max` or
+    /// `p >= 1`, or if the generated grid fails [`RadialGrid::new`] validation.
     pub fn power(
         num_points: usize,
         r_min: f64,
@@ -155,6 +193,12 @@ impl RadialGrid {
 
     /// Build an exponential grid
     /// `r_i = r_min (r_max / r_min)^(t^p)`, `t = i / (num_points - 1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadialGridError`] if `num_points` is below two, if `r_min`,
+    /// `r_max` or `p` is not finite or violates `0 < r_min < r_max` or
+    /// `p >= 1`, or if the generated grid fails [`RadialGrid::new`] validation.
     pub fn exponential(
         num_points: usize,
         r_min: f64,
@@ -188,6 +232,12 @@ impl RadialGrid {
 
     /// Build a grid that is linear near the origin and exponential further
     /// out, as in SIRIUS `Radial_grid_lin_exp`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadialGridError`] if `num_points` is below two, if `r_min`,
+    /// `r_max` or `p` is not finite or violates `0 <= r_min < r_max` or
+    /// `p >= 1`, or if the generated grid fails [`RadialGrid::new`] validation.
     pub fn linear_exponential(
         num_points: usize,
         r_min: f64,
@@ -296,55 +346,38 @@ impl RadialGrid {
     /// Simpson weights for integration over the grid index, multiplied by
     /// `dr/di`. An even number of points uses Simpson's 3/8 rule on the last
     /// three intervals.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r * r).collect();
+    /// let integral: f64 = grid
+    ///     .integration_weights()
+    ///     .iter()
+    ///     .zip(&values)
+    ///     .map(|(w, v)| w * v)
+    ///     .sum();
+    /// assert!((integral - 0.25).abs() < 1e-14);
+    /// ```
     pub fn integration_weights(&self) -> Vec<f64> {
         let n = self.len();
-        let mut weights = vec![0.0; n];
-        match n {
-            0 | 1 => {}
-            2 => {
-                weights[0] = 0.5;
-                weights[1] = 0.5;
-            }
-            3 => {
-                weights[0] = 1.0 / 3.0;
-                weights[1] = 4.0 / 3.0;
-                weights[2] = 1.0 / 3.0;
-            }
-            _ if n % 2 == 1 => {
-                weights[0] = 1.0 / 3.0;
-                weights[n - 1] = 1.0 / 3.0;
-                for (i, weight) in weights.iter_mut().enumerate().take(n - 1).skip(1) {
-                    *weight = if i % 2 == 1 { 4.0 / 3.0 } else { 2.0 / 3.0 };
-                }
-            }
-            _ => {
-                if n == 4 {
-                    weights[0] = 3.0 / 8.0;
-                    weights[1] = 9.0 / 8.0;
-                    weights[2] = 9.0 / 8.0;
-                    weights[3] = 3.0 / 8.0;
-                } else {
-                    let last = n - 4;
-                    weights[0] = 1.0 / 3.0;
-                    weights[last] = 1.0 / 3.0;
-                    for (i, weight) in weights.iter_mut().enumerate().take(last).skip(1) {
-                        *weight = if i % 2 == 1 { 4.0 / 3.0 } else { 2.0 / 3.0 };
-                    }
-                    weights[n - 4] += 3.0 / 8.0;
-                    weights[n - 3] += 9.0 / 8.0;
-                    weights[n - 2] += 9.0 / 8.0;
-                    weights[n - 1] += 3.0 / 8.0;
-                }
-            }
-        }
-        for (weight, &derivative) in weights.iter_mut().zip(&self.dr_di) {
-            *weight *= derivative;
-        }
-        weights
+        self.dr_di
+            .iter()
+            .enumerate()
+            .map(|(i, &derivative)| simpson_index_weight(n, i) * derivative)
+            .collect()
     }
 
     /// Integrate samples `values` at the grid points over `r`, using the
     /// stored `dr/di` (composite Simpson rule on the index variable).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadialGridError::ValuesLengthMismatch`] if `values` does not
+    /// have one entry per grid point.
     pub fn integrate(&self, values: &[f64]) -> Result<f64, RadialGridError> {
         let n = self.len();
         if values.len() != n {
@@ -353,56 +386,65 @@ impl RadialGrid {
                 grid: n,
             });
         }
-        let derivative = &self.dr_di;
         let mut sum = 0.0;
-        match n {
-            0 | 1 => {}
-            2 => {
-                sum = 0.5 * (values[0] * derivative[0] + values[1] * derivative[1]);
-            }
-            3 => {
-                sum = (values[0] * derivative[0]
-                    + 4.0 * values[1] * derivative[1]
-                    + values[2] * derivative[2])
-                    / 3.0;
-            }
-            _ if n % 2 == 1 => {
-                for i in 0..n {
-                    let weight = if i == 0 || i == n - 1 {
-                        1.0 / 3.0
-                    } else if i % 2 == 1 {
-                        4.0 / 3.0
-                    } else {
-                        2.0 / 3.0
-                    };
-                    sum += weight * values[i] * derivative[i];
-                }
-            }
-            _ => {
-                if n == 4 {
-                    sum = (3.0 / 8.0) * values[0] * derivative[0]
-                        + (9.0 / 8.0) * values[1] * derivative[1]
-                        + (9.0 / 8.0) * values[2] * derivative[2]
-                        + (3.0 / 8.0) * values[3] * derivative[3];
-                } else {
-                    let last = n - 4;
-                    for i in 0..=last {
-                        let weight = if i == 0 || i == last {
-                            1.0 / 3.0
-                        } else if i % 2 == 1 {
-                            4.0 / 3.0
-                        } else {
-                            2.0 / 3.0
-                        };
-                        sum += weight * values[i] * derivative[i];
-                    }
-                    sum += (3.0 / 8.0) * values[n - 4] * derivative[n - 4]
-                        + (9.0 / 8.0) * values[n - 3] * derivative[n - 3]
-                        + (9.0 / 8.0) * values[n - 2] * derivative[n - 2]
-                        + (3.0 / 8.0) * values[n - 1] * derivative[n - 1];
-                }
-            }
+        for (i, (&value, &derivative)) in values.iter().zip(&self.dr_di).enumerate() {
+            let weight = simpson_index_weight(n, i) * derivative;
+            sum += value * weight;
         }
         Ok(sum)
+    }
+}
+
+/// Weight of grid point `i` for composite Simpson integration over the index
+/// variable, without the `dr/di` factor.
+fn simpson_index_weight(n: usize, i: usize) -> f64 {
+    match n {
+        0 | 1 => 0.0,
+        2 => 0.5,
+        3 => {
+            if i == 1 {
+                4.0 / 3.0
+            } else {
+                1.0 / 3.0
+            }
+        }
+        _ if n % 2 == 1 => {
+            if i == 0 || i == n - 1 {
+                1.0 / 3.0
+            } else if i % 2 == 1 {
+                4.0 / 3.0
+            } else {
+                2.0 / 3.0
+            }
+        }
+        _ if n == 4 => {
+            if i == 0 || i == 3 {
+                3.0 / 8.0
+            } else {
+                9.0 / 8.0
+            }
+        }
+        _ => {
+            let last = n - 4;
+            let mut weight = if i <= last {
+                if i == 0 || i == last {
+                    1.0 / 3.0
+                } else if i % 2 == 1 {
+                    4.0 / 3.0
+                } else {
+                    2.0 / 3.0
+                }
+            } else {
+                0.0
+            };
+            if i == n - 4 {
+                weight += 3.0 / 8.0;
+            } else if i == n - 3 || i == n - 2 {
+                weight += 9.0 / 8.0;
+            } else if i == n - 1 {
+                weight += 3.0 / 8.0;
+            }
+            weight
+        }
     }
 }

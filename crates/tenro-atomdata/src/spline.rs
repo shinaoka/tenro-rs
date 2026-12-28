@@ -32,6 +32,10 @@ pub enum SplineError {
     InvalidDerivativeOrder { order: usize },
     /// The tridiagonal interpolation system is singular.
     SingularSystem { index: usize },
+    /// A spline value is not finite.
+    NonFiniteValue { index: usize },
+    /// The weighted integral diverges at `r = 0`.
+    DivergentIntegral { power: i32 },
 }
 
 impl fmt::Display for SplineError {
@@ -51,6 +55,12 @@ impl fmt::Display for SplineError {
             }
             Self::SingularSystem { index } => {
                 write!(f, "spline interpolation system is singular at {index}")
+            }
+            Self::NonFiniteValue { index } => {
+                write!(f, "values[{index}] is not finite")
+            }
+            Self::DivergentIntegral { power } => {
+                write!(f, "integral of r^{power} f(r) diverges at r = 0")
             }
         }
     }
@@ -113,6 +123,26 @@ fn solve_tridiagonal(
 
 impl CubicSpline {
     /// Interpolate nodal `values` on `grid` with a cubic spline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SplineError::TooFewPoints`] if the grid has fewer than four
+    /// points, [`SplineError::LengthMismatch`] if `values` does not match the
+    /// grid length, [`SplineError::NonFiniteValue`] if a value is not finite,
+    /// and [`SplineError::SingularSystem`] if the interpolation system is
+    /// singular.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert!((spline.eval(0.5).unwrap() - 0.25).abs() < 1e-12);
+    /// assert!((spline.integrate(0).unwrap() - 1.0 / 3.0).abs() < 1e-12);
+    /// ```
     pub fn new(grid: &RadialGrid, values: &[f64]) -> Result<Self, SplineError> {
         let n = grid.len();
         if n < 4 {
@@ -123,6 +153,11 @@ impl CubicSpline {
                 values: values.len(),
                 grid: n,
             });
+        }
+        for (index, &value) in values.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(SplineError::NonFiniteValue { index });
+            }
         }
         let r = grid.r();
         let h: Vec<f64> = (0..n - 1).map(|i| grid.interval(i)).collect();
@@ -200,7 +235,7 @@ impl CubicSpline {
     }
 
     /// Derivative of order `order` at offset `dx` from grid point `i`.
-    pub fn deriv_local(&self, i: usize, dx: f64, order: usize) -> f64 {
+    fn deriv_local(&self, i: usize, dx: f64, order: usize) -> f64 {
         let c = self.coeffs[i];
         match order {
             0 => c[0] + dx * (c[1] + dx * (c[2] + dx * c[3])),
@@ -212,11 +247,20 @@ impl CubicSpline {
     }
 
     /// Evaluate the spline at `x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SplineError::OutOfRange`] if `x` lies outside the grid.
     pub fn eval(&self, x: f64) -> Result<f64, SplineError> {
         self.eval_deriv(x, 0)
     }
 
     /// Evaluate derivative of order `order` at `x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SplineError::InvalidDerivativeOrder`] if `order` is larger
+    /// than 3, and [`SplineError::OutOfRange`] if `x` lies outside the grid.
     pub fn eval_deriv(&self, x: f64, order: usize) -> Result<f64, SplineError> {
         if order > 3 {
             return Err(SplineError::InvalidDerivativeOrder { order });
@@ -233,14 +277,29 @@ impl CubicSpline {
     /// Integral of `r^power * f(r)` over the whole grid.
     ///
     /// `power` may be any integer; the cases `-1` to `-4` are integrated
-    /// analytically with their logarithmic terms.
-    pub fn integrate(&self, power: i32) -> f64 {
-        self.integrate_cumulative(power)[self.len() - 1]
+    /// analytically with their logarithmic terms. If the grid starts at `r = 0`
+    /// and the first segment's integrand has a vanishing leading part, the
+    /// first segment is integrated by its limit at the origin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SplineError::DivergentIntegral`] if `power < 0`, `r[0] == 0`
+    /// and the first segment's weighted integrand does not have a finite
+    /// integral at the origin.
+    pub fn integrate(&self, power: i32) -> Result<f64, SplineError> {
+        let cumulative = self.integrate_cumulative(power)?;
+        Ok(cumulative[self.len() - 1])
     }
 
     /// Cumulative integrals `g_i = ∫_{r_0}^{r_i} r^power f(r) dr` at all grid
     /// points, with `g_0 = 0`.
-    pub fn integrate_cumulative(&self, power: i32) -> Vec<f64> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SplineError::DivergentIntegral`] if `power < 0`, `r[0] == 0`
+    /// and the first segment's weighted integrand does not have a finite
+    /// integral at the origin.
+    pub fn integrate_cumulative(&self, power: i32) -> Result<Vec<f64>, SplineError> {
         let n = self.len();
         let r = self.grid.r();
         let mut g = vec![0.0; n];
@@ -252,57 +311,95 @@ impl CubicSpline {
             let a1 = self.coeffs[i][1];
             let a2 = self.coeffs[i][2];
             let a3 = self.coeffs[i][3];
-            let val = match power {
-                -1 => {
-                    (dx / 6.0)
-                        * (6.0 * a1
-                            + x0 * (-9.0 * a2 + 11.0 * a3 * x0)
-                            + x1 * (3.0 * a2 - 7.0 * a3 * x0 + 2.0 * a3 * x1))
-                        + (-a0 + x0 * (a1 + x0 * (-a2 + a3 * x0))) * (x0 / x1).ln()
-                }
-                -2 => {
-                    (a2 * dx - 5.0 * a3 * x0 * dx / 2.0 - a1 * (dx / x1)
-                        + a0 * (dx / x0 / x1)
-                        + (x0 / x1) * dx * (a2 - a3 * x0)
-                        + a3 * x1 * dx / 2.0)
-                        + (a1 + x0 * (-2.0 * a2 + 3.0 * a3 * x0)) * (x1 / x0).ln()
-                }
-                -3 => {
-                    dx * (a0 * (x0 + x1)
-                        + x0 * (a1 * dx
-                            + x0 * (a2 * x0 - a3 * x0 * x0 - 3.0 * a2 * x1
-                                + 5.0 * a3 * x0 * x1
-                                + 2.0 * a3 * x1 * x1)))
-                        / (x0 * x1 * x0 * x1)
-                        / 2.0
-                        + (-a2 + 3.0 * a3 * x0) * (x0 / x1).ln()
-                }
-                -4 => {
-                    (2.0 * a0 * (-x0 * x0 * x0 + x1 * x1 * x1)
-                        - x0 * dx
-                            * (-a1 * dx * (2.0 * x0 + x1)
-                                + x0 * (-2.0 * a2 * dx * dx
-                                    + a3 * x0 * (2.0 * x0 * x0 - 7.0 * x0 * x1 + 11.0 * x1 * x1))))
-                        / (x0 * x1 * x0 * x1 * x0 * x1)
-                        / 6.0
-                        + a3 * (x1 / x0).ln()
-                }
-                m => {
-                    let c0 = a0 - x0 * (a1 - x0 * (a2 - a3 * x0));
-                    let c1 = a1 - x0 * (2.0 * a2 - 3.0 * a3 * x0);
-                    let c2 = a2 - 3.0 * a3 * x0;
-                    let c3 = a3;
-                    let mut total = 0.0;
-                    for (k, c) in [c0, c1, c2, c3].into_iter().enumerate() {
-                        let exponent = m + k as i32 + 1;
-                        let denominator = exponent as f64;
-                        total += c * (x1.powi(exponent) - x0.powi(exponent)) / denominator;
+            let val = if power < 0 && x0 == 0.0 {
+                let coeffs = self.coeffs[i];
+                let scale = coeffs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &c)| (c * x1.powi(k as i32)).abs())
+                    .fold(0.0_f64, f64::max);
+                let tolerance = 1e-13 * scale;
+                let mut total = 0.0;
+                for (k, &c) in coeffs.iter().enumerate() {
+                    if c == 0.0 {
+                        continue;
                     }
-                    total
+                    let exponent = power as i64 + k as i64 + 1;
+                    if exponent <= 0 {
+                        if (c * x1.powi(k as i32)).abs() <= tolerance {
+                            continue;
+                        }
+                        return Err(SplineError::DivergentIntegral { power });
+                    }
+                    total += c * x1.powi(exponent as i32) / exponent as f64;
+                }
+                total
+            } else {
+                match power {
+                    0 => {
+                        let t = 1.0 / 3.0;
+                        (((a3 * dx * 0.25 + a2 * t) * dx + a1 * 0.5) * dx + a0) * dx
+                    }
+                    2 => {
+                        let p5 = dx * a3 / 6.0 + (a2 + 2.0 * a3 * x0) / 5.0;
+                        let p4 = dx * p5 + (a1 + x0 * (2.0 * a2 + a3 * x0)) / 4.0;
+                        let p3 = dx * p4 + (a0 + x0 * (2.0 * a1 + a2 * x0)) / 3.0;
+                        let p2 = dx * p3 + x0 * (2.0 * a0 + a1 * x0) / 2.0;
+                        let p1 = dx * p2 + a0 * x0 * x0;
+                        dx * p1
+                    }
+                    -1 => {
+                        (dx / 6.0)
+                            * (6.0 * a1
+                                + x0 * (-9.0 * a2 + 11.0 * a3 * x0)
+                                + x1 * (3.0 * a2 - 7.0 * a3 * x0 + 2.0 * a3 * x1))
+                            + (-a0 + x0 * (a1 + x0 * (-a2 + a3 * x0))) * (x0 / x1).ln()
+                    }
+                    -2 => {
+                        (a2 * dx - 5.0 * a3 * x0 * dx / 2.0 - a1 * (dx / x1)
+                            + a0 * (dx / x0 / x1)
+                            + (x0 / x1) * dx * (a2 - a3 * x0)
+                            + a3 * x1 * dx / 2.0)
+                            + (a1 + x0 * (-2.0 * a2 + 3.0 * a3 * x0)) * (x1 / x0).ln()
+                    }
+                    -3 => {
+                        dx * (a0 * (x0 + x1)
+                            + x0 * (a1 * dx
+                                + x0 * (a2 * x0 - a3 * x0 * x0 - 3.0 * a2 * x1
+                                    + 5.0 * a3 * x0 * x1
+                                    + 2.0 * a3 * x1 * x1)))
+                            / (x0 * x1 * x0 * x1)
+                            / 2.0
+                            + (-a2 + 3.0 * a3 * x0) * (x0 / x1).ln()
+                    }
+                    -4 => {
+                        (2.0 * a0 * (-x0 * x0 * x0 + x1 * x1 * x1)
+                            - x0 * dx
+                                * (-a1 * dx * (2.0 * x0 + x1)
+                                    + x0 * (-2.0 * a2 * dx * dx
+                                        + a3 * x0
+                                            * (2.0 * x0 * x0 - 7.0 * x0 * x1 + 11.0 * x1 * x1))))
+                            / (x0 * x1 * x0 * x1 * x0 * x1)
+                            / 6.0
+                            + a3 * (x1 / x0).ln()
+                    }
+                    m => {
+                        let c0 = a0 - x0 * (a1 - x0 * (a2 - a3 * x0));
+                        let c1 = a1 - x0 * (2.0 * a2 - 3.0 * a3 * x0);
+                        let c2 = a2 - 3.0 * a3 * x0;
+                        let c3 = a3;
+                        let mut total = 0.0;
+                        for (k, c) in [c0, c1, c2, c3].into_iter().enumerate() {
+                            let exponent = m + k as i32 + 1;
+                            let denominator = exponent as f64;
+                            total += c * (x1.powi(exponent) - x0.powi(exponent)) / denominator;
+                        }
+                        total
+                    }
                 }
             };
             g[i + 1] = g[i] + val;
         }
-        g
+        Ok(g)
     }
 }
