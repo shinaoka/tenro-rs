@@ -9,8 +9,8 @@ description = "Maximally localized Wannier functions and Wannier90 files."
 
 [dependencies]
 tenro-crystal = { path = "../tenro-crystal" }
-tenferro-cpu = { workspace = true }
-tenferro-linalg = { workspace = true }
+tenferro-cpu = { workspace = true, features = ["dtype-f64", "dtype-c64"] }
+tenferro-linalg = { workspace = true, features = ["dtype-f64", "dtype-c64"] }
 tenferro-tensor = { workspace = true }
 
 [lints]

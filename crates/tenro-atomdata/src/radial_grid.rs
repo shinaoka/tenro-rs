@@ -10,6 +10,16 @@ use std::fmt;
 
 /// A one-dimensional radial grid: the points `r` and the derivative
 /// `dr/di` with respect to the grid index.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::RadialGrid;
+///
+/// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+/// assert_eq!(grid.len(), 5);
+/// assert_eq!(grid.last(), 1.0);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct RadialGrid {
     r: Vec<f64>,
@@ -17,6 +27,15 @@ pub struct RadialGrid {
 }
 
 /// Error returned while constructing or using a [`RadialGrid`].
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{RadialGrid, RadialGridError};
+///
+/// let error = RadialGrid::new(vec![0.0], vec![0.0]).unwrap_err();
+/// assert_eq!(error, RadialGridError::TooFewPoints { len: 1 });
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum RadialGridError {
     /// A grid needs at least two points.
@@ -157,6 +176,15 @@ impl RadialGrid {
     /// Returns [`RadialGridError`] if `num_points` is below two, if `r_min` or
     /// `r_max` is not finite or does not satisfy `0 <= r_min < r_max`, or if the
     /// generated grid fails [`RadialGrid::new`] validation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// assert!((grid.r()[1] - 0.25).abs() < 1e-15);
+    /// ```
     pub fn linear(num_points: usize, r_min: f64, r_max: f64) -> Result<Self, RadialGridError> {
         Self::power(num_points, r_min, r_max, 1.0)
     }
@@ -169,6 +197,15 @@ impl RadialGrid {
     /// Returns [`RadialGridError`] if `num_points` is below two, if `r_min`,
     /// `r_max` or `p` is not finite or violates `0 <= r_min < r_max` or
     /// `p >= 1`, or if the generated grid fails [`RadialGrid::new`] validation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::power(5, 0.0, 1.0, 2.0).unwrap();
+    /// assert!((grid.r()[2] - 0.25).abs() < 1e-15);
+    /// ```
     pub fn power(
         num_points: usize,
         r_min: f64,
@@ -199,6 +236,15 @@ impl RadialGrid {
     /// Returns [`RadialGridError`] if `num_points` is below two, if `r_min`,
     /// `r_max` or `p` is not finite or violates `0 < r_min < r_max` or
     /// `p >= 1`, or if the generated grid fails [`RadialGrid::new`] validation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::exponential(5, 1.0, 16.0, 1.0).unwrap();
+    /// assert!((grid.r()[2] - 4.0).abs() < 1e-12);
+    /// ```
     pub fn exponential(
         num_points: usize,
         r_min: f64,
@@ -238,6 +284,16 @@ impl RadialGrid {
     /// Returns [`RadialGridError`] if `num_points` is below two, if `r_min`,
     /// `r_max` or `p` is not finite or violates `0 <= r_min < r_max` or
     /// `p >= 1`, or if the generated grid fails [`RadialGrid::new`] validation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear_exponential(5, 0.0, 1.0, 1.0).unwrap();
+    /// assert_eq!(grid.first(), 0.0);
+    /// assert_eq!(grid.last(), 1.0);
+    /// ```
     pub fn linear_exponential(
         num_points: usize,
         r_min: f64,
@@ -295,42 +351,116 @@ impl RadialGrid {
     }
 
     /// Number of grid points.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// assert_eq!(grid.len(), 5);
+    /// ```
     pub fn len(&self) -> usize {
         self.r.len()
     }
 
     /// True if the grid has no points (never true for a valid grid).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// assert!(!grid.is_empty());
+    /// ```
     pub fn is_empty(&self) -> bool {
         self.r.is_empty()
     }
 
     /// The grid points `r_i`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(3, 0.0, 1.0).unwrap();
+    /// assert_eq!(grid.r(), &[0.0, 0.5, 1.0]);
+    /// ```
     pub fn r(&self) -> &[f64] {
         &self.r
     }
 
     /// The derivatives `dr/di` at the grid points.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(3, 0.0, 1.0).unwrap();
+    /// assert_eq!(grid.dr_di(), &[0.5, 0.5, 0.5]);
+    /// ```
     pub fn dr_di(&self) -> &[f64] {
         &self.dr_di
     }
 
     /// First grid point.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.1, 1.0).unwrap();
+    /// assert_eq!(grid.first(), 0.1);
+    /// ```
     pub fn first(&self) -> f64 {
         self.r[0]
     }
 
     /// Last grid point.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.1, 1.0).unwrap();
+    /// assert_eq!(grid.last(), 1.0);
+    /// ```
     pub fn last(&self) -> f64 {
         self.r[self.r.len() - 1]
     }
 
     /// Width `r_{i+1} - r_i` of the interval starting at point `i`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// assert!((grid.interval(0) - 0.25).abs() < 1e-15);
+    /// ```
     pub fn interval(&self, i: usize) -> f64 {
         self.r[i + 1] - self.r[i]
     }
 
     /// Index of the interval containing `x`, clamped to the last interval at
     /// the last grid point. Returns `None` outside the grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// assert_eq!(grid.segment_index(0.3), Some(1));
+    /// assert_eq!(grid.segment_index(1.0), Some(3));
+    /// assert_eq!(grid.segment_index(1.1), None);
+    /// ```
     pub fn segment_index(&self, x: f64) -> Option<usize> {
         let n = self.r.len();
         if x.is_nan() || x < self.r[0] || x > self.r[n - 1] {
@@ -378,6 +508,17 @@ impl RadialGrid {
     ///
     /// Returns [`RadialGridError::ValuesLengthMismatch`] if `values` does not
     /// have one entry per grid point.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::RadialGrid;
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let integral = grid.integrate(&values).unwrap();
+    /// assert!((integral - 1.0 / 3.0).abs() < 1e-13);
+    /// ```
     pub fn integrate(&self, values: &[f64]) -> Result<f64, RadialGridError> {
         let n = self.len();
         if values.len() != n {

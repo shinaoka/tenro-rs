@@ -137,7 +137,7 @@ with S.
 
 ## SCF driver
 
-The mixer in `scf-tools` solves only the small least-squares problem. The vectors and their history stay where they live (host, ranks or device) behind a trait with a batch of inner products in the metric (one global sum per step),
+The mixer in `scf-tools` solves only the small least-squares problem. The vectors and their history stay where they live (host, ranks or device) behind a trait with a batch of inner products in the metric (one global sum per batch; two dependent batches per step once there is history),
 linear combination and preconditioner; `tenro` implements it for `ScfState`.
 
 The loop belongs to `tenro`, not to a shared framework. Only its parts are shared (`tenro-scf-tools`).
