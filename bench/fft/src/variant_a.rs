@@ -53,8 +53,8 @@ impl FftBackendKind {
 /// How threads are deployed inside a rank for variant (a).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadingMode {
-    /// Parallelize over bands: each worker thread runs serial 3D FFTs on its own
-    /// subset of local bands.
+    /// Parallelize over bands (or packed band pairs at Γ): each worker thread
+    /// runs serial 3D FFTs on its own subset of local lanes.
     OverBands,
     /// Parallelize inside each FFT: one multi-threaded `CpuEngine` processes
     /// local bands sequentially in batches, using the engine's thread team for
@@ -62,10 +62,11 @@ pub enum ThreadingMode {
     /// multiply, gather, and pack/unpack loops.
     InsideFft,
     /// Follow `docs/performance.md`, resolved uniformly across all ranks from
-    /// the maximum local band count (`ceil(n_bands / nranks) >= n_threads`):
-    /// choose `OverBands` when the busiest rank has at least as many bands as
-    /// threads, otherwise `InsideFft`. Resolving once from the global band
-    /// partition guarantees every rank runs the same mode.
+    /// the maximum local lane count (`mode.n_lanes(ceil(n_bands / nranks)) >=
+    /// n_threads`): choose `OverBands` when the busiest rank has at least as
+    /// many lanes as threads, otherwise `InsideFft`. At Γ one lane holds two
+    /// bands. Resolving once from the global band partition guarantees every
+    /// rank runs the same mode.
     Auto,
 }
 
