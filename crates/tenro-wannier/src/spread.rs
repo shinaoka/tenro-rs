@@ -10,10 +10,9 @@
 //! ```
 //!
 //! Overlap matrices are supplied in the order of [`crate::shells::Shells::links`],
-//! with k points as the outer index: `overlaps[k * n_links + link]`. In this
-//! step (plain lists of points, no iteration) `Im ln M_nn` uses the principal
-//! branch returned by `atan2`; continuity across minimization iterations belongs
-//! to the localization step.
+//! with k points as the outer index: `overlaps[k * n_links + link]`. `Im ln M_nn`
+//! uses the principal branch returned by `atan2`; the localization solver uses
+//! these same spread and gradient functions.
 //!
 //! The gradient formula requires symmetric link sets (for every `b` in a shell,
 //! `-b` is in the same shell) and overlaps satisfying
@@ -50,7 +49,11 @@ impl Spread {
     }
 }
 
-fn validate_overlaps(shells: &Shells, n_k: usize, overlaps: &[ComplexMatrix]) -> Result<usize> {
+pub(crate) fn validate_overlaps(
+    shells: &Shells,
+    n_k: usize,
+    overlaps: &[ComplexMatrix],
+) -> Result<usize> {
     if n_k == 0 {
         return Err(WannierError::InvalidInput {
             context: "n_k must be positive",
