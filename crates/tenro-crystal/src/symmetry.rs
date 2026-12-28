@@ -188,8 +188,9 @@ impl SymmetryOperation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Symmetry {
     operations: Vec<SymmetryOperation>,
-    /// Reciprocal rotations of the crystal group before the FFT-grid filter,
-    /// used to expand declared representatives to full stars.
+    /// Reciprocal rotations used to expand declared representatives to full
+    /// stars: the crystal group before the FFT-grid filter, further restricted
+    /// to the mesh subgroup after mesh filtering.
     crystal_rotations: Vec<ReciprocalRotation>,
     time_reversal: bool,
     reciprocal_rotations: Vec<ReciprocalRotation>,
@@ -349,7 +350,7 @@ impl Symmetry {
                         filtered.push(operation.clone());
                     } else {
                         let mut snapped_operation = operation.clone();
-                        snapped_operation.translation = snapped;
+                        rebase_operation_translation(&mut snapped_operation, snapped);
                         filtered.push(snapped_operation);
                     }
                 }
@@ -461,9 +462,11 @@ impl Symmetry {
     /// reversal when allowed) for a declared list without a remembered
     /// source, or under the mesh subgroup when the list remembers its source
     /// mesh, then applies the mesh and FFT-grid rule to the expanded full
-    /// mesh and checks that its weights are preserved. When the
-    /// representatives remember their source uniform mesh, the expansion must
-    /// also reproduce that mesh and its weights.
+    /// mesh and checks that its weights are preserved. A declared list
+    /// without a remembered source must hold full stars of the group that
+    /// expands it: the crystal group, or the mesh subgroup of a mesh-filtered
+    /// group. When the representatives remember their source uniform mesh,
+    /// the expansion must also reproduce that mesh and its weights.
     ///
     /// # Errors
     ///
@@ -509,9 +512,10 @@ impl Symmetry {
                 Ok(expanded)
             }
             None => {
-                // Declared representatives are stars of the crystal group:
-                // expand first, then apply the mesh and FFT-grid rule to the
-                // expanded full mesh.
+                // Declared representatives must be stars of the group that
+                // expands them (the crystal group, or the mesh subgroup of a
+                // mesh-filtered group): expand first, then apply the mesh and
+                // FFT-grid rule to the expanded full mesh.
                 let expanded = representatives.expand(&self.crystal_rotations)?;
                 let filtered = self.filter_for_full_mesh(&expanded)?;
                 let lookup = PointLookup::new(expanded.points());
@@ -848,9 +852,15 @@ where
     let reciprocal_rotations = reciprocal_rotations_from_operations(&operations);
     let time_reversal = symmetry.time_reversal
         && reciprocal_rotations.contains(&ReciprocalRotation::new(INVERSION));
+    let crystal_rotations = symmetry
+        .crystal_rotations
+        .iter()
+        .copied()
+        .filter(|rotation| accepts(*rotation))
+        .collect();
     Ok(Symmetry {
         operations,
-        crystal_rotations: symmetry.crystal_rotations.clone(),
+        crystal_rotations,
         time_reversal,
         reciprocal_rotations,
         closure_tolerance: symmetry.closure_tolerance,
@@ -1182,6 +1192,28 @@ fn cartesian_rotation_from_moyo(
         [matrix[(1, 0)], matrix[(1, 1)], matrix[(1, 2)]],
         [matrix[(2, 0)], matrix[(2, 1)], matrix[(2, 2)]],
     ]
+}
+
+/// Replaces the stored translation with a snapped one and moves the atom
+/// shifts by the same integer vector, then rebuilds the inverse shifts.
+fn rebase_operation_translation(operation: &mut SymmetryOperation, translation: Vector3) {
+    let integer_shift = [
+        (translation[0] - operation.translation[0]).round() as i32,
+        (translation[1] - operation.translation[1]).round() as i32,
+        (translation[2] - operation.translation[2]).round() as i32,
+    ];
+    operation.translation = translation;
+    for shift in &mut operation.atom_shifts {
+        for axis in 0..3 {
+            shift[axis] += integer_shift[axis];
+        }
+    }
+    let inverse_rotation = transpose_integer(operation.reciprocal_rotation);
+    for (atom, &image) in operation.atom_map.iter().enumerate() {
+        let rotated_shift = mat_vec_integer(inverse_rotation, operation.atom_shifts[atom]);
+        operation.inverse_atom_shifts[image] =
+            [-rotated_shift[0], -rotated_shift[1], -rotated_shift[2]];
+    }
 }
 
 fn build_symmetry_operation(

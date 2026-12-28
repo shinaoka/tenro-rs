@@ -1101,6 +1101,140 @@ fn noisy_diamond_with_fft_grid_keeps_the_closed_group() {
 }
 
 #[test]
+fn noisy_cells_with_fft_grid_keep_atom_shift_relations() {
+    let cells = [
+        ("diamond", diamond_primitive()),
+        ("fcc", fcc_conventional()),
+        ("hexagonal", hexagonal()),
+    ];
+    let symprec = 1e-5;
+    let mut state = 0x2468_ace0_1357_9bdf_u64;
+    for (name, cell) in &cells {
+        for amplitude in [1.0e-9, 1.0e-8, 1.0e-7] {
+            for sample in 0..6 {
+                let noisy = with_cartesian_noise(cell, amplitude, &mut state);
+                let mut options = SymmetryOptions::new(symprec);
+                options.fft_grid = Some([24, 24, 24]);
+                let symmetry = Symmetry::new(&noisy, &options).unwrap_or_else(|error| {
+                    panic!("{name}, amplitude {amplitude}, sample {sample}: {error}");
+                });
+                let atoms = noisy.atoms();
+                for operation in symmetry.operations() {
+                    let rotation = operation.rotation();
+                    let translation = operation.translation();
+                    let inverse_rotation = transpose_int(operation.reciprocal_rotation_matrix());
+                    let inverse_translation =
+                        apply_int(inverse_rotation, translation).map(|value| -value);
+                    for atom in 0..atoms.len() {
+                        let image = operation.atom_map()[atom];
+                        let rotated = apply_int(rotation, atoms[atom].position);
+                        let transformed = [
+                            rotated[0] + translation[0],
+                            rotated[1] + translation[1],
+                            rotated[2] + translation[2],
+                        ];
+                        let shift = operation.atom_shifts()[atom];
+                        let target = [
+                            atoms[image].position[0] + f64::from(shift[0]),
+                            atoms[image].position[1] + f64::from(shift[1]),
+                            atoms[image].position[2] + f64::from(shift[2]),
+                        ];
+                        let residual = [
+                            transformed[0] - target[0],
+                            transformed[1] - target[1],
+                            transformed[2] - target[2],
+                        ];
+                        let cartesian = noisy.fractional_to_cartesian(residual);
+                        let distance = (cartesian[0] * cartesian[0]
+                            + cartesian[1] * cartesian[1]
+                            + cartesian[2] * cartesian[2])
+                            .sqrt();
+                        assert!(
+                            distance <= 4.0 * symprec,
+                            "{name}, amplitude {amplitude}, sample {sample}: forward relation failed for atom {atom} by {distance}"
+                        );
+
+                        assert_eq!(operation.inverse_atom_map()[image], atom);
+                        let rotated_shift = mat_vec_int(inverse_rotation, shift);
+                        assert_eq!(
+                            operation.inverse_atom_shifts()[image],
+                            [-rotated_shift[0], -rotated_shift[1], -rotated_shift[2]]
+                        );
+                        let rotated_image = apply_int(inverse_rotation, atoms[image].position);
+                        let inverse_transformed = [
+                            rotated_image[0] + inverse_translation[0],
+                            rotated_image[1] + inverse_translation[1],
+                            rotated_image[2] + inverse_translation[2],
+                        ];
+                        let inverse_shift = operation.inverse_atom_shifts()[image];
+                        let inverse_target = [
+                            atoms[atom].position[0] + f64::from(inverse_shift[0]),
+                            atoms[atom].position[1] + f64::from(inverse_shift[1]),
+                            atoms[atom].position[2] + f64::from(inverse_shift[2]),
+                        ];
+                        let inverse_residual = [
+                            inverse_transformed[0] - inverse_target[0],
+                            inverse_transformed[1] - inverse_target[1],
+                            inverse_transformed[2] - inverse_target[2],
+                        ];
+                        let inverse_cartesian = noisy.fractional_to_cartesian(inverse_residual);
+                        let inverse_distance = (inverse_cartesian[0] * inverse_cartesian[0]
+                            + inverse_cartesian[1] * inverse_cartesian[1]
+                            + inverse_cartesian[2] * inverse_cartesian[2])
+                            .sqrt();
+                        assert!(
+                            inverse_distance <= 4.0 * symprec,
+                            "{name}, amplitude {amplitude}, sample {sample}: inverse relation failed for atom {atom} by {inverse_distance}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mesh_filtered_group_expands_declared_representatives_within_mesh_subgroup() {
+    let cells = [("sc", simple_cubic()), ("diamond", diamond_primitive())];
+    let meshes = [
+        UniformMesh::new([4, 4, 4], [0.5, 0.0, 0.0]).unwrap(),
+        UniformMesh::new([4, 4, 4], [0.5, 0.5, 0.5]).unwrap(),
+        UniformMesh::new([4, 6, 4], [0.0; 3]).unwrap(),
+    ];
+    for (name, cell) in &cells {
+        let symmetry = Symmetry::new(cell, &SymmetryOptions::new(1e-5)).unwrap();
+        for mesh in &meshes {
+            let filtered = symmetry.filter_for_uniform_mesh(mesh).unwrap();
+            let source_reps = filtered.reduce_uniform_mesh(mesh).unwrap();
+            let declared = Representatives::new(
+                source_reps
+                    .points()
+                    .iter()
+                    .map(|point| (point.frac, point.weight)),
+            )
+            .unwrap();
+            let expanded = filtered.expand_representatives(&declared).unwrap();
+            assert_eq!(
+                expanded.len(),
+                mesh.len(),
+                "{name}, dims {:?}, shift {:?}",
+                mesh.dims(),
+                mesh.shift()
+            );
+            assert_close(expanded.weight_sum(), 1.0, WEIGHT_TOL);
+            for point in expanded.points() {
+                assert_close(point.weight, mesh.weight(), WEIGHT_TOL);
+            }
+            let uniform = expanded.uniform_mesh().unwrap();
+            assert_eq!(uniform.dims(), mesh.dims());
+            for axis in 0..3 {
+                assert_close(uniform.shift()[axis], mesh.shift()[axis], 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
 fn rounded_mos2_monolayer_keeps_its_fft_compatible_symmetry() {
     let exact = mos2_monolayer(None);
     let rounded = mos2_monolayer(Some(8));
