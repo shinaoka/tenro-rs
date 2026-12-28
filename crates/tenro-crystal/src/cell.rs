@@ -26,8 +26,23 @@ pub struct Atom {
 
 impl Atom {
     /// Creates an atom, wrapping its fractional position into `[0, 1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CellError::NonFinitePosition`] if a position component is
+    /// not finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::Atom;
+    ///
+    /// let atom = Atom::new([-0.25, 1.25, 0.5], 7).unwrap();
+    /// assert_eq!(atom.species, 7);
+    /// assert_eq!(atom.position, [0.75, 0.25, 0.5]);
+    /// ```
     pub fn new(position: Vector3, species: usize) -> Result<Self, CellError> {
-        validate_vector(position).map_err(|_| CellError::NonFiniteAtomPosition { index: 0 })?;
+        validate_vector(position).map_err(|_| CellError::NonFinitePosition)?;
         Ok(Self {
             position: position.map(wrap_fractional),
             species,
@@ -36,6 +51,19 @@ impl Atom {
 }
 
 /// A periodic cell with lattice vectors, reciprocal vectors, and atoms.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_crystal::{Atom, Cell};
+///
+/// let cell = Cell::new(
+///     [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+///     vec![Atom::new([0.0, 0.0, 0.0], 0).unwrap()],
+/// )
+/// .unwrap();
+/// assert_eq!(cell.volume(), 8.0);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cell {
     lattice: Matrix3,
@@ -64,6 +92,9 @@ pub enum CellError {
     SingularLattice,
     /// The derived reciprocal lattice contains a non-finite component.
     NonFiniteReciprocal,
+    /// An atom position component is not finite (constructed without an atom
+    /// index, as in [`Atom::new`]).
+    NonFinitePosition,
     /// An atom position component is not finite.
     NonFiniteAtomPosition {
         /// Index of the offending atom.
@@ -95,6 +126,9 @@ impl fmt::Display for CellError {
             Self::NonFiniteReciprocal => {
                 write!(f, "reciprocal lattice contains a non-finite component")
             }
+            Self::NonFinitePosition => {
+                write!(f, "atom position contains a non-finite component")
+            }
             Self::NonFiniteAtomPosition { index } => {
                 write!(f, "atom {index} has a non-finite position")
             }
@@ -120,6 +154,27 @@ impl Cell {
     ///
     /// Atom positions are wrapped into `[0, 1)`. The lattice must be finite
     /// and non-singular; its orientation is free and the volume is positive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CellError::NonFiniteLattice`] for a non-finite lattice
+    /// component, [`CellError::SingularLattice`] if the lattice is linearly
+    /// dependent, [`CellError::NonFiniteReciprocal`] if the reciprocal lattice
+    /// overflows, and [`CellError::NonFiniteAtomPosition`] with the atom index
+    /// for a non-finite atom position.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::Cell;
+    ///
+    /// let cell = Cell::new(
+    ///     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ///     Vec::new(),
+    /// )
+    /// .unwrap();
+    /// assert_eq!(cell.volume(), 1.0);
+    /// ```
     pub fn new(lattice: Matrix3, atoms: Vec<Atom>) -> Result<Self, CellError> {
         for row in &lattice {
             validate_vector(*row).map_err(|_| CellError::NonFiniteLattice)?;
@@ -133,12 +188,8 @@ impl Cell {
         if !det.is_finite() {
             return Err(CellError::SingularLattice);
         }
-        let scale = lattice
-            .iter()
-            .flat_map(|row| row.iter())
-            .map(|value| value.abs())
-            .fold(0.0_f64, f64::max);
-        if det.abs() <= 1.0e-12 * scale.powi(3) {
+        let scale = norm(a0) * norm(a1) * norm(a2);
+        if det.abs() <= 1.0e-12 * scale {
             return Err(CellError::SingularLattice);
         }
 
@@ -226,6 +277,24 @@ impl Cell {
     }
 
     /// Cartesian position of atom `index` in bohr.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CellError::AtomIndexOutOfBounds`] if `index` is not an atom
+    /// of the cell.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::{Atom, Cell};
+    ///
+    /// let cell = Cell::new(
+    ///     [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+    ///     vec![Atom::new([0.5, 0.0, 0.0], 0).unwrap()],
+    /// )
+    /// .unwrap();
+    /// assert_eq!(cell.atom_cartesian(0).unwrap(), [1.0, 0.0, 0.0]);
+    /// ```
     pub fn atom_cartesian(&self, index: usize) -> Result<Vector3, CellError> {
         let atom = self
             .atoms
@@ -242,6 +311,29 @@ impl Cell {
     /// The atom itself at zero shift is excluded; its periodic images are
     /// included when they lie within the cutoff. Results are sorted by
     /// distance, then by atom index and shift, so the order is deterministic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CellError::AtomIndexOutOfBounds`] if `atom` is not an atom of
+    /// the cell, [`CellError::NonFiniteCutoff`] for a non-finite cutoff,
+    /// [`CellError::NegativeCutoff`] for a negative cutoff, and
+    /// [`CellError::CutoffTooLarge`] if the cutoff needs integer shifts that
+    /// do not fit in `i32`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::{Atom, Cell};
+    ///
+    /// let cell = Cell::new(
+    ///     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ///     vec![Atom::new([0.0, 0.0, 0.0], 0).unwrap()],
+    /// )
+    /// .unwrap();
+    /// let neighbors = cell.neighbors(0, 1.05).unwrap();
+    /// assert_eq!(neighbors.len(), 6);
+    /// assert_eq!(neighbors[0].shift, [-1, 0, 0]);
+    /// ```
     pub fn neighbors(&self, atom: usize, cutoff: f64) -> Result<Vec<Neighbor>, CellError> {
         if atom >= self.atoms.len() {
             return Err(CellError::AtomIndexOutOfBounds {

@@ -2,7 +2,8 @@
 //!
 //! Fractional reciprocal coordinates `k` are mapped to Cartesian wave vectors
 //! by [`Cell::reciprocal_to_cartesian`](crate::Cell::reciprocal_to_cartesian).
-//! Coordinates are stored modulo one reciprocal lattice vector.
+//! Coordinates of weighted points ([`WeightedKPoint`]) are wrapped into
+//! `[0, 1)`; a [`Path`] preserves its coordinates as given.
 //!
 //! The kind of a k-point list is part of its type through [`KList`]: a full
 //! list, a list of star representatives with their star weights, or a path.
@@ -16,6 +17,11 @@ use std::fmt;
 use crate::{COORD_TOL, Vector3, wrap_fractional};
 
 /// Tolerance for comparing fractional k-point coordinates modulo one.
+///
+/// This is an exactness tolerance, not a rounding tolerance: a uniform mesh
+/// written with fewer digits than `f64` (for example a `3x3x1` mesh with 8
+/// decimals) is rejected as ambiguous rather than snapped. Input readers
+/// should build a [`UniformMesh`] from the declared dimensions and shift.
 pub const KMESH_COORD_TOL: f64 = COORD_TOL;
 
 /// Tolerance for checking that k-point weights sum to one.
@@ -35,8 +41,8 @@ pub struct WeightedKPoint {
 /// For each axis `d`, the fractional coordinates are
 /// `((i + shift[d]) / dims[d]) mod 1` for `i = 0 .. dims[d] - 1`.
 /// `shift[d]` is measured in grid steps and stored modulo 1: `0.0` is a
-/// Gamma-centred mesh and `0.5` is the half-grid shift (Quantum ESPRESSO's
-/// `shiftk = 1` corresponds to `0.5`).
+/// Gamma-centred mesh and `0.5` is the half-grid shift (for example
+/// `sk1 = sk2 = sk3 = 1` in Quantum ESPRESSO's input).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UniformMesh {
     dims: [usize; 3],
@@ -48,6 +54,24 @@ impl UniformMesh {
     ///
     /// Every dimension must be at least one and the shift must be finite.
     /// The shift is wrapped into `[0, 1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KMeshError::ZeroDimension`] if a dimension is zero,
+    /// [`KMeshError::TooManyPoints`] if the number of points overflows
+    /// `usize`, and [`KMeshError::NonFiniteShift`] if a shift component is
+    /// not finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::UniformMesh;
+    ///
+    /// let mesh = UniformMesh::new([2, 2, 2], [0.5, 0.0, 0.0]).unwrap();
+    /// assert_eq!(mesh.dims(), [2, 2, 2]);
+    /// assert_eq!(mesh.len(), 8);
+    /// assert_eq!(mesh.weight(), 0.125);
+    /// ```
     pub fn new(dims: [usize; 3], shift: [f64; 3]) -> Result<Self, KMeshError> {
         for (axis, &dim) in dims.iter().enumerate() {
             if dim == 0 {
@@ -120,8 +144,9 @@ impl UniformMesh {
 
 /// A full list of k points with weights summing to one.
 ///
-/// When the points form a complete uniform mesh, `uniform_mesh` records its
-/// dimensions and shift. An explicit full list that does not form one keeps
+/// When the points form a complete uniform mesh with equal weights
+/// `1 / len` (within [`WEIGHT_TOL`]), `uniform_mesh` records its dimensions
+/// and shift. An explicit full list that does not form one keeps
 /// `uniform_mesh = None`; it is a full list without symmetrization.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FullMesh {
@@ -131,6 +156,17 @@ pub struct FullMesh {
 
 impl FullMesh {
     /// Builds the full mesh of a [`UniformMesh`] with equal weights.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::{FullMesh, UniformMesh};
+    ///
+    /// let mesh = UniformMesh::new([2, 2, 1], [0.0, 0.0, 0.0]).unwrap();
+    /// let full = FullMesh::uniform(mesh.clone());
+    /// assert_eq!(full.len(), 4);
+    /// assert_eq!(full.uniform_mesh(), Some(&mesh));
+    /// ```
     pub fn uniform(mesh: UniformMesh) -> Self {
         let weight = mesh.weight();
         let points = mesh
@@ -146,9 +182,32 @@ impl FullMesh {
     /// Builds an explicit full list without symmetrization.
     ///
     /// The points must be distinct, the weights positive and normalized to
-    /// one. If the point set happens to form a complete uniform mesh, its
-    /// descriptor is recorded; otherwise the list is kept as an explicit full
-    /// list with no symmetry reduction.
+    /// one. If the point set happens to form a complete uniform mesh with
+    /// equal weights `1 / len` (within [`WEIGHT_TOL`]), its descriptor is
+    /// recorded; otherwise the list is kept as an explicit full list with no
+    /// symmetry reduction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KMeshError::WeightsLengthMismatch`] if the slices have
+    /// different lengths, [`KMeshError::EmptyList`] for an empty list,
+    /// [`KMeshError::NonFiniteCoordinate`] or [`KMeshError::NonFiniteWeight`]
+    /// for non-finite input, [`KMeshError::NonPositiveWeight`] for a weight
+    /// that is not positive, [`KMeshError::DuplicatePoint`] if two points
+    /// coincide modulo one, and [`KMeshError::WeightsNotNormalized`] if the
+    /// weights do not sum to one within [`WEIGHT_TOL`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::FullMesh;
+    ///
+    /// let points = [[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]];
+    /// let weights = [0.25, 0.75];
+    /// let full = FullMesh::from_explicit(&points, &weights).unwrap();
+    /// assert_eq!(full.len(), 2);
+    /// assert!(full.uniform_mesh().is_none());
+    /// ```
     pub fn from_explicit(points: &[Vector3], weights: &[f64]) -> Result<Self, KMeshError> {
         if points.len() != weights.len() {
             return Err(KMeshError::WeightsLengthMismatch {
@@ -171,7 +230,11 @@ impl FullMesh {
         &self.points
     }
 
-    /// Uniform-mesh descriptor, if the points form a complete uniform mesh.
+    /// Uniform-mesh descriptor, if the points form a complete uniform mesh
+    /// with equal weights `1 / len` (within [`WEIGHT_TOL`]).
+    ///
+    /// The stored points may be in a different order from
+    /// [`UniformMesh::points`].
     pub fn uniform_mesh(&self) -> Option<&UniformMesh> {
         self.uniform.as_ref()
     }
@@ -203,6 +266,29 @@ impl Representatives {
     ///
     /// Coordinates are wrapped into `[0, 1)`. Points must be distinct,
     /// weights finite, positive and normalized to one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KMeshError::EmptyList`] for an empty iterator,
+    /// [`KMeshError::NonFiniteCoordinate`] or [`KMeshError::NonFiniteWeight`]
+    /// for non-finite input, [`KMeshError::NonPositiveWeight`] for a weight
+    /// that is not positive, [`KMeshError::DuplicatePoint`] if two points
+    /// coincide modulo one, and [`KMeshError::WeightsNotNormalized`] if the
+    /// weights do not sum to one within [`WEIGHT_TOL`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::Representatives;
+    ///
+    /// let reps = Representatives::new([
+    ///     ([0.0, 0.0, 0.0], 0.5),
+    ///     ([0.5, 0.0, 0.0], 0.5),
+    /// ])
+    /// .unwrap();
+    /// assert_eq!(reps.len(), 2);
+    /// assert_eq!(reps.weight_sum(), 1.0);
+    /// ```
     pub fn new(points: impl IntoIterator<Item = (Vector3, f64)>) -> Result<Self, KMeshError> {
         let weighted = points
             .into_iter()
@@ -234,14 +320,48 @@ impl Representatives {
 
     /// Expands the representatives to their stars under `rotations`.
     ///
-    /// The identity is included implicitly. Each star point receives the
-    /// representative's weight divided by the star size, so the expanded
-    /// weights still sum to one. The returned full list is checked for
-    /// duplicates and, if it forms a uniform mesh, carries that descriptor.
-    /// The symmetry of the expanded list is checked by the caller (step B3).
+    /// The identity is included implicitly. Every rotation must be unimodular
+    /// (determinant `+1` or `-1`). The list must contain the full symmetry
+    /// group of the representative list; a proper subgroup (for example a
+    /// lone three-fold generator) produces partial stars. Each star point
+    /// receives the representative's weight divided by the star size, so the
+    /// expanded weights still sum to one. The returned full list is checked
+    /// for duplicates and, if it forms a uniform mesh with equal weights
+    /// `1 / len` within [`WEIGHT_TOL`], carries that descriptor; otherwise
+    /// `uniform_mesh` is `None`. The symmetry of the expanded list is checked
+    /// by the caller (step B3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KMeshError::InvalidRotation`] if a rotation does not have
+    /// determinant `+1` or `-1`, [`KMeshError::DuplicatePoint`] if stars of
+    /// different representatives overlap (indices are representative indices),
+    /// and [`KMeshError::WeightsNotNormalized`] if the expanded weights do
+    /// not sum to one within [`WEIGHT_TOL`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::{ReciprocalRotation, Representatives};
+    ///
+    /// let reps = Representatives::new([([0.25, 0.0, 0.0], 1.0)]).unwrap();
+    /// let r90 = ReciprocalRotation::new([[0, -1, 0], [1, 0, 0], [0, 0, 1]]);
+    /// let r180 = ReciprocalRotation::new([[-1, 0, 0], [0, -1, 0], [0, 0, 1]]);
+    /// let r270 = ReciprocalRotation::new([[0, 1, 0], [-1, 0, 0], [0, 0, 1]]);
+    /// let expanded = reps.expand(&[r90, r180, r270]).unwrap();
+    /// assert_eq!(expanded.len(), 4);
+    /// assert_eq!(expanded.weight_sum(), 1.0);
+    /// ```
     pub fn expand(&self, rotations: &[ReciprocalRotation]) -> Result<FullMesh, KMeshError> {
+        for (index, rotation) in rotations.iter().enumerate() {
+            let det = determinant(rotation.matrix());
+            if det != 1 && det != -1 {
+                return Err(KMeshError::InvalidRotation { index });
+            }
+        }
         let mut expanded = Vec::new();
-        for representative in &self.points {
+        let mut representative_of = Vec::new();
+        for (rep_index, representative) in self.points.iter().enumerate() {
             let mut images = vec![representative.frac];
             for rotation in rotations {
                 let image = rotation.apply(representative.frac);
@@ -256,9 +376,19 @@ impl Representatives {
                     frac: image,
                     weight,
                 });
+                representative_of.push(rep_index);
             }
         }
-        let points = validate_weighted(expanded)?;
+        let points = match validate_weighted(expanded) {
+            Ok(points) => points,
+            Err(KMeshError::DuplicatePoint { first, second }) => {
+                return Err(KMeshError::DuplicatePoint {
+                    first: representative_of[first],
+                    second: representative_of[second],
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let uniform = detect_uniform(&points);
         Ok(FullMesh { points, uniform })
     }
@@ -276,6 +406,21 @@ impl Path {
     /// Coordinates are preserved as given (not wrapped modulo one), so path
     /// geometry and endpoints across a reciprocal-lattice vector are retained.
     /// The list must be non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KMeshError::NonFiniteCoordinate`] if a coordinate is not
+    /// finite and [`KMeshError::EmptyList`] if the iterator is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::Path;
+    ///
+    /// let path = Path::new([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]).unwrap();
+    /// assert_eq!(path.len(), 2);
+    /// assert_eq!(path.points()[1], [1.0, 0.0, 0.0]);
+    /// ```
     pub fn new(points: impl IntoIterator<Item = Vector3>) -> Result<Self, KMeshError> {
         let mut out = Vec::new();
         for frac in points {
@@ -321,11 +466,43 @@ pub enum KList {
 impl KList {
     /// Classifies an explicit SCF list.
     ///
-    /// A list that forms a complete uniform mesh is accepted as a full mesh
-    /// (with equal weights when `weights` is `None`). Any other list is
-    /// ambiguous without symmetry and is rejected; use
-    /// [`FullMesh::from_explicit`] for a full list without symmetrization or
-    /// [`Representatives::new`] for a declared representative list.
+    /// A list that forms a complete uniform mesh with equal weights
+    /// `1 / len` (within [`WEIGHT_TOL`]) and a Gamma-centred or half-grid
+    /// shift on every axis (shift `0` or `0.5` in grid steps, within
+    /// [`KMESH_COORD_TOL`]) is accepted as a full mesh (with equal weights when
+    /// `weights` is `None`). Any other list is ambiguous without symmetry and
+    /// is rejected; use [`FullMesh::from_explicit`] for a full list without
+    /// symmetrization or [`Representatives::new`] for a declared
+    /// representative list.
+    ///
+    /// The shift restriction is not proved to cover symmetry groups without
+    /// inversion or time reversal. Coordinates must be exact within
+    /// [`KMESH_COORD_TOL`]; a mesh written with too few decimals (for example a
+    /// `3x3x1` mesh rounded to 8 decimals) is rejected as ambiguous rather
+    /// than snapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KMeshError::EmptyList`] for an empty list,
+    /// [`KMeshError::WeightsLengthMismatch`] if `weights` has a different
+    /// length, [`KMeshError::NonFiniteCoordinate`] or
+    /// [`KMeshError::NonFiniteWeight`] for non-finite input,
+    /// [`KMeshError::NonPositiveWeight`] for a weight that is not positive,
+    /// [`KMeshError::DuplicatePoint`] if two points coincide modulo one,
+    /// [`KMeshError::WeightsNotNormalized`] if the weights do not sum to one
+    /// within [`WEIGHT_TOL`], and [`KMeshError::AmbiguousList`] if the list
+    /// is not a complete uniform mesh with equal weights and an allowed shift.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_crystal::{KList, UniformMesh};
+    ///
+    /// let mesh = UniformMesh::new([2, 2, 1], [0.0, 0.0, 0.0]).unwrap();
+    /// let points: Vec<[f64; 3]> = mesh.points().collect();
+    /// let list = KList::classify_explicit(&points, None).unwrap();
+    /// assert_eq!(list.len(), 4);
+    /// ```
     pub fn classify_explicit(
         points: &[Vector3],
         weights: Option<&[f64]>,
@@ -354,6 +531,13 @@ impl KList {
         let Some(uniform) = detect_uniform(&points) else {
             return Err(KMeshError::AmbiguousList);
         };
+        if !uniform
+            .shift()
+            .iter()
+            .all(|&shift| is_gamma_or_half_shift(shift))
+        {
+            return Err(KMeshError::AmbiguousList);
+        }
         Ok(Self::FullMesh(FullMesh {
             points,
             uniform: Some(uniform),
@@ -379,6 +563,15 @@ impl KList {
 ///
 /// The matrix acts on a column vector as `k'_i = sum_j matrix[i][j] k_j`,
 /// followed by wrapping modulo one.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_crystal::ReciprocalRotation;
+///
+/// let inversion = ReciprocalRotation::new([[-1, 0, 0], [0, -1, 0], [0, 0, -1]]);
+/// assert_eq!(inversion.apply([0.25, 0.5, 0.0]), [0.75, 0.5, 0.0]);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReciprocalRotation([[i32; 3]; 3]);
 
@@ -457,6 +650,11 @@ pub enum KMeshError {
     },
     /// An explicit list is neither a complete uniform mesh nor declared.
     AmbiguousList,
+    /// A reciprocal rotation is not unimodular.
+    InvalidRotation {
+        /// Index of the offending rotation.
+        index: usize,
+    },
 }
 
 impl fmt::Display for KMeshError {
@@ -493,6 +691,10 @@ impl fmt::Display for KMeshError {
             Self::AmbiguousList => write!(
                 f,
                 "explicit k-point list is not a complete uniform mesh and its kind is ambiguous"
+            ),
+            Self::InvalidRotation { index } => write!(
+                f,
+                "reciprocal rotation at index {index} must have determinant +1 or -1"
             ),
         }
     }
@@ -608,9 +810,31 @@ fn validate_weighted(points: Vec<WeightedKPoint>) -> Result<Vec<WeightedKPoint>,
     Ok(normalized)
 }
 
+fn is_gamma_or_half_shift(shift: f64) -> bool {
+    circular_diff(shift, 0.0) <= COORD_TOL || circular_diff(shift, 0.5) <= COORD_TOL
+}
+
+fn determinant(matrix: [[i32; 3]; 3]) -> i64 {
+    matrix[0][0] as i64
+        * (matrix[1][1] as i64 * matrix[2][2] as i64 - matrix[1][2] as i64 * matrix[2][1] as i64)
+        - matrix[0][1] as i64
+            * (matrix[1][0] as i64 * matrix[2][2] as i64
+                - matrix[1][2] as i64 * matrix[2][0] as i64)
+        + matrix[0][2] as i64
+            * (matrix[1][0] as i64 * matrix[2][1] as i64
+                - matrix[1][1] as i64 * matrix[2][0] as i64)
+}
+
 fn detect_uniform(points: &[WeightedKPoint]) -> Option<UniformMesh> {
     let count = points.len();
     if count == 0 {
+        return None;
+    }
+    let expected_weight = 1.0 / count as f64;
+    if points
+        .iter()
+        .any(|point| (point.weight - expected_weight).abs() > WEIGHT_TOL)
+    {
         return None;
     }
 

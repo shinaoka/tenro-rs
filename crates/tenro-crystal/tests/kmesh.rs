@@ -1,3 +1,5 @@
+use std::f64::consts::PI;
+
 use tenro_crystal::{
     FullMesh, KList, KMeshError, Path, ReciprocalRotation, Representatives, UniformMesh, WEIGHT_TOL,
 };
@@ -314,4 +316,268 @@ fn near_boundary_points_are_not_falsely_merged() {
             second: 1
         })
     );
+}
+
+fn circular_distance(a: f64, b: f64) -> f64 {
+    let diff = (a - b).abs();
+    diff.min(1.0 - diff)
+}
+
+fn same_point(a: [f64; 3], b: [f64; 3]) -> bool {
+    (0..3).all(|axis| circular_distance(a[axis], b[axis]) <= 1e-9)
+}
+
+fn find_point(points: &[[f64; 3]], target: [f64; 3]) -> usize {
+    points
+        .iter()
+        .position(|point| same_point(*point, target))
+        .expect("image must be a mesh point")
+}
+
+fn sign_flip_rotations() -> Vec<ReciprocalRotation> {
+    let mut rotations = Vec::new();
+    for signs in 0..8_u32 {
+        let mut matrix = [[0_i32; 3]; 3];
+        for (axis, row) in matrix.iter_mut().enumerate() {
+            row[axis] = if (signs >> axis) & 1 == 0 { 1 } else { -1 };
+        }
+        rotations.push(ReciprocalRotation::new(matrix));
+    }
+    rotations
+}
+
+fn orbits(points: &[[f64; 3]], rotations: &[ReciprocalRotation]) -> Vec<Vec<usize>> {
+    let mut visited = vec![false; points.len()];
+    let mut out = Vec::new();
+    for start in 0..points.len() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut orbit = vec![start];
+        let mut stack = vec![start];
+        while let Some(current) = stack.pop() {
+            for rotation in rotations {
+                let image = rotation.apply(points[current]);
+                let index = find_point(points, image);
+                if !visited[index] {
+                    visited[index] = true;
+                    orbit.push(index);
+                    stack.push(index);
+                }
+            }
+        }
+        orbit.sort_unstable();
+        out.push(orbit);
+    }
+    out
+}
+
+fn representatives_from_orbits(points: &[[f64; 3]], orbits: &[Vec<usize>]) -> Representatives {
+    let count = points.len() as f64;
+    Representatives::new(
+        orbits
+            .iter()
+            .map(|orbit| (points[orbit[0]], orbit.len() as f64 / count)),
+    )
+    .unwrap()
+}
+
+fn symmetric_function(k: [f64; 3]) -> f64 {
+    (2.0 * PI * k[0]).cos() + (2.0 * PI * k[1]).cos() + (2.0 * PI * k[2]).cos()
+}
+
+#[test]
+fn unequal_weights_are_not_a_uniform_mesh() {
+    let points = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]];
+    let weights = [0.25, 0.75];
+    assert_eq!(
+        KList::classify_explicit(&points, Some(&weights)),
+        Err(KMeshError::AmbiguousList)
+    );
+
+    let full = FullMesh::from_explicit(&points, &weights).unwrap();
+    assert_eq!(full.uniform_mesh(), None);
+    assert_close(full.points()[0].weight, 0.25, 1e-15);
+    assert_close(full.points()[1].weight, 0.75, 1e-15);
+
+    let reps = Representatives::new([
+        ([0.0, 0.0, 0.0], 0.25),
+        ([0.5, 0.0, 0.0], 0.25),
+        ([0.5, 0.5, 0.0], 0.25),
+        ([0.5, 0.5, 0.5], 0.25),
+    ])
+    .unwrap();
+    let expanded = reps.expand(&cubic_rotations()).unwrap();
+    assert_eq!(expanded.len(), 8);
+    assert_eq!(expanded.uniform_mesh(), None);
+    assert_close(expanded.weight_sum(), 1.0, WEIGHT_TOL);
+    assert!(
+        expanded
+            .points()
+            .iter()
+            .any(|point| (point.weight - 1.0 / 12.0).abs() < 1e-12)
+    );
+}
+
+#[test]
+fn classify_explicit_rejects_non_gamma_or_half_shifted_lists() {
+    let single = [[0.25, 0.25, 0.25]];
+    assert_eq!(
+        KList::classify_explicit(&single, None),
+        Err(KMeshError::AmbiguousList)
+    );
+    assert_eq!(
+        KList::classify_explicit(&single, Some(&[1.0])),
+        Err(KMeshError::AmbiguousList)
+    );
+
+    let two = [[0.25, 0.25, 0.0], [0.25, 0.25, 0.5]];
+    assert_eq!(
+        KList::classify_explicit(&two, Some(&[0.5, 0.5])),
+        Err(KMeshError::AmbiguousList)
+    );
+
+    let explicit = FullMesh::from_explicit(&two, &[0.5, 0.5]).unwrap();
+    assert_eq!(explicit.len(), 2);
+    assert_close(explicit.weight_sum(), 1.0, WEIGHT_TOL);
+}
+
+#[test]
+fn rounded_mesh_coordinates_are_rejected_not_snapped() {
+    let coords = [0.0, 0.33333333, 0.66666667];
+    let mut points = Vec::new();
+    for &x in &coords {
+        for &y in &coords {
+            points.push([x, y, 0.0]);
+        }
+    }
+    assert_eq!(
+        KList::classify_explicit(&points, None),
+        Err(KMeshError::AmbiguousList)
+    );
+
+    let weights = vec![1.0 / points.len() as f64; points.len()];
+    let explicit = FullMesh::from_explicit(&points, &weights).unwrap();
+    assert_eq!(explicit.uniform_mesh(), None);
+
+    let reps = Representatives::new(
+        points
+            .iter()
+            .map(|&point| (point, 1.0 / points.len() as f64)),
+    )
+    .unwrap();
+    let expanded = reps.expand(&[ReciprocalRotation::IDENTITY]).unwrap();
+    assert_eq!(expanded.uniform_mesh(), None);
+}
+
+#[test]
+fn expand_rejects_non_unimodular_rotations() {
+    let reps = Representatives::new([([0.25, 0.0, 0.0], 1.0)]).unwrap();
+    let zero = ReciprocalRotation::new([[0; 3]; 3]);
+    assert_eq!(
+        reps.expand(&[zero]),
+        Err(KMeshError::InvalidRotation { index: 0 })
+    );
+    let doubled = ReciprocalRotation::new([[2, 0, 0], [0, 1, 0], [0, 0, 1]]);
+    assert_eq!(
+        reps.expand(&[ReciprocalRotation::IDENTITY, doubled]),
+        Err(KMeshError::InvalidRotation { index: 1 })
+    );
+}
+
+#[test]
+fn expand_reports_representative_indices_for_overlapping_stars() {
+    let reps = Representatives::new([([0.25, 0.0, 0.0], 0.5), ([0.75, 0.0, 0.0], 0.5)]).unwrap();
+    let inversion = ReciprocalRotation::new([[-1, 0, 0], [0, -1, 0], [0, 0, -1]]);
+    assert_eq!(
+        reps.expand(&[inversion]),
+        Err(KMeshError::DuplicatePoint {
+            first: 0,
+            second: 1
+        })
+    );
+}
+
+#[test]
+fn symmetric_sum_matches_between_representatives_and_full_mesh() {
+    let rotations = sign_flip_rotations();
+    for shift in [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, 0.0, 0.5]] {
+        let mesh = UniformMesh::new([4, 6, 4], shift).unwrap();
+        let points: Vec<[f64; 3]> = mesh.points().collect();
+        let orbits = orbits(&points, &rotations);
+        let reps = representatives_from_orbits(&points, &orbits);
+
+        let full_sum = points
+            .iter()
+            .map(|&point| symmetric_function(point))
+            .sum::<f64>()
+            / points.len() as f64;
+        let representative_sum: f64 = reps
+            .points()
+            .iter()
+            .map(|point| point.weight * symmetric_function(point.frac))
+            .sum();
+        assert_close(representative_sum, full_sum, 1e-12);
+
+        let expanded = reps.expand(&rotations).unwrap();
+        assert_eq!(expanded.len(), points.len());
+        let uniform = expanded.uniform_mesh().unwrap();
+        assert_eq!(uniform.dims(), [4, 6, 4]);
+        for (axis, &expected_shift) in shift.iter().enumerate() {
+            assert_close(uniform.shift()[axis], expected_shift, 1e-12);
+        }
+        for point in expanded.points() {
+            assert_close(point.weight, mesh.weight(), WEIGHT_TOL);
+        }
+        let expanded_sum: f64 = expanded
+            .points()
+            .iter()
+            .map(|point| point.weight * symmetric_function(point.frac))
+            .sum();
+        assert_close(expanded_sum, full_sum, 1e-12);
+    }
+}
+
+#[test]
+fn expansion_under_smaller_group_matches_orbits_and_symmetric_sum() {
+    let r90 = ReciprocalRotation::new([[0, -1, 0], [1, 0, 0], [0, 0, 1]]);
+    let r180 = ReciprocalRotation::new([[-1, 0, 0], [0, -1, 0], [0, 0, 1]]);
+    let r270 = ReciprocalRotation::new([[0, 1, 0], [-1, 0, 0], [0, 0, 1]]);
+    let rotations = vec![r90, r180, r270];
+    let mesh = UniformMesh::new([4, 4, 4], [0.0, 0.0, 0.0]).unwrap();
+    let points: Vec<[f64; 3]> = mesh.points().collect();
+    let orbits = orbits(&points, &rotations);
+    let quarter_orbit = orbits
+        .iter()
+        .find(|orbit| {
+            orbit
+                .iter()
+                .any(|&index| same_point(points[index], [0.25, 0.0, 0.0]))
+        })
+        .unwrap();
+    assert_eq!(quarter_orbit.len(), 4);
+
+    let reps = representatives_from_orbits(&points, &orbits);
+    let full_sum = points
+        .iter()
+        .map(|&point| symmetric_function(point))
+        .sum::<f64>()
+        / points.len() as f64;
+    let representative_sum: f64 = reps
+        .points()
+        .iter()
+        .map(|point| point.weight * symmetric_function(point.frac))
+        .sum();
+    assert_close(representative_sum, full_sum, 1e-12);
+
+    let expanded = reps.expand(&rotations).unwrap();
+    assert_eq!(expanded.len(), points.len());
+    assert_eq!(expanded.uniform_mesh().unwrap().dims(), [4, 4, 4]);
+    let expanded_sum: f64 = expanded
+        .points()
+        .iter()
+        .map(|point| point.weight * symmetric_function(point.frac))
+        .sum();
+    assert_close(expanded_sum, full_sum, 1e-12);
 }

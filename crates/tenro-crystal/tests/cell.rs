@@ -106,6 +106,10 @@ fn rejects_bad_lattices_and_positions() {
         }],
     );
     assert_eq!(bad_atom, Err(CellError::NonFiniteAtomPosition { index: 0 }));
+    assert_eq!(
+        Atom::new([f64::INFINITY, 0.0, 0.0], 0),
+        Err(CellError::NonFinitePosition)
+    );
 }
 
 #[test]
@@ -175,8 +179,9 @@ fn neighbor_search_with_two_atoms_and_ordering() {
 
 #[test]
 fn neighbor_search_matches_brute_force_in_skewed_cell() {
+    let lattice = [[2.0, 0.0, 0.0], [3.0, 1.0, 0.0], [2.5, 1.5, 1.0]];
     let cell = Cell::new(
-        skewed_lattice(),
+        lattice,
         vec![
             Atom::new([0.1, 0.2, 0.3], 0).unwrap(),
             Atom::new([0.6, 0.1, 0.8], 1).unwrap(),
@@ -186,12 +191,12 @@ fn neighbor_search_matches_brute_force_in_skewed_cell() {
     let cutoff = 2.5;
     let neighbors = cell.neighbors(0, cutoff).unwrap();
 
-    let mut brute = 0_usize;
+    let mut brute = Vec::new();
     let origin = cell.atoms()[0].position;
     for (index, atom) in cell.atoms().iter().enumerate() {
-        for n0 in -4_i32..=4 {
-            for n1 in -4_i32..=4 {
-                for n2 in -4_i32..=4 {
+        for n0 in -8_i32..=8 {
+            for n1 in -8_i32..=8 {
+                for n2 in -8_i32..=8 {
                     if index == 0 && n0 == 0 && n1 == 0 && n2 == 0 {
                         continue;
                     }
@@ -204,13 +209,36 @@ fn neighbor_search_matches_brute_force_in_skewed_cell() {
                     let distance =
                         (cart[0] * cart[0] + cart[1] * cart[1] + cart[2] * cart[2]).sqrt();
                     if distance <= cutoff {
-                        brute += 1;
+                        brute.push((index, [n0, n1, n2], distance));
                     }
                 }
             }
         }
     }
-    assert_eq!(neighbors.len(), brute);
+    let mut neighbor_keys: Vec<(usize, [i32; 3])> = neighbors
+        .iter()
+        .map(|neighbor| (neighbor.atom, neighbor.shift))
+        .collect();
+    let mut brute_keys: Vec<(usize, [i32; 3])> = brute
+        .iter()
+        .map(|&(atom, shift, _)| (atom, shift))
+        .collect();
+    neighbor_keys.sort_unstable();
+    brute_keys.sort_unstable();
+    assert_eq!(neighbor_keys, brute_keys);
+    assert!(
+        neighbors
+            .iter()
+            .any(|neighbor| neighbor.shift.iter().any(|&shift| shift.abs() > 1))
+    );
+    for neighbor in &neighbors {
+        let distance = brute
+            .iter()
+            .find(|&&(atom, shift, _)| atom == neighbor.atom && shift == neighbor.shift)
+            .unwrap()
+            .2;
+        assert_close(neighbor.distance, distance, 1e-12);
+    }
     for pair in neighbors.windows(2) {
         assert!(pair[0].distance <= pair[1].distance);
     }
@@ -247,4 +275,14 @@ fn tiny_lattice_keeps_reciprocal_finite() {
     let expected = 2.0 * PI / side;
     let relative = (cell.reciprocal()[0][0] - expected).abs() / expected;
     assert!(relative <= 1.0e-8, "relative error {relative}");
+}
+
+#[test]
+fn elongated_lattice_is_not_singular() {
+    let cell = Cell::new(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0e7]],
+        Vec::new(),
+    )
+    .unwrap();
+    assert_close(cell.volume(), 1.0e7, 1e-3);
 }
