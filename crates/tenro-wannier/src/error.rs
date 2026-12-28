@@ -127,7 +127,8 @@ pub enum WannierError {
         /// Number of Wannier functions.
         n_wann: usize,
     },
-    /// The starting projections do not span the required free subspace.
+    /// The starting projections do not span the required free subspace, or
+    /// their overlap with the selected subspace is rank deficient.
     InsufficientStartRank {
         /// Zero-based k-point index.
         k: usize,
@@ -139,6 +140,13 @@ pub enum WannierError {
         rank: usize,
         /// Number of free directions required.
         required: usize,
+    },
+    /// The trial-orbital overlap has a clearly negative eigenvalue.
+    NegativeTrialOverlap {
+        /// Zero-based k-point index.
+        k: usize,
+        /// The negative eigenvalue.
+        eigenvalue: f64,
     },
     /// A shell contains a b vector but not its opposite `-b`.
     MissingOppositeVector {
@@ -231,6 +239,10 @@ impl fmt::Display for WannierError {
                 f,
                 "starting projections at k={k}, spin={spin} (band {band}) supply rank \
                  {rank}, but {required} independent free directions are required"
+            ),
+            Self::NegativeTrialOverlap { k, eigenvalue } => write!(
+                f,
+                "trial overlap at k={k} has negative eigenvalue {eigenvalue:.3e}"
             ),
             Self::MissingOppositeVector { shell, b } => write!(
                 f,

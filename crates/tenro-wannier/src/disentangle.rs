@@ -11,6 +11,12 @@
 //! solver of [`crate::localization`]. Isolated bands (`N_band == N_W`) skip
 //! the subspace search and are localized directly.
 //!
+//! A start subspace that is already invariant under the neighbour projection
+//! can be a non-minimal stationary point of the SMV iteration (for example a
+//! coordinate subspace of a diagonal model, where `Z(k)` has no weight on the
+//! omitted band); such a start stops with `converged == true` at a spread
+//! above the minimum.
+//!
 //! The projectability of a band follows the projectability section of the PAW
 //! part of the book: `p_m = (A O^+ A^dagger)_{mm}`, with the pseudo-inverse of
 //! the trial-orbital overlap `O` and a diagonalization inside degenerate band
@@ -335,9 +341,17 @@ pub fn projectability(
         let max_abs = eigenvalues_overlap
             .iter()
             .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+        // Relative cutoff: drop eigenvalues at roundoff of the largest one so
+        // a duplicated trial direction is removed by the pseudo-inverse.
         let cutoff = 1.0e-12 * max_abs;
         let mut inverse = ComplexMatrix::zeros(n_trial, n_trial);
         for (index, &lambda) in eigenvalues_overlap.iter().enumerate() {
+            if lambda < -cutoff {
+                return Err(WannierError::NegativeTrialOverlap {
+                    k,
+                    eigenvalue: lambda,
+                });
+            }
             if lambda.abs() <= cutoff {
                 continue;
             }
@@ -404,6 +418,7 @@ pub fn projectability(
                     context: "projectability",
                 });
             }
+            // Suppress roundoff of order machine epsilon in p_m near zero.
             values[k * n_band + band] = if value.abs() < 1.0e-14 { 0.0 } else { value };
         }
         rotations.push(rotation);
@@ -710,6 +725,75 @@ fn adjoint(a: &ComplexMatrix) -> ComplexMatrix {
     out
 }
 
+// The dense matrix products and Gram-Schmidt steps in this module are small
+// fixed-order operations (N_band x N_W, typically a few elements) executed
+// once per k point, link or iteration. Hand-written scalar loops keep the
+// caller's column-major layout without constructing and dispatching a tensor
+// per call; no factorization is involved. The eigen-decompositions and the
+// SVD still go through tenferro.
+
+fn polar_factor(
+    matrix: &ComplexMatrix,
+    k: usize,
+    spin: usize,
+    band: usize,
+    engine: &mut CpuEngine,
+) -> Result<ComplexMatrix> {
+    let order = matrix.nrows();
+    let tensor =
+        TypedTensor::<Complex64>::from_vec_col_major(vec![order, order], matrix.data().to_vec())?;
+    let svd = tensor.svd(engine)?;
+    let singular_values = svd.s.host_data()?.to_vec();
+    let max_singular = singular_values
+        .iter()
+        .fold(0.0_f64, |acc, &value| acc.max(value));
+    // Relative cutoff: singular values at roundoff of the largest one are
+    // treated as zero rank, matching the starting Gram matrix rank test.
+    let cutoff = 1.0e-12 * max_singular;
+    let rank = singular_values
+        .iter()
+        .filter(|&&value| value > cutoff)
+        .count();
+    if rank < order {
+        return Err(WannierError::InsufficientStartRank {
+            k,
+            spin,
+            band,
+            rank,
+            required: order,
+        });
+    }
+    let u = ComplexMatrix::from_col_major(order, order, svd.u.host_data()?.to_vec())?;
+    let vh = ComplexMatrix::from_col_major(order, order, svd.vh.host_data()?.to_vec())?;
+    Ok(matmul(&u, &vh))
+}
+
+/// Rotates each subspace inside itself to the gauge closest to the supplied
+/// projections: `V <- V polar(V^dagger A)`. Book section 1.3 fixes the initial
+/// `U` of isolated bands as `polar(A)`; for entangled bands this preserves the
+/// selected subspace (and with it every frozen/excluded constraint).
+fn align_subspace_gauge(
+    subspaces: Vec<ComplexMatrix>,
+    projections: &[ComplexMatrix],
+    selection: &BandSelection,
+    spin: usize,
+    engine: &mut CpuEngine,
+) -> Result<Vec<ComplexMatrix>> {
+    let mut aligned = Vec::with_capacity(subspaces.len());
+    for (k, (subspace, projection)) in subspaces.iter().zip(projections.iter()).enumerate() {
+        let n_wann = subspace.ncols();
+        let mut overlap = ComplexMatrix::zeros(n_wann, n_wann);
+        matmul_adjoint_left_into(&mut overlap, subspace, projection);
+        let band = (0..selection.n_band)
+            .rev()
+            .find(|&band| !selection.is_excluded(k, band))
+            .unwrap_or(0);
+        let polar = polar_factor(&overlap, k, spin, band, engine)?;
+        aligned.push(matmul(subspace, &polar));
+    }
+    Ok(aligned)
+}
+
 fn validate_disentangle_inputs(
     shells: &Shells,
     overlaps: &[ComplexMatrix],
@@ -858,9 +942,11 @@ fn initial_subspace(
                 // (possibly identity) Gram matrix.
                 for column in 0..n_wann {
                     for previous in 0..column {
+                        // Coefficient <q_previous | b_column> of the previous
+                        // orthonormal column q_previous.
                         let mut overlap = Complex64::new(0.0, 0.0);
                         for (row, &band) in free.iter().enumerate() {
-                            overlap += b.get(row, column).conj() * subspace.get(band, previous);
+                            overlap += subspace.get(band, previous).conj() * b.get(row, column);
                         }
                         for (row, &band) in free.iter().enumerate() {
                             let value = b.get(row, column) - overlap * subspace.get(band, previous);
@@ -874,6 +960,8 @@ fn initial_subspace(
                         })
                         .sum();
                     let norm = norm_sq.sqrt();
+                    // Projections are dimensionless O(1) inputs; a residual at
+                    // or below 1e-12 is roundoff and the column is dependent.
                     if norm <= 1.0e-12 || !norm.is_finite() {
                         return Err(WannierError::InsufficientStartRank {
                             k,
@@ -918,6 +1006,8 @@ fn initial_subspace(
             let vectors = eigh.vectors.host_data()?.to_vec();
             let vectors = ComplexMatrix::from_col_major(n_wann, n_wann, vectors)?;
             let max_lambda = values.iter().fold(0.0_f64, |acc, value| acc.max(*value));
+            // Relative cutoff: treat Gram eigenvalues at roundoff of the
+            // largest one as zero when counting the available rank.
             let cutoff = 1.0e-12 * max_lambda;
             let mut order: Vec<usize> = (0..n_wann).collect();
             order.sort_by(|&left, &right| {
@@ -949,9 +1039,11 @@ fn initial_subspace(
                 // Re-orthonormalize against earlier active vectors to remove
                 // roundoff from nearly degenerate eigenvalues of B^dagger B.
                 for earlier in 0..active {
+                    // Coefficient <q_earlier | vector>, with the conjugate on
+                    // the earlier orthonormal column.
                     let mut overlap = Complex64::new(0.0, 0.0);
                     for row in 0..n_free {
-                        overlap += vector[row].conj() * subspace.get(free[row], n_frozen + earlier);
+                        overlap += subspace.get(free[row], n_frozen + earlier).conj() * vector[row];
                     }
                     for row in 0..n_free {
                         vector[row] -= overlap * subspace.get(free[row], n_frozen + earlier);
@@ -1155,8 +1247,11 @@ fn select_subspace(
                     overlap += previous[k].get(band, column).conj() * subspace.get(band, column);
                 }
                 let magnitude = (overlap.re * overlap.re + overlap.im * overlap.im).sqrt();
+                // A nearly orthogonal previous column carries no usable phase.
                 if magnitude > 1.0e-12 {
-                    let phase = Complex64::new(overlap.re / magnitude, overlap.im / magnitude);
+                    // <prev|new> = |o| e^{i theta}; multiply new by e^{-i theta}
+                    // so its phase matches prev.
+                    let phase = Complex64::new(overlap.re / magnitude, -overlap.im / magnitude);
                     for band in 0..n_band {
                         let value = subspace.get(band, column) * phase;
                         *subspace.get_mut(band, column) = value;
@@ -1276,6 +1371,10 @@ pub fn disentangle(
                 break;
             }
         }
+    }
+
+    if let Some(projections) = projections {
+        subspaces = align_subspace_gauge(subspaces, projections, selection, spin, &mut engine)?;
     }
 
     let projected = project_overlaps(

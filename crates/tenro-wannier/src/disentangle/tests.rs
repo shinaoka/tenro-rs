@@ -3,9 +3,9 @@ use tenferro_linalg::LinalgOps;
 use tenferro_tensor::{Complex64, TypedTensor};
 
 use super::{
-    BandSelection, DEFAULT_DEGENERACY_TOLERANCE, DisentanglementOptions,
-    band_selection_from_windows, disentangle, projectability, refine_selection_with_projectability,
-    validate_band_selection,
+    BandSelection, DEFAULT_DEGENERACY_TOLERANCE, DisentanglementOptions, DisentanglementResult,
+    band_selection_from_windows, disentangle, initial_subspace, projectability,
+    refine_selection_with_projectability, validate_band_selection,
 };
 use crate::localization::{LocalizationOptions, localize};
 use crate::shells::{Shell, Shells};
@@ -273,6 +273,177 @@ fn projections_from_gauges(model: &Model, selected: &[usize]) -> Vec<ComplexMatr
         projections.push(matmul(&adjoint(gauge), &columns));
     }
     projections
+}
+
+fn projections_from_physical_columns(model: &Model, columns: &ComplexMatrix) -> Vec<ComplexMatrix> {
+    model
+        .gauges
+        .iter()
+        .map(|gauge| matmul(&adjoint(gauge), columns))
+        .collect()
+}
+
+fn random_gauges(seed: u64, n_k: usize, order: usize) -> Vec<ComplexMatrix> {
+    let mut rng = Lcg(seed);
+    let mut engine = CpuEngine::serial();
+    (0..n_k)
+        .map(|_| random_unitary(&mut rng, order, &mut engine))
+        .collect()
+}
+
+fn mesh3d_neighbors(n_side: usize, steps: &[isize]) -> Vec<usize> {
+    let n = n_side as isize;
+    let neighbor = |x: isize, y: isize, z: isize| -> usize {
+        let x = x.rem_euclid(n) as usize;
+        let y = y.rem_euclid(n) as usize;
+        let z = z.rem_euclid(n) as usize;
+        (z * n_side + y) * n_side + x
+    };
+    let mut out = Vec::with_capacity(n_side * n_side * n_side * 6 * steps.len());
+    for k in 0..n_side * n_side * n_side {
+        let kx = (k % n_side) as isize;
+        let ky = ((k / n_side) % n_side) as isize;
+        let kz = (k / (n_side * n_side)) as isize;
+        for &step in steps {
+            out.push(neighbor(kx + step, ky, kz));
+            out.push(neighbor(kx - step, ky, kz));
+            out.push(neighbor(kx, ky + step, kz));
+            out.push(neighbor(kx, ky - step, kz));
+            out.push(neighbor(kx, ky, kz + step));
+            out.push(neighbor(kx, ky, kz - step));
+        }
+    }
+    out
+}
+
+fn cubic_shells_with_steps(b: f64, steps: &[(isize, f64)]) -> Shells {
+    let shells = steps
+        .iter()
+        .map(|&(step, weight)| {
+            let d = step as f64 * b;
+            Shell {
+                vectors: vec![
+                    [d, 0.0, 0.0],
+                    [-d, 0.0, 0.0],
+                    [0.0, d, 0.0],
+                    [0.0, -d, 0.0],
+                    [0.0, 0.0, d],
+                    [0.0, 0.0, -d],
+                ],
+                weight,
+            }
+        })
+        .collect();
+    Shells::new(shells).unwrap()
+}
+
+fn gaussian_link_matrices(
+    shells: &Shells,
+    taus: &[[f64; 3]],
+    widths: &[f64],
+) -> Vec<ComplexMatrix> {
+    let mut matrices = Vec::with_capacity(shells.n_links());
+    for shell in shells.shells() {
+        for b in &shell.vectors {
+            let b_sq = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+            let magnitudes: Vec<f64> = widths
+                .iter()
+                .map(|width| (-0.5 * width * width * b_sq).exp())
+                .collect();
+            matrices.push(diagonal_link(b, taus, &magnitudes));
+        }
+    }
+    matrices
+}
+
+fn model_from_parts(
+    shells: Shells,
+    neighbors: Vec<usize>,
+    n_band: usize,
+    n_wann: usize,
+    taus: Vec<[f64; 3]>,
+    link_matrices: &[ComplexMatrix],
+    gauges: Vec<ComplexMatrix>,
+) -> Model {
+    let n_k = gauges.len();
+    let n_links = shells.n_links();
+    assert_eq!(neighbors.len(), n_k * n_links);
+    assert_eq!(link_matrices.len(), n_links);
+    let mut overlaps = Vec::with_capacity(n_k * n_links);
+    for k in 0..n_k {
+        for link_index in 0..n_links {
+            let next = neighbors[k * n_links + link_index];
+            overlaps.push(matmul(
+                &matmul(&adjoint(&gauges[k]), &link_matrices[link_index]),
+                &gauges[next],
+            ));
+        }
+    }
+    Model {
+        shells,
+        overlaps,
+        neighbors,
+        n_k,
+        n_band,
+        n_wann,
+        taus,
+        gauges,
+        expected_omega_i: 0.0,
+    }
+}
+
+fn assert_unitaries_and_overlaps(model: &Model, result: &DisentanglementResult) {
+    assert_eq!(result.unitaries.len(), model.n_k);
+    for (k, unitary) in result.unitaries.iter().enumerate() {
+        assert_eq!(unitary.nrows(), model.n_band);
+        assert_eq!(unitary.ncols(), model.n_wann);
+        let gram = matmul(&adjoint(unitary), unitary);
+        for row in 0..model.n_wann {
+            for column in 0..model.n_wann {
+                let expected = if row == column {
+                    complex(1.0, 0.0)
+                } else {
+                    complex(0.0, 0.0)
+                };
+                let error = (gram.get(row, column) - expected).norm();
+                assert!(
+                    error < 1.0e-14,
+                    "U^dagger U at k={k}, ({row},{column}) is off by {error:.3e}"
+                );
+            }
+        }
+    }
+    let n_links = model.shells.n_links();
+    assert_eq!(result.overlaps.len(), model.n_k * n_links);
+    for k in 0..model.n_k {
+        for link in 0..n_links {
+            let index = k * n_links + link;
+            let next = model.neighbors[index];
+            let expected = matmul(
+                &matmul(&adjoint(&result.unitaries[k]), &model.overlaps[index]),
+                &result.unitaries[next],
+            );
+            let actual = &result.overlaps[index];
+            for (left, right) in expected.data().iter().zip(actual.data().iter()) {
+                let error = (*left - *right).norm();
+                assert!(
+                    error < 1.0e-14,
+                    "U(k)^dagger M U(k+b) differs from result.overlaps at k={k}, link={link}: {error:.3e}"
+                );
+            }
+        }
+    }
+}
+
+fn assert_centres(centers: &[[f64; 3]], expected: &[[f64; 3]], tolerance: f64) {
+    assert_eq!(centers.len(), expected.len(), "{centers:?}");
+    for tau in expected {
+        let found = centers.iter().any(|center| {
+            (center[0] - tau[0]).abs() + (center[1] - tau[1]).abs() + (center[2] - tau[2]).abs()
+                < tolerance
+        });
+        assert!(found, "centers {centers:?} missing {tau:?}");
+    }
 }
 
 #[test]
@@ -807,9 +978,27 @@ fn isolated_bands_are_a_special_case_without_disentanglement_iterations() {
 #[test]
 fn iteration_limit_is_not_reported_as_converged() {
     let model = tight_binding_entangled(0x5555_6666_u64, true);
-    // Start on physical bands 0 and 2; band 1 has the larger overlap, so one
-    // SMV step changes the subspace and Omega_I.
-    let projections = projections_from_gauges(&model, &[0, 2]);
+    // A coordinate subspace such as physical bands {0, 2} is a stationary
+    // point of the SMV map for this diagonal model even though its Omega_I is
+    // above the minimum: Z(k) has no support on the omitted band, so a
+    // symmetric start can stop with converged == true at a non-minimal spread.
+    // Start from a mixed subspace instead so one SMV step really changes both
+    // the subspace and Omega_I.
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let columns = ComplexMatrix::from_col_major(
+        3,
+        2,
+        vec![
+            complex(0.0, 0.0),
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(inv, 0.0),
+            complex(0.0, 0.0),
+            complex(inv, 0.0),
+        ],
+    )
+    .unwrap();
+    let projections = projections_from_physical_columns(&model, &columns);
     let selection = selection(model.n_k, model.n_band, &[false; 3], &[false; 3]);
     let options = DisentanglementOptions {
         max_disentanglement_iterations: 1,
@@ -976,4 +1165,731 @@ fn disentangle_rejects_rank_deficient_start_and_bad_shapes() {
         Err(WannierError::DimensionMismatch { .. }) => {}
         other => panic!("expected DimensionMismatch, got {other:?}"),
     }
+}
+
+#[test]
+fn isolated_3d_mesh_recovers_known_centres_from_nonunitary_projections() {
+    let n_side = 2usize;
+    let n_k = n_side * n_side * n_side;
+    let b = std::f64::consts::TAU / n_side as f64;
+    let shells = cubic_shells(b);
+    let neighbors = mesh3d_neighbors(n_side, &[1]);
+    let taus = vec![[0.13, 0.21, 0.07], [0.37, -0.18, 0.29]];
+    let widths = [0.22, 0.31];
+    let link_matrices = gaussian_link_matrices(&shells, &taus, &widths);
+    let gauges = random_gauges(0x3d_1501_u64, n_k, 2);
+    let model = model_from_parts(
+        shells,
+        neighbors,
+        2,
+        2,
+        taus.clone(),
+        &link_matrices,
+        gauges,
+    );
+    // A = G^dagger diag(1, 0.5) is non-unitary; its polar factor is G^dagger.
+    let columns = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.5, 0.0),
+        ],
+    )
+    .unwrap();
+    let projections = projections_from_physical_columns(&model, &columns);
+    let selection = selection(n_k, 2, &[false; 2], &[false; 2]);
+    let options = DisentanglementOptions {
+        omega_i_tolerance: 1e-10,
+        localization: LocalizationOptions {
+            max_iterations: 100,
+            gradient_tolerance: 1e-8,
+            ..LocalizationOptions::default()
+        },
+        ..DisentanglementOptions::default()
+    };
+    let result = disentangle(
+        &model.shells,
+        &model.overlaps,
+        &model.neighbors,
+        Some(&projections),
+        &selection,
+        0,
+        &options,
+    )
+    .unwrap();
+    assert!(result.converged, "{result:?}");
+    assert_eq!(result.disentanglement_iterations, 0);
+    // Book section 1.3: the isolated-band initial gauge is polar(A) = G^dagger.
+    // The physical diagonal overlaps are already stationary there, so the
+    // localization stage takes no step and U(k) must equal G^dagger exactly.
+    assert_eq!(result.localization_iterations, 0, "{result:?}");
+    for (k, unitary) in result.unitaries.iter().enumerate() {
+        let expected = adjoint(&model.gauges[k]);
+        for (left, right) in unitary.data().iter().zip(expected.data().iter()) {
+            assert!(
+                (*left - *right).norm() < 1e-10,
+                "U(k) at k={k} is not polar(A) = G^dagger"
+            );
+        }
+    }
+    assert_unitaries_and_overlaps(&model, &result);
+    assert!(
+        result.spread.omega_d + result.spread.omega_od < 1e-7,
+        "{:?}",
+        result.spread
+    );
+    assert_centres(&result.centers, &taus, 1e-5);
+}
+
+#[test]
+fn free_bands_3d_mesh_with_random_gauge_and_mixed_start_recover_known_centres() {
+    let n_side = 2usize;
+    let n_k = n_side * n_side * n_side;
+    let b = std::f64::consts::TAU / n_side as f64;
+    let shells = cubic_shells(b);
+    let neighbors = mesh3d_neighbors(n_side, &[1]);
+    let taus = vec![[0.13, 0.21, 0.07], [0.37, -0.18, 0.29], [0.05, 0.33, -0.12]];
+    let widths = [0.22, 0.31, 0.45];
+    let link_matrices = gaussian_link_matrices(&shells, &taus, &widths);
+    let gauges = random_gauges(0x3d_f2ee_u64, n_k, 3);
+    let model = model_from_parts(
+        shells,
+        neighbors,
+        3,
+        2,
+        taus.clone(),
+        &link_matrices,
+        gauges,
+    );
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    // Mixed start e0 and (e1 + e2)/sqrt(2): not the final {0, 1} subspace.
+    let columns = ComplexMatrix::from_col_major(
+        3,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(inv, 0.0),
+            complex(inv, 0.0),
+        ],
+    )
+    .unwrap();
+    let projections = projections_from_physical_columns(&model, &columns);
+    let selection = selection(n_k, 3, &[false; 3], &[false; 3]);
+    let options = DisentanglementOptions {
+        omega_i_tolerance: 1e-10,
+        localization: LocalizationOptions {
+            max_iterations: 100,
+            gradient_tolerance: 1e-8,
+            ..LocalizationOptions::default()
+        },
+        ..DisentanglementOptions::default()
+    };
+    let result = disentangle(
+        &model.shells,
+        &model.overlaps,
+        &model.neighbors,
+        Some(&projections),
+        &selection,
+        0,
+        &options,
+    )
+    .unwrap();
+    assert!(result.converged, "{result:?}");
+    assert!(result.disentanglement_iterations > 0);
+    assert_unitaries_and_overlaps(&model, &result);
+    assert!(
+        result.spread.omega_d + result.spread.omega_od < 1e-7,
+        "{:?}",
+        result.spread
+    );
+    assert_centres(&result.centers, &taus[..2], 1e-5);
+}
+
+#[test]
+fn frozen_bands_3d_mesh_with_random_free_gauge_and_mixed_start_recover_known_centres() {
+    let n_side = 2usize;
+    let n_k = n_side * n_side * n_side;
+    let b = std::f64::consts::TAU / n_side as f64;
+    let shells = cubic_shells(b);
+    let neighbors = mesh3d_neighbors(n_side, &[1]);
+    let taus = vec![
+        [0.13, 0.21, 0.07],
+        [0.37, -0.18, 0.29],
+        [0.05, 0.33, -0.12],
+        [0.41, 0.02, -0.27],
+    ];
+    let widths = [0.22, 0.28, 0.36, 0.55];
+    let link_matrices = gaussian_link_matrices(&shells, &taus, &widths);
+    let mut rng = Lcg(0x3d_f20e_u64);
+    let mut engine = CpuEngine::serial();
+    let gauges: Vec<ComplexMatrix> = (0..n_k)
+        .map(|_| {
+            let free = random_unitary(&mut rng, 3, &mut engine);
+            let mut gauge = ComplexMatrix::zeros(4, 4);
+            *gauge.get_mut(0, 0) = complex(1.0, 0.0);
+            for column in 0..3 {
+                for row in 0..3 {
+                    *gauge.get_mut(1 + row, 1 + column) = free.get(row, column);
+                }
+            }
+            gauge
+        })
+        .collect();
+    let model = model_from_parts(
+        shells,
+        neighbors,
+        4,
+        3,
+        taus.clone(),
+        &link_matrices,
+        gauges,
+    );
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    // Frozen e0; the free columns mix the target bands 1, 2 with band 3.
+    let columns = ComplexMatrix::from_col_major(
+        4,
+        3,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(inv, 0.0),
+            complex(0.0, 0.0),
+            complex(inv, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(inv, 0.0),
+            complex(inv, 0.0),
+        ],
+    )
+    .unwrap();
+    let projections = projections_from_physical_columns(&model, &columns);
+    let selection = selection(
+        n_k,
+        4,
+        &[true, false, false, false],
+        &[false, false, false, false],
+    );
+    let options = DisentanglementOptions {
+        omega_i_tolerance: 1e-10,
+        localization: LocalizationOptions {
+            max_iterations: 100,
+            gradient_tolerance: 1e-8,
+            ..LocalizationOptions::default()
+        },
+        ..DisentanglementOptions::default()
+    };
+    let result = disentangle(
+        &model.shells,
+        &model.overlaps,
+        &model.neighbors,
+        Some(&projections),
+        &selection,
+        0,
+        &options,
+    )
+    .unwrap();
+    assert!(result.converged, "{result:?}");
+    assert!(result.disentanglement_iterations > 0);
+    assert_unitaries_and_overlaps(&model, &result);
+    assert!(
+        result.spread.omega_d + result.spread.omega_od < 1e-7,
+        "{:?}",
+        result.spread
+    );
+    assert_centres(&result.centers, &taus[..3], 1e-5);
+    for (k, unitary) in result.unitaries.iter().enumerate() {
+        let projector = matmul(unitary, &adjoint(unitary));
+        assert!(
+            (projector.get(0, 0).re - 1.0).abs() < 1e-10,
+            "frozen band left the subspace at k={k}"
+        );
+        for other in 1..4 {
+            assert!(
+                projector.get(0, other).norm() < 1e-10 && projector.get(other, 0).norm() < 1e-10,
+                "frozen band mixed with band {other} at k={k}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_shells_with_different_weights_select_and_recover_known_centres() {
+    let n_side = 4usize;
+    let n_k = n_side * n_side * n_side;
+    let b = std::f64::consts::TAU / n_side as f64;
+    let w1 = 0.18_f64;
+    let w2 = (1.0 / (2.0 * b * b) - w1) / 4.0;
+    assert!(w2 > 0.0 && (w1 - w2).abs() > 1e-2);
+    let shells = cubic_shells_with_steps(b, &[(1, w1), (2, w2)]);
+    let neighbors = mesh3d_neighbors(n_side, &[1, 2]);
+    let taus = vec![[0.13, 0.21, 0.07], [0.37, -0.18, 0.29], [0.05, 0.33, -0.12]];
+    let magnitudes_by_shell = [[0.4_f64, 0.2, 0.35], [0.1_f64, 0.9, 0.9]];
+    let mut link_matrices = Vec::with_capacity(shells.n_links());
+    for (shell_index, shell) in shells.shells().iter().enumerate() {
+        for b_vec in &shell.vectors {
+            link_matrices.push(diagonal_link(
+                b_vec,
+                &taus,
+                &magnitudes_by_shell[shell_index],
+            ));
+        }
+    }
+    let gauges = random_gauges(0x2_5e11_5eed_u64, n_k, 3);
+    let model = model_from_parts(
+        shells,
+        neighbors,
+        3,
+        2,
+        taus.clone(),
+        &link_matrices,
+        gauges,
+    );
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    // Mixed start: e0 and (e1 + e2)/sqrt(2). Under the real weights the
+    // optimum is {0, 2}; replacing the link weights by their signs would pick
+    // {1, 2} instead.
+    let columns = ComplexMatrix::from_col_major(
+        3,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(inv, 0.0),
+            complex(inv, 0.0),
+        ],
+    )
+    .unwrap();
+    let projections = projections_from_physical_columns(&model, &columns);
+    let selection = selection(n_k, 3, &[false; 3], &[false; 3]);
+    let options = DisentanglementOptions {
+        omega_i_tolerance: 1e-10,
+        localization: LocalizationOptions {
+            max_iterations: 100,
+            gradient_tolerance: 1e-8,
+            ..LocalizationOptions::default()
+        },
+        ..DisentanglementOptions::default()
+    };
+    let result = disentangle(
+        &model.shells,
+        &model.overlaps,
+        &model.neighbors,
+        Some(&projections),
+        &selection,
+        0,
+        &options,
+    )
+    .unwrap();
+    assert!(result.converged, "{result:?}");
+    assert!(result.disentanglement_iterations > 0);
+    assert_unitaries_and_overlaps(&model, &result);
+    assert!(
+        result.spread.omega_d + result.spread.omega_od < 1e-7,
+        "{:?}",
+        result.spread
+    );
+    assert_centres(&result.centers, &[taus[0], taus[2]], 1e-5);
+    let mut expected_omega_i = 0.0_f64;
+    for (shell_index, shell) in model.shells.shells().iter().enumerate() {
+        let magnitudes = magnitudes_by_shell[shell_index];
+        let sum_sq = magnitudes[0] * magnitudes[0] + magnitudes[2] * magnitudes[2];
+        expected_omega_i += shell.vectors.len() as f64 * shell.weight * (2.0 - sum_sq);
+    }
+    assert!(
+        (result.spread.omega_i - expected_omega_i).abs() < 1e-8,
+        "omega_i {} vs weighted expectation {expected_omega_i}",
+        result.spread.omega_i
+    );
+}
+
+#[test]
+fn complex_rank_deficient_projections_return_insufficient_start_rank() {
+    let model = tight_binding_entangled(0x0b2_u64, true);
+    let selection = selection(model.n_k, model.n_band, &[false; 3], &[false; 3]);
+    let col0 = [complex(1.0, 0.0), complex(0.5, 0.2), complex(-0.3, 0.4)];
+    let factors = [
+        complex(0.0, 1.0),
+        complex(
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+        ),
+    ];
+    for factor in factors {
+        let mut projections = Vec::new();
+        for _ in 0..model.n_k {
+            let col1 = col0.map(|value| value * factor);
+            projections.push(
+                ComplexMatrix::from_col_major(
+                    3,
+                    2,
+                    vec![col0[0], col0[1], col0[2], col1[0], col1[1], col1[2]],
+                )
+                .unwrap(),
+            );
+        }
+        // The rank check must already reject the complex dependent columns
+        // in the starting Gram-Schmidt step, before any later stage can.
+        match initial_subspace(
+            model.n_k,
+            model.n_band,
+            model.n_wann,
+            &selection,
+            Some(&projections),
+            2,
+        ) {
+            Err(WannierError::InsufficientStartRank {
+                k,
+                spin,
+                band,
+                rank,
+                required,
+            }) => {
+                assert_eq!((k, spin, band, rank, required), (0, 2, 2, 1, 2));
+            }
+            other => panic!("expected InsufficientStartRank, got {other:?}"),
+        }
+        match disentangle(
+            &model.shells,
+            &model.overlaps,
+            &model.neighbors,
+            Some(&projections),
+            &selection,
+            2,
+            &DisentanglementOptions::default(),
+        ) {
+            Err(WannierError::InsufficientStartRank {
+                k,
+                spin,
+                band,
+                rank,
+                required,
+            }) => {
+                assert_eq!((k, spin, band, rank, required), (0, 2, 2, 1, 2));
+            }
+            other => panic!("expected InsufficientStartRank, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn complex_non_orthogonal_projections_are_orthonormalized() {
+    let n_k = 2usize;
+    let n_band = 3usize;
+    let n_wann = 2usize;
+    let columns = ComplexMatrix::from_col_major(
+        3,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.5, 0.2),
+            complex(-0.3, 0.4),
+            complex(0.2, -0.7),
+            complex(0.8, 0.1),
+            complex(0.4, 0.6),
+        ],
+    )
+    .unwrap();
+    let projections = vec![columns; n_k];
+    let start_selection = selection(n_k, 3, &[false; 3], &[false; 3]);
+    let subspaces =
+        initial_subspace(n_k, n_band, n_wann, &start_selection, Some(&projections), 0).unwrap();
+    for subspace in &subspaces {
+        let gram = matmul(&adjoint(subspace), subspace);
+        for row in 0..n_wann {
+            for column in 0..n_wann {
+                let expected = if row == column {
+                    complex(1.0, 0.0)
+                } else {
+                    complex(0.0, 0.0)
+                };
+                assert!(
+                    (gram.get(row, column) - expected).norm() < 1e-13,
+                    "V^dagger V is not the identity: {gram:?}"
+                );
+            }
+        }
+    }
+
+    // The same projections multiplied by a complex invertible matrix span the
+    // same subspace and must give the same invariant spread and centres.
+    let model = tight_binding_entangled(0x0c0a_1e5e_u64, true);
+    let base_projections = projections_from_gauges(&model, &[0, 1]);
+    let c = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.4, -0.2),
+            complex(0.3, 0.5),
+            complex(1.2, -0.1),
+        ],
+    )
+    .unwrap();
+    let scaled: Vec<ComplexMatrix> = base_projections
+        .iter()
+        .map(|projection| matmul(projection, &c))
+        .collect();
+    let selection = selection(model.n_k, model.n_band, &[false; 3], &[false; 3]);
+    let options = DisentanglementOptions {
+        omega_i_tolerance: 1e-10,
+        localization: LocalizationOptions {
+            max_iterations: 100,
+            gradient_tolerance: 1e-8,
+            ..LocalizationOptions::default()
+        },
+        ..DisentanglementOptions::default()
+    };
+    let result = disentangle(
+        &model.shells,
+        &model.overlaps,
+        &model.neighbors,
+        Some(&scaled),
+        &selection,
+        0,
+        &options,
+    )
+    .unwrap();
+    assert!(result.converged, "{result:?}");
+    assert!(
+        (result.spread.omega_i - model.expected_omega_i).abs() < 1e-8,
+        "{} vs {}",
+        result.spread.omega_i,
+        model.expected_omega_i
+    );
+    assert_unitaries_and_overlaps(&model, &result);
+    assert_centres(&result.centers, &model.taus[..2], 1e-5);
+}
+
+#[test]
+fn rank_deficient_overlap_with_selected_subspace_returns_typed_error() {
+    let model = tight_binding_entangled(0x0b1_u64, true);
+    let selection = selection(
+        model.n_k,
+        model.n_band,
+        &[true, false, false],
+        &[false, false, false],
+    );
+    // The frozen row is zero, so V^dagger A is rank one after SMV even though
+    // the free block has rank two.
+    let projections = vec![
+        ComplexMatrix::from_col_major(
+            3,
+            2,
+            vec![
+                complex(0.0, 0.0),
+                complex(1.0, 0.0),
+                complex(0.0, 0.0),
+                complex(0.0, 0.0),
+                complex(0.0, 0.0),
+                complex(1.0, 0.0),
+            ],
+        )
+        .unwrap();
+        model.n_k
+    ];
+    match disentangle(
+        &model.shells,
+        &model.overlaps,
+        &model.neighbors,
+        Some(&projections),
+        &selection,
+        1,
+        &DisentanglementOptions::default(),
+    ) {
+        Err(WannierError::InsufficientStartRank {
+            k,
+            spin,
+            rank,
+            required,
+            ..
+        }) => {
+            assert_eq!((k, spin, rank, required), (0, 1, 1, 2));
+        }
+        other => panic!("expected InsufficientStartRank, got {other:?}"),
+    }
+}
+
+#[test]
+fn isolated_rank_deficient_projections_return_typed_error() {
+    let n_k = 2usize;
+    let shells = cubic_shells(0.5);
+    let neighbors = plain_neighbors(n_k);
+    let n_links = shells.n_links();
+    let identity_matrix = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(1.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let overlaps = vec![identity_matrix; n_k * n_links];
+    let rank_one = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let projections = vec![rank_one; n_k];
+    let selection = selection(n_k, 2, &[false; 2], &[false; 2]);
+    match disentangle(
+        &shells,
+        &overlaps,
+        &neighbors,
+        Some(&projections),
+        &selection,
+        3,
+        &DisentanglementOptions::default(),
+    ) {
+        Err(WannierError::InsufficientStartRank {
+            k,
+            spin,
+            band,
+            rank,
+            required,
+        }) => {
+            assert_eq!((k, spin, band, rank, required), (0, 3, 1, 1, 2));
+        }
+        other => panic!("expected InsufficientStartRank, got {other:?}"),
+    }
+}
+
+#[test]
+fn projectability_rejects_negative_trial_overlap_eigenvalue_with_k() {
+    let projection =
+        ComplexMatrix::from_col_major(1, 2, vec![complex(1.0, 0.0), complex(0.0, 0.0)]).unwrap();
+    let positive = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(1.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let negative = ComplexMatrix::from_col_major(
+        2,
+        2,
+        vec![
+            complex(1.0, 0.0),
+            complex(0.0, 0.0),
+            complex(0.0, 0.0),
+            complex(-1.0e-6, 0.0),
+        ],
+    )
+    .unwrap();
+    match projectability(
+        &[projection.clone(), projection],
+        &[positive, negative],
+        &[0.0, 0.0],
+        DEFAULT_DEGENERACY_TOLERANCE,
+    ) {
+        Err(WannierError::NegativeTrialOverlap { k, eigenvalue }) => {
+            assert_eq!(k, 1);
+            assert!((eigenvalue + 1.0e-6).abs() < 1e-12);
+        }
+        other => panic!("expected NegativeTrialOverlap, got {other:?}"),
+    }
+}
+
+#[test]
+fn degenerate_doublet_rotation_applies_to_overlaps_and_projections_end_to_end() {
+    let n_k = 1usize;
+    let shells = cubic_shells(0.5);
+    let neighbors = plain_neighbors(n_k);
+    let taus = vec![[0.1, 0.2, 0.3], [0.4, -0.1, 0.2]];
+    let magnitudes = [0.9_f64, 0.8];
+    let link_matrices: Vec<ComplexMatrix> = shells
+        .links()
+        .iter()
+        .map(|link| diagonal_link(&link.b, &taus, &magnitudes))
+        .collect();
+    let model = model_from_parts(
+        shells,
+        neighbors,
+        2,
+        1,
+        taus.clone(),
+        &link_matrices,
+        vec![identity(2)],
+    );
+    let overlap = ComplexMatrix::from_col_major(1, 1, vec![complex(1.0, 0.0)]).unwrap();
+    let raw =
+        ComplexMatrix::from_col_major(2, 1, vec![complex(0.6, 0.0), complex(0.8, 0.0)]).unwrap();
+    let projected = projectability(
+        std::slice::from_ref(&raw),
+        std::slice::from_ref(&overlap),
+        &[0.0, 0.0],
+        DEFAULT_DEGENERACY_TOLERANCE,
+    )
+    .unwrap();
+    let rotation = &projected.rotations[0];
+    let rotated_projection = matmul(&adjoint(rotation), &raw);
+    let rotated_overlaps: Vec<ComplexMatrix> = model
+        .overlaps
+        .iter()
+        .map(|matrix| matmul(&matmul(&adjoint(rotation), matrix), rotation))
+        .collect();
+    let selection = selection(n_k, 2, &[false; 2], &[false; 2]);
+    let options = DisentanglementOptions {
+        omega_i_tolerance: 1e-8,
+        mixing: 0.0,
+        localization: LocalizationOptions {
+            max_iterations: 50,
+            gradient_tolerance: 1e-8,
+            ..LocalizationOptions::default()
+        },
+        ..DisentanglementOptions::default()
+    };
+    let base = disentangle(
+        &model.shells,
+        &model.overlaps,
+        &model.neighbors,
+        Some(std::slice::from_ref(&raw)),
+        &selection,
+        0,
+        &options,
+    )
+    .unwrap();
+    let rotated = disentangle(
+        &model.shells,
+        &rotated_overlaps,
+        &model.neighbors,
+        Some(std::slice::from_ref(&rotated_projection)),
+        &selection,
+        0,
+        &options,
+    )
+    .unwrap();
+    assert!(base.converged, "{base:?}");
+    assert!(rotated.converged, "{rotated:?}");
+    assert!(
+        (base.spread.omega_i - rotated.spread.omega_i).abs() < 1e-12,
+        "{:?} vs {:?}",
+        base.spread,
+        rotated.spread
+    );
+    assert!((base.spread.total() - rotated.spread.total()).abs() < 1e-10);
+    assert_centres(&base.centers, &rotated.centers, 1e-10);
 }
