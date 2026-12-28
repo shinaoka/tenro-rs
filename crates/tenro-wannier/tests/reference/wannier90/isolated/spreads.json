@@ -1,0 +1,24 @@
+{
+  "case": "isolated",
+  "converged": true,
+  "wannierisation_converged": true,
+  "disentanglement_converged": null,
+  "iterations": 45,
+  "disentanglement_iterations": null,
+  "omega_i": 0.870273896,
+  "omega_d": 0.0,
+  "omega_od": 0.0,
+  "omega_total": 0.870273896,
+  "centers_angstrom": [
+    [
+      0.5,
+      0.5,
+      0.5
+    ],
+    [
+      1.5,
+      1.0,
+      2.0
+    ]
+  ]
+}
