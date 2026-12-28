@@ -25,7 +25,8 @@ Only the total is compared with finite differences of reconverged free energies:
 
 ## Reference programs
 
-- **SIRIUS** (component level): built from a fixed commit, with small driver programs that print D, q, Q(G), projectors and energy terms.
+- **SIRIUS** (component level): built from a fixed commit, with small driver programs that print D, q, Q(G), projectors and energy terms
+  **together with the inputs they were computed from**, so that a component can be replayed without an SCF. Not used for the entropy of Methfessel–Paxton smearing, which is wrong there.
 - **QE** (whole calculations): an unmodified release, run as a black box.
 - **Wannier90** (localization): the same M, A and eigenvalues, or QE states.
 

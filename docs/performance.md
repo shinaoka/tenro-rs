@@ -42,7 +42,7 @@ Two modes, chosen once per calculation and part of the type of a wavefunction bl
 - **Full**: complex coefficients on the whole sphere; ordinary complex inner products. Always valid.
 - **Real Γ**: only for k = 0, collinear or unpolarized, with a real Hamiltonian. Half of the sphere is stored for real orbitals. The inner product is real:
   $\langle a|b\rangle = 2\,\mathrm{Re}\sum_{G>0}a_G^*b_G + a_0b_0$, where the sum runs over one of each pair ±G and $a_0$ is real. GEMMs are real GEMMs on the
-  coefficients as pairs of reals, with a correction for G = 0. Two bands share one complex FFT; an odd last band goes alone. Spinors never use this mode.
+  coefficients as pairs of reals, with a correction for G = 0. Two bands share one complex FFT; an odd last band goes alone. Spinors and overlaps for Wannier functions never use this mode; runs for Wannier functions use the full sphere also at Γ.
 
 Projections, overlaps, H, S, residual norms and densities of the Γ mode are tested against the full mode.
 
@@ -89,6 +89,9 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 | $\rho^a_{ij}$, D, on-site energies of atom a | one rank per atom, among all ranks | D: all ranks that hold projectors of a, in all groups. $\rho^a_{ij}$: where the augmentation charge is formed |
 | Mixer history | with the owners of the dense fields and of the atoms | coefficients of the mixing on all of them, from globally summed inner products |
 
+**Weights.** `scf-tools` returns two arrays with different types: the occupation of the level $f_{nk}$ and the integration weight $F_{nk}=w_kf_{nk}$. $F$ is the $f_n$ of the book and is the only one used in density,
+$\rho_{ij}$, band sum and derivatives. The weight $w_k$ appears nowhere else, except once in the entropy.
+
 ### Exchanges
 
 | When | Step | Exchange |
@@ -105,7 +108,7 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 | | augmentation part of D (adjoint of the augmentation charge) | the owners of the dense G vectors contract $V_Q$ with $Q_{ij}(\mathbf G)$ over **all** dense G vectors they own; the parts are summed to the owner of the atom |
 | | on-site part of D | none; done by the owner of the atom, which then sends D out |
 | | $V_{\mathrm{eff}}$ for the wavefunctions | components inside the wavefunction box to every group: the adjoint of the step of the smooth density |
-| Energy, forces, stress | replicated scalars: $w_kf_{nk}\varepsilon_{nk}$, entropy, Ewald | added once, by the global occupation calculation or one named rank |
+| Energy, forces, stress | replicated scalars: $F_{nk}\varepsilon_{nk}$, entropy, Ewald | added once, by the global occupation calculation or one named rank |
 | | sums over G vectors: kinetic energy and its strain derivative, terms of the dense grid | each owner adds its G vectors |
 | | projector derivatives $(\partial\beta^\dagger\psi)^\dagger(D-\varepsilon q)P$ | $\partial\beta^\dagger\psi$ is a local part over the G vectors of a rank, P is the complete sum: **every** rank of the group contracts its part with P, and all parts are added |
 | | products of complete P only | one rank per (k, spin, band, atom), as for $\rho^a_{ij}$ |

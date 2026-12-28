@@ -14,7 +14,7 @@ A part becomes a crate only if at least one of these holds. Everything else is a
 |---|---|---|---|
 | `tenro-atomdata` | dataset readers, internal dataset form, radial grids and integrals, spherical Bessel transforms, real harmonics and their rotations, Gaunt coefficients, transforms of the augmentation functions Q(G) and Q(b) | — | no / no |
 | `tenro-crystal` | cell, k mesh, symmetry operations, atom maps and shifts (moyo), Ewald energy, force and stress | — | no / no |
-| `tenro-scf-tools` | occupations and chemical potential, Anderson mixing over a vector with a metric | — | no / no |
+| `tenro-scf-tools` | occupations and chemical potential, Anderson mixing over a vector space given by the caller | — | no / no |
 | `tenro-wannier` | b vectors, disentanglement, localization, interpolation, Wannier90 files | `crystal` | no / no |
 | `tenro-onsite` | on-site energies, their derivatives, precomputed tensors; PAW species only | `atomdata` | no / optional |
 | `tenro-planewave` | everything that touches the plane-wave layout (below) | `atomdata`, `crystal` | yes / yes |
@@ -52,15 +52,17 @@ modules, so it can leave later.
 3. Each crate states its licence.
 4. There is no common utility crate and no context object. Options are small structs passed by the caller.
 
-## Three lifetimes of data
+## Lifetimes of data
 
 | Lifetime | Examples | Rebuilt when |
 |---|---|---|
 | Species | radial tables, Gaunt data, on-site tensors | never |
-| Structure | spheres, FFT plans, projector blocks, Q(G), V_loc(G), Ewald terms | the cell or the atoms move (split into both cases) |
+| Basis | integer G lists of the spheres, FFT plans, layout over ranks | a new cutoff or an explicit new basis. **Not** when the cell changes during a relaxation: energy and stress belong to a fixed set of plane waves |
+| Cell | Cartesian k + G, kinetic energies, radial tables at the new lengths, volume factors | the cell changes |
+| Atoms | phases, projector blocks, Q(G), V_loc(G), Ewald terms | the atoms or the cell move |
 | SCF step | V_eff, D, wavefunctions, density | every step |
 
-SIRIUS keeps all three in one `Simulation_context`. Here they are separate types, so the borrow checker prevents use of stale data.
+SIRIUS keeps all of them in one `Simulation_context`. Here they are separate types, so the borrow checker prevents use of stale data.
 
 ## Data types
 
@@ -123,6 +125,9 @@ with S.
 
 ## SCF driver
 
+The mixer in `scf-tools` solves only the small least-squares problem. The vectors and their history stay where they live (host, ranks or device) behind a trait with inner product in the metric,
+linear combination and preconditioner; `tenro` implements it for `ScfState`.
+
 The loop belongs to `tenro`, not to a shared framework. Only its parts are shared (`tenro-scf-tools`).
 
 ```rust
@@ -153,12 +158,15 @@ the kernels. Therefore functions are ported and the structure is not.
 | `planewave::eigen` | `hamiltonian/davidson.hpp`, `residuals.hpp` | no context; no LAPW branches; k blocks |
 | `planewave::density` | `density/density.cpp` | no PAW radial densities |
 | `onsite` | `potential/paw_potential.cpp` | Coulomb part by precomputed tensors; XC batched over atoms |
-| `scf-tools` | `mixer` (stabilized Anderson) | one flat vector and a metric |
+| `scf-tools` | `mixer` (stabilized Anderson) | a trait for the vector space; no fields inside |
 | `planewave::forces` | `geometry` | one function per term |
 | `tenro` (relaxation) | `vcsqnm` | check its own notice first |
 
 `lebedev_grids.hpp` is third-party code distributed through CCL, whose header asks for a citation and states no licence. It is not ported. Rules are generated from published
 orbit parameters; `sphaira-grid` (MIT/Apache-2.0) has such an implementation. Before porting any file, check that its own header does not name another origin.
+
+Some comments in SIRIUS refer to the code of QE (GPL). Such parts are written new from published formulas, without using the SIRIUS text. Known at commit 035af6f: the Methfessel–Paxton entropy in
+`dft/smearing.cpp` (names `w1gauss.f90`), the spin–orbit case in `hamiltonian/non_local_operator.cpp`, the preconditioner in `multi_cg/multi_cg.hpp`. Before a file is ported, it is searched for such comments.
 
 Each ported file starts with the origin (file, commit), the copyright line and `SPDX-License-Identifier: BSD-3-Clause`. A crate with such files has the licence
 `(MIT OR Apache-2.0) AND BSD-3-Clause`.

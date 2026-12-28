@@ -34,8 +34,8 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T1.1 | `atomdata`: radial grids, integration, splines, spherical Bessel transforms, real harmonics with gradient, rotations of harmonics, Gaunt coefficients, Q(G) and Q(b) | T0.1 | analytic integrals; harmonics up to l = 6; Gaunt against quadrature |
 | T1.2 | `atomdata`: UPF v2 reader. Try the crate `upf` first | T0.6, T1.1 | the relations of the book's dataset chapter hold for all test files; bad files give typed errors |
 | T1.3 | `crystal`: cell, k mesh, symmetry with moyo (operations, atom maps, magnetic subgroup), action on G vectors, Ewald energy, force, stress | T0.1 | Madelung constants; forces and stress by finite differences; group closure |
-| T1.4 | `scf-tools`: smearing functions with entropy, chemical potential, Anderson mixing | T0.1 | electron number to 1e-12; mixing: finite termination on a regular linear problem with full history; residual reduction with bounded history |
-| T1.5 | `wannier`: b vectors, disentanglement, localization, interpolation, files; reference runs of Wannier90 for one isolated and one entangled case | T1.3 | tight-binding model with known spreads; same spreads as Wannier90 on given M, A, eigenvalues |
+| T1.4 | `scf-tools`: smearing functions with entropy, chemical potential, Anderson mixing | T0.1 | electron number to 1e-12, also with unequal k weights; mixing: finite termination on a regular linear problem with full history; residual reduction with bounded history |
+| T1.5 | `wannier`: b vectors, disentanglement with energy windows and with given sets of bands, localization, interpolation, files; reference runs of Wannier90 for one isolated and one entangled case | T1.3 | tight-binding model with known spreads; same spreads as Wannier90 on given M, A, eigenvalues |
 
 ## Stage 2: plane-wave kernels
 
@@ -46,8 +46,8 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T2.3 | `operator`: block H and S | T2.2 | equals the dense matrix, also with G vectors split over ranks and a projector nonzero on all of them; Hermitian; gate for the time of H and S on the CPU |
 | T2.4 | `eigen`: block Davidson over `BlockOperator` and `BlockMetric` | T0.5 | random and degenerate problems against dense solutions; two slots that lock different numbers of bands; rows split over two ranks give the Ritz values, residuals and locked bands of the serial run; warm start after a level crossing finds the lowest states, also when the carried states are exact and the missing state is only a part of an added vector; no allocation after warm-up; no false convergence |
 | T2.5 | `density`: valence density, occupation matrices, augmentation charge and its adjoint, symmetrization (G vectors and occupation matrices) | T1.1, T1.3, T2.2 | electron number; adjointness to rounding, also across ranks and for potentials outside the wavefunction box; occupation matrices equal the serial ones with G vectors split over ranks |
-| T2.6 | `potential`: Hartree, local, LDA and GGA by xcx | T2.1 | derivative of the discrete energy; values against SIRIUS |
-| T2.7 | `onsite`: Coulomb tensors, XC on the angular grid, derivatives for each spin | T1.1, T1.2, T0.2 | finite differences; energies and D against SIRIUS |
+| T2.6 | `potential`: Hartree, local, LDA and GGA by xcx | T0.2, T2.1 | derivative of the discrete energy; values against SIRIUS for the stored densities |
+| T2.7 | `onsite`: Coulomb tensors, XC on the angular grid, derivatives for each spin | T1.1, T1.2, T0.2 | finite differences; on-site energies and the on-site part of D against SIRIUS for the stored occupation matrices |
 
 ## Stage 3: total energy and derivatives
 
@@ -57,7 +57,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T3.2 | Ultrasoft: S and augmentation in the loop | T3.1 | QE tolerance for Si, O and Al; two groups of two ranks agree with a serial run in occupation matrices, augmented density, D and energy |
 | T3.3 | PAW: on-site terms in the loop; collinear spin | T2.7, T3.2 | the energy zero of PAW data in QE settled with isolated atoms (T0.2); QE tolerance for the first set, including magnetic Fe; an antiferromagnetic cell with symmetry on and off; the rank test of T3.2 for PAW |
 | T3.4 | Forces | T3.3 | terms at frozen states and the total after reconvergence, for each dataset kind and for unequal spins; each term equal to the serial one with G vectors split over ranks; reduced and full k mesh agree; QE tolerance |
-| T3.5 | Stress. The explicit formulas are first added to the book with a numerical check | T3.4 | as for forces |
+| T3.5 | Stress. The explicit formulas are first added to the book with a numerical check | T3.4 | as for forces; fixed G lists under strain, with a strain that would change the sphere |
 | T3.6 | `pw.x` input subset, result file, `tenro-cli` | T3.1 | sample inputs run in both programs; unsupported keywords are rejected |
 | T3.7 | Relaxation of atoms and cell | T3.4, T3.5, T3.6 | same minimum as QE, also at a nonzero pressure; warning when augmentation spheres overlap too much |
 | T3.8 | Speed: SCF gate on the CPU | T3.3 | gates of `performance.md` |
@@ -67,7 +67,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | Task | Work | Needs | Accepted when |
 |---|---|---|---|
 | T4.1 | Non-self-consistent runs: dense meshes and band paths | T3.3 | eigenvalues against QE |
-| T4.2 | M and A from PAW and ultrasoft states; atomic, SCDM and projectability starts | T1.5, T2.7, T4.1 | identities of the book; M and A from the same stored states are equal for a serial run and for two groups of two ranks, including links across the zone boundary with spheres of different size; the choice of Q(b) in QE settled by black-box runs; gauge-invariant spread against QE with Wannier90 |
+| T4.2 | M and A from PAW and ultrasoft states; atomic and SCDM starts; projectabilities and the sets of frozen and excluded bands for T1.5 | T1.5, T2.7, T4.1 | identities of the book; M and A from the same stored states are equal for a serial run and for two groups of two ranks, including links across the zone boundary with spheres of different size; the choice of Q(b) in QE settled by black-box runs; gauge-invariant spread against QE with Wannier90 |
 | T4.3 | Complete run from input to interpolated bands | T1.5, T3.6, T4.2 | interpolated against direct bands of T4.1 for Si, Cu and SrVO3, and for both spins of Fe |
 
 ## Stage 5: one GPU
@@ -76,7 +76,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 |---|---|---|---|
 | T5.0 | GPU prototype: batched FFT, one fused kernel, projector GEMM; choice of the way to write device kernels. SIRIUS on the same GPU: H and S, SCF and memory with the inputs and drivers of T0.2 | decision 15, T0.2, T0.4 | decision 17 closed; GPU references stored; block of k points and FFT batch measured |
 | T5.1 | FFT, H and S, residuals, subspace steps on the device, k blocks | T2.1–T2.4, T5.0 | CPU results within rounding; no transfer to the host inside Davidson except small per-band and subspace data (projected matrices if they are solved there, residual norms and lock decisions), whose cost is included in the timing; no device allocation after warm-up; GPU gate for H |
-| T5.2 | Density, augmentation, potentials and on-site terms on the device | T3.3, T5.1 | same SCF as the CPU; gates for SCF time and peak device memory, against the references of T5.0 |
+| T5.2 | Density, augmentation, potentials, on-site terms and mixing (vectors and history) on the device; a part stays on the host only if the complete path is faster | T3.3, T5.1 | same SCF as the CPU; gates for SCF time and peak device memory, against the references of T5.0 |
 | T5.3 | Throughput: many small calculations on one GPU | T5.2 | calculations per hour recorded for the gate cases |
 
 ## Risks

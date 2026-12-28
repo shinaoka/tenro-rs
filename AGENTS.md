@@ -5,7 +5,7 @@
 | Source | Rule |
 |---|---|
 | Specification book at the commit in `SPEC_VERSION` | first source for equations and conventions |
-| SIRIUS, SpFFT, SPLA, COSTA (BSD-3-Clause) | may be read and ported; keep the notice, name file and commit |
+| SIRIUS, SpFFT, SPLA, COSTA (BSD-3-Clause) | may be read and ported; keep the notice, name file and commit. **Not ported:** parts whose comments name QE or another GPL code as their source ([list](docs/architecture.md#porting-from-sirius)) |
 | DFTK.jl, Wannier.jl (MIT) | may be read and ported; keep the notice |
 | NWChem (ECL-2.0) | may be read; do not port without a licence decision |
 | Quantum ESPRESSO, ABINIT, GPAW, libPAW, atompaw (GPL) | do **not** read, search or quote the source; manuals, papers and black-box runs only |

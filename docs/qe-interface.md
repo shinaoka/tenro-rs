@@ -15,7 +15,7 @@ documentation (`INPUT_PW`), not from its source.
 | Part | First version |
 |---|---|
 | `&CONTROL` | `calculation` = `scf`, `nscf`, `bands`, `relax`, `vc-relax`; `prefix`, `outdir`, `pseudo_dir`, `tprnfor`, `tstress`, `etot_conv_thr`, `forc_conv_thr`, `nstep` |
-| `&SYSTEM` | `ibrav` = 0; `nat`, `ntyp`, `ecutwfc`, `ecutrho`, `nbnd`, `occupations`, `smearing`, `degauss`, `nspin` = 1, 2, `starting_magnetization`, `nosym`, `noinv`, `nr1`–`nr3` |
+| `&SYSTEM` | `ibrav` = 0; `nat`, `ntyp`, `ecutwfc`, `ecutrho`, `nbnd`, `occupations`, `smearing`, `degauss`, `nspin` = 1, 2, `starting_magnetization`, `nosym`, `noinv`, `nr1`–`nr3`, `nr1s`–`nr3s` |
 | `&ELECTRONS` | `conv_thr`, `electron_maxstep`, `mixing_beta`, `mixing_ndim`, `diagonalization` = `david` |
 | `&IONS`, `&CELL` | presence accepted; own optimizer; `press` (kbar; the cell minimizes F + pΩ), `cell_dofree` = `all` |
 | Cards | `ATOMIC_SPECIES`, `ATOMIC_POSITIONS`, `K_POINTS` (`automatic`, `gamma`, explicit lists, band paths), `CELL_PARAMETERS` |
