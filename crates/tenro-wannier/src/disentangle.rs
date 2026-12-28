@@ -188,6 +188,17 @@ pub fn band_selection_from_windows(
             }
         }
     }
+    if let Some(window) = frozen_window
+        && (window[0] < outer[0] || window[1] > outer[1])
+        && !frozen_mask
+            .iter()
+            .zip(excluded_mask.iter())
+            .any(|(frozen, excluded)| *frozen && *excluded)
+    {
+        return Err(WannierError::InvalidInput {
+            context: "inner window must lie inside the outer window",
+        });
+    }
     BandSelection::new(n_k, n_band, frozen_mask, excluded_mask)
 }
 

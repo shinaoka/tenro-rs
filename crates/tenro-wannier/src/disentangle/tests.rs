@@ -343,6 +343,13 @@ fn windows_combine_and_report_conflicting_frozen_excluded_band() {
         band_selection_from_windows(&[0.5, 1.5, 2.5], 1, 3, [0.0, 3.0], Some([1.0, 3.0])).unwrap();
     validate_band_selection(&inner_only, 2, 0).unwrap();
 
+    // An inner window extending outside the outer window is an error even
+    // when no band falls in the protruding part.
+    match band_selection_from_windows(&[0.5, 1.5], 1, 2, [0.0, 2.0], Some([0.5, 3.0])) {
+        Err(WannierError::InvalidInput { .. }) => {}
+        other => panic!("expected InvalidInput for inner outside outer, got {other:?}"),
+    }
+
     // A narrow inner window is ignored, as section 1.5 of the book says.
     let narrow =
         band_selection_from_windows(&[0.5, 1.5], 1, 2, [0.0, 2.0], Some([1.0, 1.0 + 1e-8]))
