@@ -158,7 +158,8 @@ def build_model(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -
                 {"species": element, "element": element, "frac": (0.0, 0.0, 0.0), "mag": 0.0}
             )
     elif calc_id == "t4.3-srvo3":
-        cell_a = 7.26
+        # Cubic SrVO3 lattice constant in angstrom (3.84 A ~ 7.26 bohr).
+        cell_a = 3.84
         positions = {
             "Sr": [(0.5, 0.5, 0.5)],
             "V": [(0.0, 0.0, 0.0)],
