@@ -879,6 +879,33 @@ fn marzari_vanderbilt_wide_gap_mu_and_free_energy() {
         assert_close(b.chemical_potential, a.chemical_potential, 1e-9);
         assert_close(b.free_energy, a.free_energy, 1e-12);
     }
+
+    // Realistic insulator: 8 k points, 4 filled bands, gap above 0.2 Ha,
+    // w = 0.005 Ha (a 40-width gap).
+    let eigenvalues = [-0.05, -0.04, -0.03, -0.02, 0.18];
+    let slots: Vec<KsBands> = (0..8)
+        .map(|k| KsBands {
+            k,
+            spin: 0,
+            weight: 1.0 / 8.0,
+            eigenvalues: &eigenvalues,
+        })
+        .collect();
+    let result = occupations(&OccupationsInput {
+        slots: &slots,
+        spin_degeneracy: 2.0,
+        electron_count: 8.0,
+        smearing: Smearing::MarzariVanderbilt,
+        width: 0.005,
+    })
+    .unwrap();
+    assert_close(result.electron_count, 8.0, 1e-12);
+    assert!(
+        result.chemical_potential > -0.02 && result.chemical_potential < 0.18,
+        "mu {}",
+        result.chemical_potential
+    );
+    assert_close(result.free_energy, -0.28, 1e-12);
 }
 
 #[test]
