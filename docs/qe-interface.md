@@ -25,6 +25,7 @@ documentation (`INPUT_PW`), not from its source.
 
 - A machine-readable result file (JSON): energies by term, forces, stress, eigenvalues, convergence, timings, dataset hashes, version.
 - A short text log for people. It does not imitate the text of `pw.x`.
+- Settings of a Wannier run are read from a subset of the `.win` format, taken from the Wannier90 user guide: number of functions and bands, projections, energy windows, projectability limits, SCDM choice, k mesh, band path. One file per spin.
 - `.nnkp` read; `.mmn`, `.amn`, `.eig` read and written; `hr.dat` and interpolated bands written.
 - A restart file of our own (HDF5).
 - Open: the QE save directory (XML and HDF5), which would connect EPW and other post-processing programs.

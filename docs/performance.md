@@ -25,7 +25,7 @@ With $N_b$ bands, $N_G$ plane waves, $N_p$ projectors and $N$ FFT points per k p
 | Augmentation charge, D matrices | $N_{\mathrm{pair}} N_{\mathrm{atom}} N_G^{\mathrm{dense}}$ | GEMM |
 | On-site XC | $N_{\mathrm{atom}} N_{\Omega} N_r$ | batched pointwise |
 
-The first four are repeated in every Davidson step; the last two once per SCF step.
+The first four are repeated in every Davidson step; the last two once per SCF step. XC is evaluated a second time where the direct energy functional is reported.
 FFTs dominate small cells, GEMM and the eigensolver large ones. Everything else must stay off this list.
 
 ## Layouts
@@ -92,6 +92,9 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 **Weights.** `scf-tools` returns two arrays with different types: the occupation of the level $f_{nk}$ and the integration weight $F_{nk}=w_kf_{nk}$. $F$ is the $f_n$ of the book and is the only one used in density,
 $\rho_{ij}$, band sum and derivatives. The weight $w_k$ appears nowhere else, except once in the entropy.
 
+**Half spectra.** If the dense grid uses real-to-complex FFTs, sums over G in the table need the weights of that layout: 2 inside, 1 on the planes 0 and N/2 of the compressed axis, where both partners are
+stored. This is a different rule from that of the Γ mode of wavefunctions. Tests with a cosine along and across the compressed axis.
+
 ### Exchanges
 
 | When | Step | Exchange |
@@ -151,7 +154,7 @@ columns and no physics. The first candidate also defines the single-node and the
 ## One GPU
 
 - Everything from ψ to H ψ, S ψ, residuals, subspace matrices and density stays on the device. Host copies happen only for I/O and
-  for steps shown to be faster on the CPU.
+  for steps shown to be faster on the CPU. Forces and stress follow in T5.4. Overlaps for Wannier functions run on the host at first, after one copy of the states.
 - **Batch the FFT over bands and k points.** In `Local_operator::apply_h` SIRIUS transforms one band at a time. cuFFT accepts
   batches; the batch size is chosen from the free memory. The gain is to be measured.
 - Multiply by the potential, scatter and gather are small fused kernels, not chains of tensor operations.
@@ -167,7 +170,8 @@ over the real type.
 
 ## Gates
 
-Same dataset, cutoffs, k points, convergence and hardware; the median of repeated runs is recorded. Peak memory is the sum over all processes of the job of their maximum resident
+Same dataset, cutoffs, k points, accuracy and hardware; the median of repeated runs is recorded. The programs use different convergence criteria, so equal thresholds are not equal accuracy: for each case a tightly
+converged run of each program gives its end point, and the loosest settings are used with which energy, forces and (for magnets) the moment are within a fixed distance of it. tenro is qualified in the same way. Peak memory is the sum over all processes of the job of their maximum resident
 size (on a GPU: the maximum device memory), measured in the same way and with the same ranks for all programs.
 
 | Gate | CPU | One GPU |
@@ -178,7 +182,7 @@ size (on a GPU: the maximum device memory), measured in the same way and with th
 | Allocations inside the Davidson loop after warm-up | none | none |
 
 QE is compared only by complete SCF runs: its printed kernel timers cover a different amount of work. SIRIUS and QE are run as unmodified programs, each with
-its best thread and rank settings.
+its best thread and rank settings for the time; memory is measured in separate runs with a fixed number of ranks.
 
 Cases: Si (small, many k points), Al or Cu (metal, dense k mesh), a transition-metal oxide (hard projectors), a slab, and a cell of several
 hundred atoms at Γ. A change that breaks a gate is not merged without a recorded decision. Fast matrix-multiplication algorithms of

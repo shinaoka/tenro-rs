@@ -62,6 +62,9 @@ modules, so it can leave later.
 | Atoms | phases, projector blocks, Q(G), V_loc(G), Ewald terms | the atoms or the cell move |
 | SCF step | V_eff, D, wavefunctions, density | every step |
 
+During a run with a fixed basis and changing cell only operations are used that map every retained G list onto the list of the image k point. A strain can make the cell more symmetric than the basis.
+The first version uses the group of the start structure, minus operations that are lost, and never adds one.
+
 SIRIUS keeps all of them in one `Simulation_context`. Here they are separate types, so the borrow checker prevents use of stale data.
 
 ## Data types
@@ -71,6 +74,7 @@ Names are provisional; the shapes are the contract. Arrays are column-major.
 ```rust
 /// One species after reading, independent of the file format.
 pub struct Species {
+    pub kind: DatasetKind,                   // NormConserving | Ultrasoft | Paw; from the header, never inferred from optional data
     pub grid: RadialGrid,
     pub projectors: Vec<Channel>,            // l, optional j, radial function
     pub local: LocalPotential,
@@ -120,12 +124,12 @@ pub trait BlockOperator<T> {
 Consequences of one formulation for speed: a species without augmentation adds nothing to S and to the augmentation charge; a species without
 partial waves is not passed to `tenro-onsite`. The transforms of pair functions are in `atomdata`, because ultrasoft species need them too. There are two
 tables with separate names and types: the **augmentation** transform (function of the file, used in the SCF) and the **overlap** transform (all-electron minus smooth partial waves,
-used for Wannier functions). For ultrasoft data the second falls back to the first. They agree only at zero. The test is made once per species, not per atom. If S = 1 for all species, the solver skips every product
+used for Wannier functions). For ultrasoft data the second is the first, also if the file contains partial waves; and such waves never switch on the on-site energy (`kind` decides). They agree only at zero. The test is made once per species, not per atom. If S = 1 for all species, the solver skips every product
 with S.
 
 ## SCF driver
 
-The mixer in `scf-tools` solves only the small least-squares problem. The vectors and their history stay where they live (host, ranks or device) behind a trait with inner product in the metric,
+The mixer in `scf-tools` solves only the small least-squares problem. The vectors and their history stay where they live (host, ranks or device) behind a trait with a batch of inner products in the metric (one global sum per step),
 linear combination and preconditioner; `tenro` implements it for `ScfState`.
 
 The loop belongs to `tenro`, not to a shared framework. Only its parts are shared (`tenro-scf-tools`).
