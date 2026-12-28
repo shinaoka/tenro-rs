@@ -71,6 +71,108 @@ fn zincblende() -> Cell {
     .unwrap()
 }
 
+fn diamond_primitive() -> Cell {
+    Cell::new(
+        [[0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]],
+        vec![
+            Atom::new([0.0, 0.0, 0.0], 0).unwrap(),
+            Atom::new([0.25, 0.25, 0.25], 0).unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+fn fcc_conventional() -> Cell {
+    Cell::new(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        vec![
+            Atom::new([0.0, 0.0, 0.0], 0).unwrap(),
+            Atom::new([0.0, 0.5, 0.5], 0).unwrap(),
+            Atom::new([0.5, 0.0, 0.5], 0).unwrap(),
+            Atom::new([0.5, 0.5, 0.0], 0).unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+fn fcc_supercell() -> Cell {
+    let base = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.5, 0.5],
+        [0.5, 0.0, 0.5],
+        [0.5, 0.5, 0.0],
+    ];
+    let mut atoms = Vec::new();
+    for i in 0..2 {
+        for j in 0..2 {
+            for k in 0..2 {
+                for position in base {
+                    atoms.push(
+                        Atom::new(
+                            [
+                                (i as f64 + position[0]) / 2.0,
+                                (j as f64 + position[1]) / 2.0,
+                                (k as f64 + position[2]) / 2.0,
+                            ],
+                            0,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+    Cell::new([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]], atoms).unwrap()
+}
+
+fn mos2_monolayer(round_decimals: Option<i32>) -> Cell {
+    let a = 6.0;
+    let c = 20.0;
+    let mut third = 1.0 / 3.0;
+    let mut two_thirds = 2.0 / 3.0;
+    if let Some(decimals) = round_decimals {
+        let scale = 10_f64.powi(decimals);
+        third = (third * scale).round() / scale;
+        two_thirds = (two_thirds * scale).round() / scale;
+    }
+    Cell::new(
+        [
+            [a, 0.0, 0.0],
+            [-0.5 * a, a * 3.0_f64.sqrt() / 2.0, 0.0],
+            [0.0, 0.0, c],
+        ],
+        vec![
+            Atom::new([third, two_thirds, 0.5], 0).unwrap(),
+            Atom::new([two_thirds, third, 0.6], 1).unwrap(),
+            Atom::new([two_thirds, third, 0.4], 1).unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+fn next_uniform(state: &mut u64) -> f64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let bits = (*state >> 11) as f64 / (1_u64 << 53) as f64;
+    2.0 * bits - 1.0
+}
+
+fn with_cartesian_noise(cell: &Cell, amplitude: f64, state: &mut u64) -> Cell {
+    let atoms = cell
+        .atoms()
+        .iter()
+        .map(|atom| {
+            let mut cart = cell.fractional_to_cartesian(atom.position);
+            for component in &mut cart {
+                *component += amplitude * next_uniform(state);
+            }
+            Atom::new(cell.cartesian_to_fractional(cart), atom.species).unwrap()
+        })
+        .collect();
+    Cell::new(*cell.lattice(), atoms).unwrap()
+}
+
 fn mat_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let mut out = [[0.0; 3]; 3];
     for (row, out_row) in out.iter_mut().enumerate() {
@@ -720,16 +822,11 @@ fn representative_reduction_preserves_supplied_weights() {
 
 #[test]
 fn inverse_atom_map_holds_with_nonzero_translations() {
-    let cell = Cell::new(
-        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        vec![
-            Atom::new([0.0, 0.0, 0.0], 0).unwrap(),
-            Atom::new([0.25, 0.25, 0.25], 0).unwrap(),
-        ],
-    )
-    .unwrap();
+    let cell = fcc_conventional();
     let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    let atom_count = cell.atoms().len();
     let mut found_nonzero = false;
+    let mut found_three_cycle = false;
     for operation in symmetry.operations() {
         if operation
             .translation()
@@ -738,33 +835,38 @@ fn inverse_atom_map_holds_with_nonzero_translations() {
         {
             found_nonzero = true;
         }
+        let map = operation.atom_map();
+        if (0..atom_count).any(|atom| map[map[map[atom]]] == atom && map[atom] != atom) {
+            found_three_cycle = true;
+        }
         let inverse_rotation = transpose_int(operation.reciprocal_rotation_matrix());
         let inverse_translation =
             apply_int(inverse_rotation, operation.translation()).map(|value| -value);
-        for atom in 0..cell.atoms().len() {
-            let image = operation.atom_map()[atom];
-            assert_eq!(operation.inverse_atom_map()[image], atom);
+        for image in 0..atom_count {
+            let atom = operation.inverse_atom_map()[image];
+            assert_eq!(operation.atom_map()[atom], image);
             let rotated_shift = mat_vec_int(inverse_rotation, operation.atom_shifts()[atom]);
             assert_eq!(
                 operation.inverse_atom_shifts()[image],
                 [-rotated_shift[0], -rotated_shift[1], -rotated_shift[2]]
             );
-            let rotated = apply_int(inverse_rotation, cell.atoms()[atom].position);
+            let rotated = apply_int(inverse_rotation, cell.atoms()[image].position);
             let transformed = [
                 rotated[0] + inverse_translation[0],
                 rotated[1] + inverse_translation[1],
                 rotated[2] + inverse_translation[2],
             ];
-            let shift = operation.inverse_atom_shifts()[atom];
+            let shift = operation.inverse_atom_shifts()[image];
             let target = [
-                cell.atoms()[image].position[0] + f64::from(shift[0]),
-                cell.atoms()[image].position[1] + f64::from(shift[1]),
-                cell.atoms()[image].position[2] + f64::from(shift[2]),
+                cell.atoms()[atom].position[0] + f64::from(shift[0]),
+                cell.atoms()[atom].position[1] + f64::from(shift[1]),
+                cell.atoms()[atom].position[2] + f64::from(shift[2]),
             ];
             assert_vec_close(transformed, target, 1e-10);
         }
     }
     assert!(found_nonzero);
+    assert!(found_three_cycle);
 }
 
 #[test]
@@ -928,6 +1030,122 @@ fn overlapping_representatives_and_ambiguous_lists_are_rejected() {
         KList::classify_explicit(&ambiguous_points, None),
         Err(KMeshError::AmbiguousList)
     );
+}
+
+#[test]
+fn declared_representatives_expand_with_crystal_group_before_fft_filter() {
+    let cell = simple_cubic();
+    let options = SymmetryOptions::new(1e-5);
+    let full = Symmetry::new(&cell, &options).unwrap();
+    let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
+    let source_reps = full.reduce_uniform_mesh(&mesh).unwrap();
+    let declared = Representatives::new(
+        source_reps
+            .points()
+            .iter()
+            .map(|point| (point.frac, point.weight)),
+    )
+    .unwrap();
+
+    let mut fft_options = options;
+    fft_options.fft_grid = Some([24, 30, 24]);
+    let filtered = Symmetry::new(&cell, &fft_options).unwrap();
+    assert_eq!(filtered.len(), 16);
+
+    let expanded = filtered.expand_representatives(&declared).unwrap();
+    assert_eq!(expanded.len(), 64);
+    for axis in 0..3 {
+        let average: f64 = expanded
+            .points()
+            .iter()
+            .map(|point| point.weight * (2.0 * PI * point.frac[axis]).cos().powi(2))
+            .sum();
+        assert_close(average, 0.5, 1e-12);
+    }
+
+    let reduced = filtered
+        .reduce_k_list(&KList::Representatives(declared))
+        .unwrap();
+    let KList::Representatives(reduced) = reduced else {
+        panic!("expected representatives");
+    };
+    assert_close(reduced.weight_sum(), 1.0, WEIGHT_TOL);
+    let reduced_again = filtered
+        .reduce_k_list(&KList::Representatives(reduced.clone()))
+        .unwrap();
+    assert_eq!(reduced_again, KList::Representatives(reduced));
+}
+
+#[test]
+fn noisy_diamond_with_fft_grid_keeps_the_closed_group() {
+    let cell = diamond_primitive();
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    for amplitude in [1.0e-9, 1.0e-8, 3.0e-8, 1.0e-7] {
+        for sample in 0..8 {
+            let noisy = with_cartesian_noise(&cell, amplitude, &mut state);
+            let mut options = SymmetryOptions::new(1e-5);
+            options.fft_grid = Some([24, 24, 24]);
+            let symmetry = Symmetry::new(&noisy, &options).unwrap_or_else(|error| {
+                panic!("amplitude {amplitude}, sample {sample}: {error}");
+            });
+            assert_eq!(symmetry.len(), 48, "amplitude {amplitude}, sample {sample}");
+            assert!(symmetry.time_reversal());
+            for operation in symmetry.operations() {
+                for axis in 0..3 {
+                    let steps = operation.translation()[axis] * 24.0;
+                    assert_close(steps - steps.round(), 0.0, 1e-12);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rounded_mos2_monolayer_keeps_its_fft_compatible_symmetry() {
+    let exact = mos2_monolayer(None);
+    let rounded = mos2_monolayer(Some(8));
+    let options = SymmetryOptions::new(1e-5);
+    let exact_symmetry = Symmetry::new(&exact, &options).unwrap();
+    assert_eq!(exact_symmetry.len(), 12);
+
+    let mut fft_options = options;
+    fft_options.fft_grid = Some([36, 36, 180]);
+    let rounded_symmetry = Symmetry::new(&rounded, &fft_options).unwrap();
+    assert_eq!(rounded_symmetry.len(), exact_symmetry.len());
+}
+
+#[test]
+fn noisy_fcc_atom_maps_use_moyo_tolerance() {
+    let cell = fcc_conventional();
+    let mut state = 0x0fed_cba9_8765_4321_u64;
+    for (ratio, expected_len) in [(0.3, Some(192)), (0.4, Some(192)), (0.5, None)] {
+        let amplitude = ratio * 1e-5;
+        for sample in 0..12 {
+            let noisy = with_cartesian_noise(&cell, amplitude, &mut state);
+            let symmetry = Symmetry::new(&noisy, &SymmetryOptions::new(1e-5))
+                .unwrap_or_else(|error| panic!("ratio {ratio}, sample {sample}: {error}"));
+            if let Some(expected_len) = expected_len {
+                assert_eq!(
+                    symmetry.len(),
+                    expected_len,
+                    "ratio {ratio}, sample {sample}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fcc_supercell_symmetry_and_reduction() {
+    let cell = fcc_supercell();
+    let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1e-5)).unwrap();
+    assert_eq!(symmetry.len(), 1536);
+    let mesh = UniformMesh::new([4, 4, 4], [0.0; 3]).unwrap();
+    let representatives = symmetry.reduce_uniform_mesh(&mesh).unwrap();
+    assert_close(representatives.weight_sum(), 1.0, WEIGHT_TOL);
+    let expanded = symmetry.expand_representatives(&representatives).unwrap();
+    assert_eq!(expanded.len(), mesh.len());
+    assert_close(expanded.weight_sum(), 1.0, WEIGHT_TOL);
 }
 
 #[test]

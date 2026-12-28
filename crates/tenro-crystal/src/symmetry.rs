@@ -13,6 +13,7 @@
 //! Copyright (c), ETH Zurich. All rights reserved.
 //! SPDX-License-Identifier: BSD-3-Clause
 
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fmt;
 
@@ -43,7 +44,10 @@ pub struct SymmetryOptions {
     /// Collinear magnetic moments of the atoms, in the same order as the
     /// atoms of the cell. Operations mapping an atom to an atom with a
     /// different moment are dropped. Time reversal is dropped when any moment
-    /// is nonzero.
+    /// is nonzero: this implementation does not generate combined
+    /// time-reversal operations that flip an antiferromagnetic pattern, which
+    /// is conservative (it may keep more k points) and avoids ambiguity where
+    /// the specification is silent.
     pub magnetic_moments: Option<Vec<f64>>,
     /// Tolerance for comparing magnetic moments.
     pub magnetic_tolerance: f64,
@@ -170,7 +174,11 @@ impl SymmetryOperation {
         &self.inverse_atom_map
     }
 
-    /// Integer cell shifts for the inverse operation.
+    /// Integer cell shifts for the inverse operation, using the unwrapped
+    /// inverse translation `-R^{-1} t` of the stored translation `t`.
+    ///
+    /// A caller that wraps the inverse translation into `[0, 1)` first can
+    /// get a different integer shift and must not use it with these shifts.
     pub fn inverse_atom_shifts(&self) -> &[[i32; 3]] {
         &self.inverse_atom_shifts
     }
@@ -180,6 +188,9 @@ impl SymmetryOperation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Symmetry {
     operations: Vec<SymmetryOperation>,
+    /// Reciprocal rotations of the crystal group before the FFT-grid filter,
+    /// used to expand declared representatives to full stars.
+    crystal_rotations: Vec<ReciprocalRotation>,
     time_reversal: bool,
     reciprocal_rotations: Vec<ReciprocalRotation>,
     closure_tolerance: f64,
@@ -193,7 +204,12 @@ impl Symmetry {
     /// given) and map the FFT grid onto itself (when `fft_grid` is given).
     /// Moments are collinear scalars; an operation is dropped if it maps an
     /// atom to an atom with a different moment. Time reversal is available
-    /// only when all moments are zero (or no moments are given).
+    /// only when all moments are zero (or no moments are given); for any
+    /// magnetic system it is dropped, so combined time-reversal operations
+    /// that flip an antiferromagnetic pattern are not generated. For an FFT
+    /// grid, accepted translations are snapped to grid shifts using a
+    /// tolerance tied to `symprec` so that the selected operations remain a
+    /// closed subgroup.
     ///
     /// # Errors
     ///
@@ -209,7 +225,8 @@ impl Symmetry {
     /// in `i32`, [`SymmetryError::Moyo`] if moyo fails,
     /// [`SymmetryError::InvalidRotationDeterminant`] if moyo returns a
     /// non-unimodular rotation, [`SymmetryError::AtomMappingFailed`] if an
-    /// operation does not map the atoms onto themselves within `symprec`, and
+    /// operation does not map the atoms onto themselves within the tolerance
+    /// derived from `symprec` and moyo's closure bound, and
     /// [`SymmetryError::NotClosed`] if the tolerance-selected operations are
     /// not closed under composition.
     ///
@@ -273,8 +290,11 @@ impl Symmetry {
 
         let moyo_cell = build_moyo_cell(cell)?;
         let dataset = MoyoDataset::with_default(&moyo_cell, options.symprec)?;
-        let closure_tolerance = translation_tolerance(cell, options.symprec);
-        let mut operations = Vec::with_capacity(dataset.operations.len());
+        // moyo rebuilds operations by group multiplication and accepts a
+        // closure error up to twice the symprec it actually used.
+        let atom_map_tolerance = 2.0 * dataset.symprec;
+        let closure_tolerance = translation_tolerance(cell, atom_map_tolerance);
+        let mut crystal_operations = Vec::with_capacity(dataset.operations.len());
         for (operation_index, operation) in dataset.operations.iter().enumerate() {
             let rotation = operation.rotation_as_array();
             let determinant = determinant_i64(rotation);
@@ -284,53 +304,21 @@ impl Symmetry {
                     determinant,
                 });
             }
-            let inverse =
-                inverse_integer(rotation).ok_or(SymmetryError::InvalidRotationDeterminant {
-                    operation: operation_index,
-                    determinant,
-                })?;
-            let reciprocal_rotation = transpose_integer(inverse);
-            let translation = operation.translation_as_array().map(wrap_fractional);
             let cartesian_rotation = cartesian_rotation_from_moyo(operation, &moyo_cell.lattice);
-            let (atom_map, atom_shifts) = find_atom_map(
+            crystal_operations.push(build_symmetry_operation(
                 cell,
                 rotation,
-                translation,
-                options.symprec,
-                operation_index,
-            )?;
-            let atom_count = cell.atoms().len();
-            let mut inverse_atom_map = vec![0_usize; atom_count];
-            let mut inverse_atom_shifts = vec![[0_i32; 3]; atom_count];
-            for (atom, &image) in atom_map.iter().enumerate() {
-                inverse_atom_map[image] = atom;
-                let rotated_shift = mat_vec_integer(inverse, atom_shifts[atom]);
-                inverse_atom_shifts[image] =
-                    [-rotated_shift[0], -rotated_shift[1], -rotated_shift[2]];
-            }
-            let symmetry_operation = SymmetryOperation {
-                rotation,
-                translation,
-                reciprocal_rotation,
+                operation.translation_as_array(),
                 cartesian_rotation,
-                determinant: determinant as i32,
-                time_reversal: false,
-                atom_map,
-                atom_shifts,
-                inverse_atom_map,
-                inverse_atom_shifts,
-            };
-            if let Some(grid) = options.fft_grid
-                && !operation_compatible_with_fft_grid(&symmetry_operation, grid)
-            {
-                continue;
-            }
-            operations.push(symmetry_operation);
+                determinant as i32,
+                atom_map_tolerance,
+                operation_index,
+            )?);
         }
 
         let mut time_reversal = true;
         if let Some(moments) = &options.magnetic_moments {
-            operations.retain(|operation| {
+            crystal_operations.retain(|operation| {
                 operation.atom_map.iter().enumerate().all(|(atom, &image)| {
                     (moments[atom] - moments[image]).abs() <= options.magnetic_tolerance
                 })
@@ -340,13 +328,40 @@ impl Symmetry {
                 .all(|moment| moment.abs() <= options.magnetic_tolerance);
         }
 
-        if let Some((left, right)) = first_nonclosed_pair(&operations, closure_tolerance) {
+        if let Some((left, right)) = first_nonclosed_pair(&crystal_operations, closure_tolerance) {
             return Err(SymmetryError::NotClosed { left, right });
         }
-        let reciprocal_rotations = completed_reciprocal_rotations(&operations, time_reversal);
+        let crystal_rotations = completed_reciprocal_rotations(&crystal_operations, time_reversal);
+        let (operations, reciprocal_rotations) = match options.fft_grid {
+            None => (crystal_operations, crystal_rotations.clone()),
+            Some(grid) => {
+                let mut filtered = Vec::new();
+                for operation in &crystal_operations {
+                    let Some(snapped) = snap_translation_to_fft_grid(
+                        operation.rotation,
+                        operation.translation,
+                        grid,
+                        closure_tolerance,
+                    ) else {
+                        continue;
+                    };
+                    if snapped == operation.translation {
+                        filtered.push(operation.clone());
+                    } else {
+                        let mut snapped_operation = operation.clone();
+                        snapped_operation.translation = snapped;
+                        filtered.push(snapped_operation);
+                    }
+                }
+                let filtered = reduce_to_closed_subgroup(filtered, closure_tolerance)?;
+                let reciprocal_rotations = completed_reciprocal_rotations(&filtered, time_reversal);
+                (filtered, reciprocal_rotations)
+            }
+        };
 
         Ok(Self {
             operations,
+            crystal_rotations,
             time_reversal,
             reciprocal_rotations,
             closure_tolerance,
@@ -422,6 +437,10 @@ impl Symmetry {
     /// lexicographic mesh order and each weight is the star size divided by
     /// the number of mesh points.
     ///
+    /// Only the representatives are returned. To symmetrize a density with
+    /// the same group, filter it with [`Symmetry::filter_for_uniform_mesh`]
+    /// for this mesh before averaging.
+    ///
     /// # Errors
     ///
     /// Returns [`SymmetryError::NotClosed`] if the selected mesh subgroup is
@@ -438,11 +457,13 @@ impl Symmetry {
         reduce_full_mesh(&filtered.reciprocal_rotations, &full)
     }
 
-    /// Expands star representatives under the group (and time reversal when
-    /// allowed), then checks that the expanded weighted full mesh is mapped
-    /// onto itself with its weights. When the representatives remember their
-    /// source uniform mesh, the expansion must also reproduce that mesh and
-    /// its weights.
+    /// Expands star representatives under the crystal group (and time
+    /// reversal when allowed) for a declared list without a remembered
+    /// source, or under the mesh subgroup when the list remembers its source
+    /// mesh, then applies the mesh and FFT-grid rule to the expanded full
+    /// mesh and checks that its weights are preserved. When the
+    /// representatives remember their source uniform mesh, the expansion must
+    /// also reproduce that mesh and its weights.
     ///
     /// # Errors
     ///
@@ -457,36 +478,53 @@ impl Symmetry {
         &self,
         representatives: &Representatives,
     ) -> Result<FullMesh, SymmetryError> {
-        let (rotations, source_full) = match representatives.source_full() {
-            Some(full) => {
-                let filtered = self.filter_for_full_mesh(full)?;
-                (filtered.reciprocal_rotations, Some(full))
-            }
-            None => (self.reciprocal_rotations(), None),
-        };
-        let expanded = representatives.expand(&rotations)?;
-        let lookup = PointLookup::new(expanded.points());
-        for rotation in &rotations {
-            rotation_preserves_weighted_mesh(rotation.matrix(), expanded.points(), &lookup)?;
-        }
-        if let Some(source) = source_full {
-            if expanded.len() != source.len() {
-                return Err(SymmetryError::IncompleteExpansion {
-                    expected: source.len(),
-                    got: expanded.len(),
-                });
-            }
-            let source_lookup = PointLookup::new(source.points());
-            for (index, point) in expanded.points().iter().enumerate() {
-                let Some(target) = source_lookup.find(point.frac) else {
-                    return Err(SymmetryError::KListNotSymmetric { point: index });
-                };
-                if (source.points()[target].weight - point.weight).abs() > WEIGHT_TOL {
-                    return Err(SymmetryError::KListWeightNotPreserved { point: index });
+        match representatives.source_full() {
+            Some(source) => {
+                let filtered = self.filter_for_full_mesh(source)?;
+                let rotations = filtered.reciprocal_rotations();
+                let expanded = representatives.expand(&rotations)?;
+                let lookup = PointLookup::new(expanded.points());
+                for rotation in &rotations {
+                    rotation_preserves_weighted_mesh(
+                        rotation.matrix(),
+                        expanded.points(),
+                        &lookup,
+                    )?;
                 }
+                if expanded.len() != source.len() {
+                    return Err(SymmetryError::IncompleteExpansion {
+                        expected: source.len(),
+                        got: expanded.len(),
+                    });
+                }
+                let source_lookup = PointLookup::new(source.points());
+                for (index, point) in expanded.points().iter().enumerate() {
+                    let Some(target) = source_lookup.find(point.frac) else {
+                        return Err(SymmetryError::KListNotSymmetric { point: index });
+                    };
+                    if (source.points()[target].weight - point.weight).abs() > WEIGHT_TOL {
+                        return Err(SymmetryError::KListWeightNotPreserved { point: index });
+                    }
+                }
+                Ok(expanded)
+            }
+            None => {
+                // Declared representatives are stars of the crystal group:
+                // expand first, then apply the mesh and FFT-grid rule to the
+                // expanded full mesh.
+                let expanded = representatives.expand(&self.crystal_rotations)?;
+                let filtered = self.filter_for_full_mesh(&expanded)?;
+                let lookup = PointLookup::new(expanded.points());
+                for rotation in &filtered.reciprocal_rotations {
+                    rotation_preserves_weighted_mesh(
+                        rotation.matrix(),
+                        expanded.points(),
+                        &lookup,
+                    )?;
+                }
+                Ok(expanded)
             }
         }
-        Ok(expanded)
     }
 
     /// Reduces a typed k-point list according to its kind.
@@ -497,6 +535,10 @@ impl Symmetry {
     /// uniform-mesh descriptor is returned unchanged (it was declared without
     /// symmetrization), and a path is returned unchanged because it carries no
     /// density weights.
+    ///
+    /// Only the representatives are returned. To symmetrize a density with
+    /// the same group, filter it with [`Symmetry::filter_for_uniform_mesh`] or
+    /// [`Symmetry::filter_for_full_mesh`] before averaging.
     ///
     /// # Errors
     ///
@@ -772,6 +814,8 @@ where
     F: Fn(ReciprocalRotation) -> bool,
 {
     let mut operations: Vec<SymmetryOperation> = Vec::new();
+    let mut seen: HashSet<([[i32; 3]; 3], bool, [u64; 3])> = HashSet::new();
+    let mut all_accepted = true;
     for operation in &symmetry.operations {
         let mut candidates = vec![operation.clone()];
         if symmetry.time_reversal {
@@ -780,14 +824,25 @@ where
             candidates.push(toggled);
         }
         for candidate in candidates {
-            if accepts(candidate.effective_reciprocal_rotation())
-                && !operations.contains(&candidate)
-            {
+            if !accepts(candidate.effective_reciprocal_rotation()) {
+                all_accepted = false;
+                continue;
+            }
+            let key = (
+                candidate.rotation,
+                candidate.time_reversal,
+                candidate.translation.map(f64::to_bits),
+            );
+            if seen.insert(key) {
                 operations.push(candidate);
             }
         }
     }
-    if let Some((left, right)) = first_nonclosed_pair(&operations, symmetry.closure_tolerance) {
+    // The parent group is closed, and adding the time-reversed copy of every
+    // operation preserves closure. Only a proper subset needs a new check.
+    if !all_accepted
+        && let Some((left, right)) = first_nonclosed_pair(&operations, symmetry.closure_tolerance)
+    {
         return Err(SymmetryError::NotClosed { left, right });
     }
     let reciprocal_rotations = reciprocal_rotations_from_operations(&operations);
@@ -795,6 +850,7 @@ where
         && reciprocal_rotations.contains(&ReciprocalRotation::new(INVERSION));
     Ok(Symmetry {
         operations,
+        crystal_rotations: symmetry.crystal_rotations.clone(),
         time_reversal,
         reciprocal_rotations,
         closure_tolerance: symmetry.closure_tolerance,
@@ -857,6 +913,73 @@ fn translation_tolerance(cell: &Cell, symprec: f64) -> f64 {
     (symprec * max_reciprocal / (2.0 * PI)).max(GRID_COORD_TOL)
 }
 
+struct TranslationBucket {
+    cells: i64,
+    width: f64,
+    tolerance: f64,
+    buckets: HashMap<[i64; 3], Vec<Vector3>>,
+}
+
+impl TranslationBucket {
+    fn new(translations: &[Vector3], tolerance: f64) -> Self {
+        let cells = ((1.0 / (2.0 * tolerance)).ceil() as i64).max(1);
+        let width = 1.0 / cells as f64;
+        let mut buckets: HashMap<[i64; 3], Vec<Vector3>> = HashMap::new();
+        for &translation in translations {
+            let key = translation.map(|value| ((value / width).floor() as i64).rem_euclid(cells));
+            buckets.entry(key).or_default().push(translation);
+        }
+        Self {
+            cells,
+            width,
+            tolerance,
+            buckets,
+        }
+    }
+
+    fn bin_range(&self, value: f64) -> (i64, i64) {
+        let lo = ((value - self.tolerance) / self.width).floor();
+        let hi = ((value + self.tolerance) / self.width).floor();
+        if !lo.is_finite() || !hi.is_finite() || hi - lo + 1.0 >= self.cells as f64 {
+            (0, self.cells - 1)
+        } else {
+            (lo as i64, hi as i64)
+        }
+    }
+
+    fn contains(&self, translation: Vector3) -> bool {
+        let (x0, x1) = self.bin_range(translation[0]);
+        let (y0, y1) = self.bin_range(translation[1]);
+        let (z0, z1) = self.bin_range(translation[2]);
+        for x in x0..=x1 {
+            let x = x.rem_euclid(self.cells);
+            for y in y0..=y1 {
+                let y = y.rem_euclid(self.cells);
+                for z in z0..=z1 {
+                    let z = z.rem_euclid(self.cells);
+                    if let Some(bucket) = self.buckets.get(&[x, y, z]) {
+                        for &candidate in bucket {
+                            if (0..3).all(|axis| {
+                                circular_diff(candidate[axis], translation[axis]) <= self.tolerance
+                            }) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+struct OperationGroup {
+    rotation: [[i32; 3]; 3],
+    time_reversal: bool,
+    entries: Vec<(usize, Vector3)>,
+    translations: TranslationBucket,
+}
+
 fn first_nonclosed_pair(
     operations: &[SymmetryOperation],
     translation_tolerance: f64,
@@ -872,26 +995,64 @@ fn first_nonclosed_pair(
     if !has_identity {
         return Some((0, 0));
     }
-    for (left_index, left) in operations.iter().enumerate() {
-        for (right_index, right) in operations.iter().enumerate() {
+    let mut group_index: HashMap<([[i32; 3]; 3], bool), usize> = HashMap::new();
+    let mut groups: Vec<OperationGroup> = Vec::new();
+    for (operation_index, operation) in operations.iter().enumerate() {
+        let key = (operation.rotation, operation.time_reversal);
+        let index = match group_index.get(&key) {
+            Some(&index) => index,
+            None => {
+                let index = groups.len();
+                group_index.insert(key, index);
+                groups.push(OperationGroup {
+                    rotation: operation.rotation,
+                    time_reversal: operation.time_reversal,
+                    entries: Vec::new(),
+                    translations: TranslationBucket::new(&[], translation_tolerance),
+                });
+                index
+            }
+        };
+        groups[index]
+            .entries
+            .push((operation_index, operation.translation));
+    }
+    for group in &mut groups {
+        let translations: Vec<Vector3> = group
+            .entries
+            .iter()
+            .map(|(_, translation)| *translation)
+            .collect();
+        group.translations = TranslationBucket::new(&translations, translation_tolerance);
+    }
+    let group_count = groups.len();
+    let mut products: Vec<Vec<Option<usize>>> = vec![vec![None; group_count]; group_count];
+    for (left_index, left) in groups.iter().enumerate() {
+        for (right_index, right) in groups.iter().enumerate() {
             let rotation = mat_mul_integer(left.rotation, right.rotation);
-            let rotated = apply_integer_to_fractional(left.rotation, right.translation);
-            let translation = [
-                wrap_fractional(rotated[0] + left.translation[0]),
-                wrap_fractional(rotated[1] + left.translation[1]),
-                wrap_fractional(rotated[2] + left.translation[2]),
-            ];
             let time_reversal = left.time_reversal ^ right.time_reversal;
-            let found = operations.iter().any(|candidate| {
-                candidate.time_reversal == time_reversal
-                    && candidate.rotation == rotation
-                    && (0..3).all(|axis| {
-                        circular_diff(candidate.translation[axis], translation[axis])
-                            <= translation_tolerance
-                    })
-            });
-            if !found {
-                return Some((left_index, right_index));
+            products[left_index][right_index] =
+                group_index.get(&(rotation, time_reversal)).copied();
+        }
+    }
+    for (left_index, left) in groups.iter().enumerate() {
+        for (right_index, right) in groups.iter().enumerate() {
+            let Some(product_index) = products[left_index][right_index] else {
+                return Some((left.entries[0].0, right.entries[0].0));
+            };
+            let product = &groups[product_index];
+            for &(left_operation, left_translation) in &left.entries {
+                for &(right_operation, right_translation) in &right.entries {
+                    let rotated = apply_integer_to_fractional(left.rotation, right_translation);
+                    let translation = [
+                        wrap_fractional(rotated[0] + left_translation[0]),
+                        wrap_fractional(rotated[1] + left_translation[1]),
+                        wrap_fractional(rotated[2] + left_translation[2]),
+                    ];
+                    if !product.translations.contains(translation) {
+                        return Some((left_operation, right_operation));
+                    }
+                }
             }
         }
     }
@@ -1023,6 +1184,50 @@ fn cartesian_rotation_from_moyo(
     ]
 }
 
+fn build_symmetry_operation(
+    cell: &Cell,
+    rotation: [[i32; 3]; 3],
+    translation: Vector3,
+    cartesian_rotation: Matrix3,
+    determinant: i32,
+    atom_map_tolerance: f64,
+    operation_index: usize,
+) -> Result<SymmetryOperation, SymmetryError> {
+    let inverse = inverse_integer(rotation).ok_or(SymmetryError::InvalidRotationDeterminant {
+        operation: operation_index,
+        determinant: i64::from(determinant),
+    })?;
+    let reciprocal_rotation = transpose_integer(inverse);
+    let translation = translation.map(wrap_fractional);
+    let (atom_map, atom_shifts) = find_atom_map(
+        cell,
+        rotation,
+        translation,
+        atom_map_tolerance,
+        operation_index,
+    )?;
+    let atom_count = cell.atoms().len();
+    let mut inverse_atom_map = vec![0_usize; atom_count];
+    let mut inverse_atom_shifts = vec![[0_i32; 3]; atom_count];
+    for (atom, &image) in atom_map.iter().enumerate() {
+        inverse_atom_map[image] = atom;
+        let rotated_shift = mat_vec_integer(inverse, atom_shifts[atom]);
+        inverse_atom_shifts[image] = [-rotated_shift[0], -rotated_shift[1], -rotated_shift[2]];
+    }
+    Ok(SymmetryOperation {
+        rotation,
+        translation,
+        reciprocal_rotation,
+        cartesian_rotation,
+        determinant,
+        time_reversal: false,
+        atom_map,
+        atom_shifts,
+        inverse_atom_map,
+        inverse_atom_shifts,
+    })
+}
+
 fn find_atom_map(
     cell: &Cell,
     rotation: [[i32; 3]; 3],
@@ -1083,8 +1288,8 @@ fn find_atom_map(
     Ok((atom_map, atom_shifts))
 }
 
-fn operation_compatible_with_fft_grid(operation: &SymmetryOperation, grid: [usize; 3]) -> bool {
-    for (row, rotation_row) in operation.rotation.iter().enumerate() {
+fn rotation_compatible_with_fft_grid(rotation: [[i32; 3]; 3], grid: [usize; 3]) -> bool {
+    for (row, rotation_row) in rotation.iter().enumerate() {
         for (col, &entry) in rotation_row.iter().enumerate() {
             let coefficient = i64::from(entry) * grid[row] as i64;
             if coefficient % grid[col] as i64 != 0 {
@@ -1092,13 +1297,68 @@ fn operation_compatible_with_fft_grid(operation: &SymmetryOperation, grid: [usiz
             }
         }
     }
-    for (axis, &component) in operation.translation.iter().enumerate() {
-        let grid_steps = component * grid[axis] as f64;
-        if (grid_steps - grid_steps.round()).abs() > GRID_COORD_TOL * grid[axis] as f64 {
-            return false;
+    true
+}
+
+/// Returns the translation snapped to the nearest FFT-grid shift when the
+/// rotation maps the grid onto itself and the translation misses a grid shift
+/// by at most `tolerance` in fractional coordinates.
+///
+/// The tolerance comes from `symprec` (through moyo's closure bound), not from
+/// the exact grid tolerance: moyo's translations carry a symmetry-search
+/// error, and snapping accepted translations to exact grid shifts makes the
+/// selected subset a subgroup instead of a tolerance slice that fails closure.
+fn snap_translation_to_fft_grid(
+    rotation: [[i32; 3]; 3],
+    translation: Vector3,
+    grid: [usize; 3],
+    tolerance: f64,
+) -> Option<Vector3> {
+    if !rotation_compatible_with_fft_grid(rotation, grid) {
+        return None;
+    }
+    let mut snapped = [0.0; 3];
+    for axis in 0..3 {
+        let grid_steps = translation[axis] * grid[axis] as f64;
+        let rounded = grid_steps.round();
+        if (grid_steps - rounded).abs() > tolerance * grid[axis] as f64 {
+            return None;
+        }
+        snapped[axis] = wrap_fractional(rounded / grid[axis] as f64);
+    }
+    Some(snapped)
+}
+
+fn reduce_to_closed_subgroup(
+    mut operations: Vec<SymmetryOperation>,
+    tolerance: f64,
+) -> Result<Vec<SymmetryOperation>, SymmetryError> {
+    let identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    let Some(mut identity_index) = operations.iter().position(|operation| {
+        !operation.time_reversal
+            && operation.rotation == identity
+            && (0..3).all(|axis| circular_diff(operation.translation[axis], 0.0) <= tolerance)
+    }) else {
+        return Err(SymmetryError::NotClosed { left: 0, right: 0 });
+    };
+    loop {
+        let Some((left, right)) = first_nonclosed_pair(&operations, tolerance) else {
+            return Ok(operations);
+        };
+        let remove_index = if left != identity_index && right != identity_index {
+            left.max(right)
+        } else if left != identity_index {
+            left
+        } else if right != identity_index {
+            right
+        } else {
+            return Err(SymmetryError::NotClosed { left, right });
+        };
+        operations.remove(remove_index);
+        if remove_index < identity_index {
+            identity_index -= 1;
         }
     }
-    true
 }
 
 fn reciprocal_rotation_maps_uniform_mesh(rotation: [[i32; 3]; 3], mesh: &UniformMesh) -> bool {

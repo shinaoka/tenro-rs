@@ -261,7 +261,8 @@ impl FullMesh {
 /// came from, so that it can be expanded and validated against the same
 /// weighted subgroup later. Two representative lists compare equal when their
 /// points and weights agree; the remembered source mesh is not part of
-/// equality.
+/// equality. Because expansion uses the remembered source when one is
+/// present, two lists that compare equal can expand differently.
 #[derive(Debug, Clone)]
 pub struct Representatives {
     points: Vec<WeightedKPoint>,
