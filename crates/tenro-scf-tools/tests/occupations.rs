@@ -813,6 +813,49 @@ fn wide_gap_mu_is_independent_of_empty_bands() {
 }
 
 #[test]
+fn methfessel_paxton_wide_insulator_gap_selects_root() {
+    // 0.436 Ha gap (87w) at w = 0.005 Ha: the derivative underflows to zero
+    // across the search window while the M-P residual still changes sign.
+    let k0 = [-0.1, -0.01, 0.464, 0.541];
+    let k1 = [-0.139, -0.009, 0.427, 0.512];
+    let slots = [
+        KsBands {
+            k: 0,
+            spin: 0,
+            weight: 0.5,
+            eigenvalues: &k0,
+        },
+        KsBands {
+            k: 1,
+            spin: 0,
+            weight: 0.5,
+            eigenvalues: &k1,
+        },
+    ];
+    let result = occupations(&OccupationsInput {
+        slots: &slots,
+        spin_degeneracy: 2.0,
+        electron_count: 4.0,
+        smearing: Smearing::MethfesselPaxton,
+        width: 0.005,
+    })
+    .unwrap();
+    assert!(
+        result.chemical_potential > -0.009 && result.chemical_potential < 0.427,
+        "mu {}",
+        result.chemical_potential
+    );
+    assert!(
+        !result
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, Warning::NearlyEquidistantRoot { .. })),
+        "warnings {:?}",
+        result.warnings
+    );
+}
+
+#[test]
 fn steep_metal_with_dense_band_converges_to_tolerance() {
     // Semicore states at -3.4 Ha or -20 Ha plus a dense 0.4 Ha wide band,
     // w = 0.005 Ha. The chemical potential lies inside the dense band at a

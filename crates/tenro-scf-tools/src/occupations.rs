@@ -818,7 +818,9 @@ pub struct Occupations {
 ///   tolerance), or fixed occupations cannot represent it as a weighted sum of
 ///   filled levels;
 /// * no chemical potential root exists, two roots are equally near the
-///   Gaussian reference, or the bisection cannot bracket a root.
+///   Gaussian reference, the bisection cannot bracket a root, or the returned
+///   electron number misses the tolerance because one representable step in
+///   the chemical potential is too coarse.
 ///
 /// # Examples
 ///
@@ -1567,8 +1569,8 @@ fn bisect_residual(
         let mid = 0.5 * (lo + hi);
         if mid == lo || mid == hi {
             // The bracket has collapsed to adjacent floats; this is the best
-            // representable root. Do not reject it with an absolute residual
-            // test (a steep metal cannot reach 1e-12 in floating point).
+            // representable root. The caller checks the final electron number
+            // against the tolerance and reports `NotConverged` if it misses.
             return mid;
         }
         let sm = spectrum.residual_sign(smearing, mid);
@@ -1680,11 +1682,16 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
         last_nonzero = Some((u, d));
     }
 
-    if last_nonzero.is_none() && a < b {
+    if last_nonzero.is_none()
+        && a < b
+        && spectrum.residual_sign(smearing, a) == spectrum.residual_sign(smearing, b)
+    {
         // The derivative underflowed to zero over the whole interval (for
         // example deep inside a wide gap). Its midpoint is a stationary
         // point to within the rounding of the search; accept it if N agrees
-        // with the target within the electron-number tolerance.
+        // with the target within the electron-number tolerance. When the
+        // residual changes sign across the interval, the sign-change search
+        // already finds the root.
         extrema.push(0.5 * (a + b));
     }
 
