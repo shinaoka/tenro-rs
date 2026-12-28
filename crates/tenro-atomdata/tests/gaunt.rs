@@ -1,6 +1,6 @@
 use std::f64::consts::{PI, TAU};
 
-use tenro_atomdata::{GauntError, GauntTable, real_harmonics};
+use tenro_atomdata::{GauntError, GauntTable, LebedevRule, real_harmonics, real_harmonics_into};
 
 fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
     (0..n)
@@ -196,4 +196,76 @@ fn table_shape_selection_rules_and_errors() {
             .iter()
             .any(|e| e.coeff.abs() > 1e-6)
     );
+}
+
+#[test]
+fn closure_identity_covers_all_l_up_to_8() {
+    let table = GauntTable::new(8, 8).unwrap();
+    let rule = LebedevRule::new(434).unwrap();
+    let points = rule.points();
+    let weights = rule.weights();
+    let harmonics: Vec<Vec<Vec<f64>>> = (0..=8)
+        .map(|l| {
+            points
+                .iter()
+                .map(|&point| {
+                    let mut values = vec![0.0; 2 * l + 1];
+                    real_harmonics_into(l, point, &mut values).unwrap();
+                    values
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut worst = 0.0_f64;
+    for l1 in 0..=8usize {
+        for l2 in 0..=8usize {
+            let n1 = 2 * l1 + 1;
+            let n2 = 2 * l2 + 1;
+            let n = n1 * n2;
+            let mut lhs = vec![0.0; n * n];
+            let mut big_l = l1.abs_diff(l2);
+            while big_l <= l1 + l2 {
+                let entries = table.entries(l1, l2, big_l).unwrap();
+                let mut groups: Vec<Vec<(usize, f64)>> = vec![Vec::new(); 2 * big_l + 1];
+                for entry in entries {
+                    groups[entry.lambda].push((entry.mu1 * n2 + entry.mu2, entry.coeff));
+                }
+                for group in groups {
+                    for (i, &(a, ca)) in group.iter().enumerate() {
+                        for &(b, cb) in &group[i..] {
+                            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                            lhs[lo * n + hi] += ca * cb;
+                        }
+                    }
+                }
+                big_l += 2;
+            }
+
+            let mut rhs = vec![0.0; n * n];
+            let mut products = vec![0.0; n];
+            for (q, &weight) in weights.iter().enumerate() {
+                let y1 = &harmonics[l1][q];
+                let y2 = &harmonics[l2][q];
+                for mu1 in 0..n1 {
+                    for mu2 in 0..n2 {
+                        products[mu1 * n2 + mu2] = y1[mu1] * y2[mu2];
+                    }
+                }
+                for a in 0..n {
+                    let fa = weight * products[a];
+                    for b in a..n {
+                        rhs[a * n + b] += fa * products[b];
+                    }
+                }
+            }
+            for a in 0..n {
+                for b in a..n {
+                    let diff = (lhs[a * n + b] - rhs[a * n + b]).abs();
+                    worst = worst.max(diff);
+                }
+            }
+        }
+    }
+    assert!(worst < 1e-13, "Gaunt closure identity residual {worst:e}");
 }

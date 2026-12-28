@@ -206,4 +206,10 @@ fn matrices_for_all_shells_and_errors() {
         rotation_matrix(1, [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
         Err(RotationError::NotOrthogonal { .. })
     ));
+    let mut slightly_off = proper_rotation();
+    slightly_off[0][0] += 1.0e-8;
+    assert!(matches!(
+        rotation_matrix(1, slightly_off),
+        Err(RotationError::NotOrthogonal { .. })
+    ));
 }

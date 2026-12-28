@@ -23,6 +23,15 @@ pub const MAX_HARMONIC_L: usize = 8;
 const INV_SQRT_4PI: f64 = 0.282_094_791_773_878_14;
 
 /// Kind of a real spherical-harmonic component.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{HarmonicKind, component_at};
+///
+/// let component = component_at(1, 0).unwrap();
+/// assert_eq!(component.kind, HarmonicKind::Cos);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HarmonicKind {
     /// `m = 0`.
@@ -34,6 +43,21 @@ pub enum HarmonicKind {
 }
 
 /// `(|m|, kind)` of one component of a real spherical-harmonic shell.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{HarmonicComponent, HarmonicKind, component_at};
+///
+/// let component = component_at(2, 1).unwrap();
+/// assert_eq!(
+///     component,
+///     HarmonicComponent {
+///         m: 2,
+///         kind: HarmonicKind::Cos
+///     }
+/// );
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HarmonicComponent {
     /// Absolute magnetic quantum number.
@@ -44,6 +68,15 @@ pub struct HarmonicComponent {
 
 /// Error returned while evaluating real spherical harmonics or their products
 /// with a radial factor.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{HarmonicError, real_harmonics};
+///
+/// let error = real_harmonics(9, [1.0, 0.0, 0.0]).unwrap_err();
+/// assert_eq!(error, HarmonicError::UnsupportedL { l: 9, max: 8 });
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum HarmonicError {
     /// Angular momentum is above [`MAX_HARMONIC_L`].
@@ -648,20 +681,61 @@ pub fn radial_harmonic_into(
         scaled[2] / scaled_radius,
     ];
     core_into(l, unit, out, None);
-    // Combine g with r^l = (max_abs * scaled_radius)^l before multiplying
-    // the harmonic, so a tiny g and a huge r^l cancel without overflowing
-    // an intermediate solid harmonic.
-    let mut scale = radial_over_r_l;
-    for _ in 0..l {
-        scale *= max_abs;
-    }
-    for _ in 0..l {
-        scale *= scaled_radius;
-    }
     for value in out.iter_mut() {
         if *value != 0.0 {
-            *value *= scale;
+            *value = scale_radial_value(*value, radial_over_r_l, max_abs, scaled_radius, l);
         }
     }
     Ok(())
+}
+
+/// Splits a finite nonzero `x` into `(m, e)` with `x = m * 2^e` and
+/// `|m| in [1, 2)`.
+fn split_f64(x: f64) -> (f64, i32) {
+    debug_assert!(x.is_finite() && x != 0.0);
+    let bits = x.to_bits();
+    let sign = bits & (1u64 << 63);
+    let abs_bits = bits & !(1u64 << 63);
+    let exponent_field = ((abs_bits >> 52) & 0x7ff) as i32;
+    if exponent_field == 0 {
+        let scaled = f64::from_bits(abs_bits) * 18_014_398_509_481_984.0;
+        let (mantissa, exponent) = split_f64(scaled);
+        return (mantissa.copysign(x), exponent - 54);
+    }
+    let exponent = exponent_field - 1023;
+    let mantissa_bits = sign | (abs_bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000;
+    (f64::from_bits(mantissa_bits), exponent)
+}
+
+/// Computes `value * radial * (max_abs * scaled_radius)^l` by tracking binary
+/// exponents, so neither an overflowing `r^l` nor an underflowing product
+/// destroys the result when the factors cancel.
+fn scale_radial_value(value: f64, radial: f64, max_abs: f64, scaled_radius: f64, l: usize) -> f64 {
+    if value == 0.0 || radial == 0.0 {
+        return 0.0;
+    }
+    let (mv, ev) = split_f64(value);
+    let (mg, eg) = split_f64(radial);
+    let (ma, ea) = split_f64(max_abs);
+    let (mr, er) = split_f64(scaled_radius);
+    let pair = ma * mr;
+    let mut mantissa = mv * mg;
+    for _ in 0..l {
+        mantissa *= pair;
+    }
+    let mut exponent = ev + eg + l as i32 * (ea + er);
+    let (normalized, extra) = split_f64(mantissa);
+    let mantissa = normalized;
+    exponent += extra;
+    if exponent > 1023 {
+        return mantissa.signum() * f64::INFINITY;
+    }
+    if exponent < -1074 {
+        return 0.0 * mantissa.signum();
+    }
+    if exponent >= -1022 {
+        mantissa * 2f64.powi(exponent)
+    } else {
+        (mantissa * 2f64.powi(exponent + 54)) * 2f64.powi(-54)
+    }
 }

@@ -325,6 +325,28 @@ fn zero_vector_is_rejected_and_origin_limit_is_defined() {
 }
 
 #[test]
+fn solid_harmonics_include_full_radius_power() {
+    let position: [f64; 3] = [0.7, -1.1, 0.4];
+    let radius =
+        (position[0] * position[0] + position[1] * position[1] + position[2] * position[2]).sqrt();
+    for l in 0..=MAX_HARMONIC_L {
+        let mut solid = vec![0.0; 2 * l + 1];
+        solid_harmonics_into(l, position, &mut solid).unwrap();
+        let harmonic = real_harmonics(l, position).unwrap();
+        let scale = radius.powi(l as i32);
+        for (mu, &value) in solid.iter().enumerate() {
+            let expected = scale * harmonic[mu];
+            assert_close(
+                value,
+                expected,
+                1e-13 * expected.abs().max(1.0),
+                &format!("solid harmonic l={l} mu={mu}"),
+            );
+        }
+    }
+}
+
+#[test]
 fn extreme_directions_normalize_without_overflow() {
     let huge = [f64::MAX; 3];
     let huge_values = real_harmonics(1, huge).unwrap();
@@ -378,6 +400,24 @@ fn extreme_directions_normalize_without_overflow() {
         radial_expected,
         1e-12 * radial_expected,
         "radial-harmonic cancellation",
+    );
+    let mut radial_xy = [0.0; 5];
+    radial_harmonic_into(2, [1.0e155, 1.0, 0.0], 1.0, &mut radial_xy).unwrap();
+    let radial_xy_expected = (15.0 / (4.0 * PI)).sqrt() * 1.0e155;
+    assert_close(
+        radial_xy[2],
+        radial_xy_expected,
+        1e-12 * radial_xy_expected,
+        "radial-harmonic xy overflow",
+    );
+    let mut radial_xy_tiny = [0.0; 5];
+    radial_harmonic_into(2, [1.0e155, 1.0, 0.0], 1.0e-310, &mut radial_xy_tiny).unwrap();
+    let radial_xy_tiny_expected = (15.0 / (4.0 * PI)).sqrt() * 1.0e-155;
+    assert_close(
+        radial_xy_tiny[2],
+        radial_xy_tiny_expected,
+        1e-12 * radial_xy_tiny_expected,
+        "radial-harmonic xy underflow",
     );
     let mut zero_radial = [f64::NAN; 5];
     radial_harmonic_into(2, [1.0e155, 0.0, 0.0], 0.0, &mut zero_radial).unwrap();

@@ -18,6 +18,15 @@ pub const DEFAULT_LEBEDEV_POINTS: usize = 590;
 pub const SUPPORTED_LEBEDEV_ORDERS: &[usize] = &[50, 110, 194, 302, 434, 590];
 
 /// Error returned when requesting an unsupported Lebedev rule size.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{LebedevError, LebedevRule};
+///
+/// let error = LebedevRule::new(7).unwrap_err();
+/// assert_eq!(error, LebedevError::UnsupportedOrder { n_points: 7 });
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LebedevError {
     /// The requested number of angular points is not supported.
@@ -87,6 +96,16 @@ impl LebedevRule {
     ///
     /// Returns [`LebedevError::UnsupportedOrder`] if `n_points` is not one of
     /// [`SUPPORTED_LEBEDEV_ORDERS`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::LebedevRule;
+    ///
+    /// let rule = LebedevRule::new(110).unwrap();
+    /// assert_eq!(rule.len(), 110);
+    /// assert_eq!(rule.algebraic_degree(), 17);
+    /// ```
     pub fn new(n_points: usize) -> Result<Self, LebedevError> {
         let spec = match n_points {
             50 => &LEBEDEV_50,
@@ -101,26 +120,75 @@ impl LebedevRule {
     }
 
     /// Number of angular points `N_leb`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::LebedevRule;
+    ///
+    /// let rule = LebedevRule::new(50).unwrap();
+    /// assert_eq!(rule.len(), 50);
+    /// ```
     pub fn len(&self) -> usize {
         self.points.len()
     }
 
     /// Always `false` for valid rules.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::LebedevRule;
+    ///
+    /// let rule = LebedevRule::new(50).unwrap();
+    /// assert!(!rule.is_empty());
+    /// ```
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
     }
 
     /// Exact polynomial / spherical-harmonic degree `L` of this rule.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::LebedevRule;
+    ///
+    /// let rule = LebedevRule::new(434).unwrap();
+    /// assert_eq!(rule.algebraic_degree(), 35);
+    /// ```
     pub fn algebraic_degree(&self) -> usize {
         self.algebraic_degree
     }
 
     /// Unit vectors `û_a` on `S^2`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::LebedevRule;
+    ///
+    /// let rule = LebedevRule::new(50).unwrap();
+    /// let point = rule.points()[0];
+    /// let norm = point[0] * point[0] + point[1] * point[1] + point[2] * point[2];
+    /// assert!((norm - 1.0).abs() < 1e-13);
+    /// ```
     pub fn points(&self) -> &[[f64; 3]] {
         &self.points
     }
 
     /// Angular weights `w_a` (summing to `4π`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::f64::consts::PI;
+    /// use tenro_atomdata::LebedevRule;
+    ///
+    /// let rule = LebedevRule::new(50).unwrap();
+    /// let sum: f64 = rule.weights().iter().sum();
+    /// assert!((sum - 4.0 * PI).abs() < 1e-13);
+    /// ```
     pub fn weights(&self) -> &[f64] {
         &self.weights
     }

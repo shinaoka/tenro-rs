@@ -13,6 +13,17 @@ use crate::radial_grid::RadialGrid;
 ///
 /// On the segment `[r_i, r_{i+1}]` the spline is
 /// `a_i + b_i t + c_i t^2 + d_i t^3` with `t = r - r_i`.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{CubicSpline, RadialGrid};
+///
+/// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+/// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+/// let spline = CubicSpline::new(&grid, &values).unwrap();
+/// assert!((spline.eval(0.5).unwrap() - 0.25).abs() < 1e-12);
+/// ```
 #[derive(Debug, Clone)]
 pub struct CubicSpline {
     grid: RadialGrid,
@@ -20,6 +31,16 @@ pub struct CubicSpline {
 }
 
 /// Error returned by [`CubicSpline`].
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{CubicSpline, RadialGrid, SplineError};
+///
+/// let grid = RadialGrid::linear(3, 0.0, 1.0).unwrap();
+/// let error = CubicSpline::new(&grid, &[0.0, 0.0, 0.0]).unwrap_err();
+/// assert_eq!(error, SplineError::TooFewPoints { len: 3 });
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum SplineError {
     /// A cubic spline needs at least four grid points.
@@ -204,31 +225,99 @@ impl CubicSpline {
     }
 
     /// The underlying grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert_eq!(spline.grid().len(), 5);
+    /// ```
     pub fn grid(&self) -> &RadialGrid {
         &self.grid
     }
 
     /// Number of grid points.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert_eq!(spline.len(), 5);
+    /// ```
     pub fn len(&self) -> usize {
         self.grid.len()
     }
 
     /// True if the spline has no points (never true for a valid spline).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert!(!spline.is_empty());
+    /// ```
     pub fn is_empty(&self) -> bool {
         self.coeffs.is_empty()
     }
 
     /// Nodal value at grid point `i`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert!((spline.value_at_node(2) - 0.25).abs() < 1e-12);
+    /// ```
     pub fn value_at_node(&self, i: usize) -> f64 {
         self.coeffs[i][0]
     }
 
     /// Coefficients `[a, b, c, d]` of segment `i`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// let coeffs = spline.coeffs(0);
+    /// assert!(coeffs[0].abs() < 1e-12);
+    /// assert!((coeffs[2] - 1.0).abs() < 1e-10);
+    /// ```
     pub fn coeffs(&self, i: usize) -> [f64; 4] {
         self.coeffs[i]
     }
 
     /// Value at offset `dx` from grid point `i` in segment `i`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert!((spline.value_local(0, 0.25) - 0.0625).abs() < 1e-12);
+    /// ```
     pub fn value_local(&self, i: usize, dx: f64) -> f64 {
         let c = self.coeffs[i];
         c[0] + dx * (c[1] + dx * (c[2] + dx * c[3]))
@@ -251,6 +340,17 @@ impl CubicSpline {
     /// # Errors
     ///
     /// Returns [`SplineError::OutOfRange`] if `x` lies outside the grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert!((spline.eval(0.5).unwrap() - 0.25).abs() < 1e-12);
+    /// ```
     pub fn eval(&self, x: f64) -> Result<f64, SplineError> {
         self.eval_deriv(x, 0)
     }
@@ -261,6 +361,17 @@ impl CubicSpline {
     ///
     /// Returns [`SplineError::InvalidDerivativeOrder`] if `order` is larger
     /// than 3, and [`SplineError::OutOfRange`] if `x` lies outside the grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert!((spline.eval_deriv(0.5, 1).unwrap() - 1.0).abs() < 1e-12);
+    /// ```
     pub fn eval_deriv(&self, x: f64, order: usize) -> Result<f64, SplineError> {
         if order > 3 {
             return Err(SplineError::InvalidDerivativeOrder { order });
@@ -286,6 +397,17 @@ impl CubicSpline {
     /// Returns [`SplineError::DivergentIntegral`] if `power < 0`, `r[0] == 0`
     /// and the first segment's weighted integrand does not have a finite
     /// integral at the origin.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// assert!((spline.integrate(0).unwrap() - 1.0 / 3.0).abs() < 1e-12);
+    /// ```
     pub fn integrate(&self, power: i32) -> Result<f64, SplineError> {
         let cumulative = self.integrate_cumulative(power)?;
         Ok(cumulative[self.len() - 1])
@@ -299,6 +421,19 @@ impl CubicSpline {
     /// Returns [`SplineError::DivergentIntegral`] if `power < 0`, `r[0] == 0`
     /// and the first segment's weighted integrand does not have a finite
     /// integral at the origin.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::{CubicSpline, RadialGrid};
+    ///
+    /// let grid = RadialGrid::linear(5, 0.0, 1.0).unwrap();
+    /// let values: Vec<f64> = grid.r().iter().map(|&r| r * r).collect();
+    /// let spline = CubicSpline::new(&grid, &values).unwrap();
+    /// let cumulative = spline.integrate_cumulative(0).unwrap();
+    /// assert_eq!(cumulative[0], 0.0);
+    /// assert!((cumulative[4] - 1.0 / 3.0).abs() < 1e-12);
+    /// ```
     pub fn integrate_cumulative(&self, power: i32) -> Result<Vec<f64>, SplineError> {
         let n = self.len();
         let r = self.grid.r();

@@ -20,6 +20,17 @@ use std::fmt;
 use crate::harmonics::{HarmonicKind, MAX_HARMONIC_L, component_order_unchecked};
 
 /// One nonzero entry of the real Gaunt tensor for a fixed `(l1, l2, L)`.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::GauntTable;
+///
+/// let table = GauntTable::new(1, 1).unwrap();
+/// let entry = table.entries(1, 1, 0).unwrap()[0];
+/// assert_eq!((entry.mu1, entry.mu2, entry.lambda), (0, 0, 0));
+/// assert!(entry.coeff > 0.0);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GauntEntry {
     /// Component index `0..2*l1+1` of the first harmonic.
@@ -33,6 +44,15 @@ pub struct GauntEntry {
 }
 
 /// Error returned by the sparse real Gaunt table.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{GauntError, GauntTable};
+///
+/// let error = GauntTable::new(9, 0).unwrap_err();
+/// assert!(matches!(error, GauntError::UnsupportedL { l: 9, max: 8 }));
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum GauntError {
     /// A requested angular momentum is above the supported maximum.
@@ -123,6 +143,15 @@ impl GauntTable {
     ///
     /// Returns [`GauntError::UnsupportedL`] if `l1_max` or `l2_max` exceeds
     /// [`MAX_HARMONIC_L`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::GauntTable;
+    ///
+    /// let table = GauntTable::new(2, 1).unwrap();
+    /// assert_eq!((table.l1_max(), table.l2_max()), (2, 1));
+    /// ```
     pub fn new(l1_max: usize, l2_max: usize) -> Result<Self, GauntError> {
         for l in [l1_max, l2_max] {
             if l > MAX_HARMONIC_L {
@@ -166,11 +195,29 @@ impl GauntTable {
     }
 
     /// Maximum `l1` covered by this table.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::GauntTable;
+    ///
+    /// let table = GauntTable::new(3, 2).unwrap();
+    /// assert_eq!(table.l1_max(), 3);
+    /// ```
     pub fn l1_max(&self) -> usize {
         self.l1_max
     }
 
     /// Maximum `l2` covered by this table.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::GauntTable;
+    ///
+    /// let table = GauntTable::new(3, 2).unwrap();
+    /// assert_eq!(table.l2_max(), 2);
+    /// ```
     pub fn l2_max(&self) -> usize {
         self.l2_max
     }
@@ -237,6 +284,16 @@ impl GauntTable {
     /// Returns [`GauntError::OutOfRange`] if `l1` or `l2` is outside the
     /// range built into the table, and [`GauntError::InvalidComponent`] if
     /// `mu1`, `mu2` or `lambda` is outside its shell.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenro_atomdata::GauntTable;
+    ///
+    /// let table = GauntTable::new(1, 1).unwrap();
+    /// let value = table.coefficient(1, 2, 1, 2, 0, 0).unwrap();
+    /// assert!((value - 1.0 / (4.0 * std::f64::consts::PI).sqrt()).abs() < 1e-14);
+    /// ```
     pub fn coefficient(
         &self,
         l1: usize,
@@ -359,7 +416,11 @@ fn compute_real_gaunt_block(
                     sum_im.abs() < 1e-12,
                     "real Gaunt imaginary residual {sum_im}"
                 );
-                if sum_re.abs() > 1e-15 {
+                // Values at rounding level (~1e-15) are cancellation noise of
+                // the Racah sum, not physical coefficients: the smallest true
+                // coefficient for l <= 8 is about 1.8e-5. The 1e-12 threshold
+                // drops the noise while retaining every true coefficient.
+                if sum_re.abs() > 1e-12 {
                     entries.push(GauntEntry {
                         mu1,
                         mu2,

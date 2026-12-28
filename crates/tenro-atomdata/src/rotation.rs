@@ -19,6 +19,16 @@ const ROTATION_QUADRATURE_POINTS: usize = 110;
 const ORTHOGONAL_TOLERANCE: f64 = 1e-10;
 
 /// Error returned while building rotation matrices of real harmonics.
+///
+/// # Examples
+///
+/// ```
+/// use tenro_atomdata::{RotationError, rotation_matrix};
+///
+/// let error = rotation_matrix(9, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+///     .unwrap_err();
+/// assert_eq!(error, RotationError::UnsupportedL { l: 9, max: 8 });
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum RotationError {
     /// Angular momentum is above [`MAX_HARMONIC_L`].
