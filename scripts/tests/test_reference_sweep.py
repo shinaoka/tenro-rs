@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -191,22 +193,23 @@ print("QE ok")
         path.chmod(0o755)
 
     def _run(self, only: str, timeout: float = 1.0) -> int:
-        return RUNNER.main(
-            [
-                "--workdir",
-                str(self.workdir),
-                "--sirius",
-                str(self.sirius),
-                "--qe",
-                str(self.qe),
-                "--cache",
-                str(self.cache),
-                "--timeout",
-                str(timeout),
-                "--only",
-                only,
-            ]
-        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            return RUNNER.main(
+                [
+                    "--workdir",
+                    str(self.workdir),
+                    "--sirius",
+                    str(self.sirius),
+                    "--qe",
+                    str(self.qe),
+                    "--cache",
+                    str(self.cache),
+                    "--timeout",
+                    str(timeout),
+                    "--only",
+                    only,
+                ]
+            )
 
     def test_sweep_table_records_started_failed_and_timeout(self) -> None:
         result = self._run("2a.8-si-nc-lda,t0.2-al-paw-pbe,t0.2-fe-paw-pbe")

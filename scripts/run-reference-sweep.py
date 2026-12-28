@@ -356,6 +356,7 @@ def run_program(command: list[str], cwd: Path, timeout: float) -> tuple[str, str
                 command,
                 cwd=cwd,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,
                 start_new_session=True,
@@ -569,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return run_sweep(args)
-    except (SweepError, Exception) as error:
+    except Exception as error:
         print(f"run-reference-sweep: {error}", file=sys.stderr)
         return 1
 
