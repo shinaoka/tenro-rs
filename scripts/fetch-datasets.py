@@ -24,7 +24,9 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import tomllib
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -335,6 +337,11 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_TIMEOUT = 60
+RETRY_DELAYS = (5, 15)
+
+
 def fetch_one(entry: dict, cache: Path) -> str:
     destination = cache / entry["filename"]
     expected = entry["sha256"]
@@ -350,14 +357,24 @@ def fetch_one(entry: dict, cache: Path) -> str:
     fd, temporary_name = tempfile.mkstemp(
         prefix=f".{entry['filename']}.", suffix=".tmp", dir=cache
     )
+    os.close(fd)
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(fd, "wb") as output:
-            request = urllib.request.Request(
-                entry["url"], headers={"User-Agent": "tenro-rs dataset fetcher"}
-            )
-            with urllib.request.urlopen(request, timeout=120) as response:
-                shutil.copyfileobj(response, output)
+        request = urllib.request.Request(
+            entry["url"], headers={"User-Agent": "tenro-rs dataset fetcher"}
+        )
+        for attempt in range(DOWNLOAD_ATTEMPTS):
+            try:
+                with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:
+                    with temporary.open("wb") as output:
+                        shutil.copyfileobj(response, output)
+                break
+            except (urllib.error.URLError, TimeoutError) as error:
+                if attempt == DOWNLOAD_ATTEMPTS - 1:
+                    raise DatasetError(
+                        f"{entry['id']}: download failed for {entry['url']}: {error}"
+                    ) from error
+                time.sleep(RETRY_DELAYS[attempt])
         actual = sha256_file(temporary)
         if actual != expected:
             raise DatasetError(

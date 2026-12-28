@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -256,6 +257,85 @@ datasets = ["si-paw-pbe"]
         self.assertEqual(result.returncode, 1)
         self.assertIn("fetch-datasets: si-nc-lda: cached", result.stderr)
         self.assertIn("has sha256", result.stderr)
+
+    def load_script_module(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("fetch_datasets", SCRIPT)
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_fetch_retries_timed_out_downloads(self) -> None:
+        import io
+        from unittest import mock
+
+        module = self.load_script_module()
+        payload = b"fixture dataset\n"
+        entry = {
+            "id": "si-nc-lda",
+            "filename": "Si.pw-mt_fhi.UPF",
+            "url": "https://example.invalid/Si.pw-mt_fhi.UPF",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        cache = self.root / "cache"
+        attempts: list[tuple[str, float]] = []
+        sleeps: list[float] = []
+
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+                return False
+
+        def fake_urlopen(request, timeout):
+            attempts.append((request.full_url, timeout))
+            if len(attempts) < 3:
+                raise urllib.error.URLError("timed out")
+            return FakeResponse(payload)
+
+        with (
+            mock.patch.object(module.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.object(module.time, "sleep", side_effect=sleeps.append),
+        ):
+            result = module.fetch_one(entry, cache)
+
+        self.assertEqual(result, "fetched")
+        self.assertEqual(attempts, [(entry["url"], 60)] * 3)
+        self.assertEqual(sleeps, [5, 15])
+        self.assertEqual((cache / entry["filename"]).read_bytes(), payload)
+        self.assertEqual(list(cache.glob("*.tmp")), [])
+
+    def test_fetch_failure_after_retries_names_url(self) -> None:
+        from unittest import mock
+
+        module = self.load_script_module()
+        entry = {
+            "id": "si-nc-lda",
+            "filename": "Si.pw-mt_fhi.UPF",
+            "url": "https://example.invalid/Si.pw-mt_fhi.UPF",
+            "sha256": "0" * 64,
+        }
+        cache = self.root / "cache"
+        sleeps: list[float] = []
+
+        with (
+            mock.patch.object(
+                module.urllib.request,
+                "urlopen",
+                side_effect=urllib.error.URLError("timed out"),
+            ),
+            mock.patch.object(module.time, "sleep", side_effect=sleeps.append),
+        ):
+            with self.assertRaises(module.DatasetError) as context:
+                module.fetch_one(entry, cache)
+
+        self.assertIn(entry["url"], str(context.exception))
+        self.assertEqual(sleeps, [5, 15])
+        self.assertEqual(list(cache.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
