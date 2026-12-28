@@ -111,6 +111,11 @@ pub trait BlockMetric<T> {
     /// tiles (large ones); then no rank ever holds the whole matrix.
     fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()>;
     /// [band, slot], on the device of the block.
+    /// Solves the projected problem in the layout of `h`; `z` stays in that layout.
+    fn solve(&self, h: &SubspaceBlock<T>, s: Option<&SubspaceBlock<T>>, z: &mut SubspaceBlock<T>, e: &mut RitzValues) -> Result<()>;
+    /// x = a Z for psi, H psi and S psi. Collective: a rank owns rows of `a` but only tiles of `z`.
+    /// Workspace is bounded; no rank gathers all of `z` in the distributed layout.
+    fn rotate(&self, a: &WaveBlock<T>, z: &SubspaceBlock<T>, x: &mut WaveBlock<T>) -> Result<()>;
     fn norms_sq(&self, a: &WaveBlock<T>, out: &mut Tensor<T>) -> Result<()>;
 }
 
