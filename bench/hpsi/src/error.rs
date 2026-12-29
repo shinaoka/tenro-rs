@@ -47,6 +47,20 @@ pub enum HpsiError {
         context: &'static str,
     },
 
+    /// Real Γ mode requires real symmetric `D`/`q` blocks.
+    #[error("real Γ mode requires a real symmetric {context}")]
+    RealGammaRequiresSymmetric {
+        /// Which block is not symmetric.
+        context: &'static str,
+    },
+
+    /// Full-sphere mode requires Hermitian `D`/`q` blocks.
+    #[error("full-sphere mode requires a Hermitian {context}")]
+    ProjectorRequiresHermitian {
+        /// Which block is not Hermitian.
+        context: &'static str,
+    },
+
     /// The full sphere is missing the partner `-G` of a retained `G`.
     #[error("sphere is missing the partner -G = {0:?}")]
     MissingPartner([i32; 3]),

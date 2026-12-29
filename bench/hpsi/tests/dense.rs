@@ -22,6 +22,75 @@ fn max_norm(values: &[Complex<f64>]) -> f64 {
     values.iter().map(|v| v.norm()).fold(0.0, f64::max)
 }
 
+fn assert_positive_definite(matrix: &[Complex<f64>], dim: usize) {
+    let mut lower = vec![Complex::new(0.0, 0.0); dim * dim];
+    for col in 0..dim {
+        for row in col..dim {
+            let mut sum = matrix[row + dim * col];
+            for k in 0..col {
+                sum -= lower[row + dim * k] * lower[col + dim * k].conj();
+            }
+            if row == col {
+                assert!(
+                    sum.re > 0.0 && sum.im.abs() < 1e-11,
+                    "S not positive definite at pivot {col}: {sum:?}"
+                );
+                lower[row + dim * col] = Complex::new(sum.re.sqrt(), 0.0);
+            } else {
+                lower[row + dim * col] = sum / lower[col + dim * col].re;
+            }
+        }
+    }
+}
+
+fn check_real_gamma_reuse<T: Precision>(tol: f64) {
+    let geometry = Geometry::new(
+        [9, 11, 13],
+        2.2,
+        SphereMode::RealGamma,
+        1,
+        2,
+        [0.0, 0.0, 0.0],
+    )
+    .unwrap();
+    let potential = Potential::<T>::synthetic(&geometry, 109);
+    let projectors = Projectors::<T>::synthetic(&geometry, 2, 2, 1, 113).unwrap();
+    let psi = WaveBlock::<T>::synthetic(&geometry, 127);
+    let mut plan = HpsiPlan::new(geometry.clone(), potential.clone(), projectors.clone()).unwrap();
+    let mut h = WaveBlock::zeros(&geometry);
+    let mut s = WaveBlock::zeros(&geometry);
+    plan.apply_hs(&psi, &mut h, Some(&mut s)).unwrap();
+    let h_first = h.data().to_vec();
+    let s_first = s.data().to_vec();
+    let g0 = geometry.g0_stored().unwrap();
+    let n_g = geometry.stored_n_g();
+    for band in 0..geometry.n_band() {
+        assert_eq!(h.data()[g0 + n_g * band].im, T::zero());
+        assert_eq!(s.data()[g0 + n_g * band].im, T::zero());
+    }
+    plan.apply_hs(&psi, &mut h, Some(&mut s)).unwrap();
+    assert_eq!(h.data(), h_first.as_slice());
+    assert_eq!(s.data(), s_first.as_slice());
+
+    let mut h_of_h = WaveBlock::zeros(&geometry);
+    let mut s_of_h = WaveBlock::zeros(&geometry);
+    plan.apply_hs(&h, &mut h_of_h, Some(&mut s_of_h)).unwrap();
+    let (h_ref, s_ref) = dense_apply_f64(&geometry, &potential, &projectors, &h).unwrap();
+    let scale = max_norm(&h_ref).max(max_norm(&s_ref)).max(1.0);
+    let h_err = max_abs_diff(&to_f64(h_of_h.data()), &h_ref);
+    let s_err = max_abs_diff(&to_f64(s_of_h.data()), &s_ref);
+    assert!(
+        h_err / scale < tol,
+        "H(H psi) relative error {:.3e}",
+        h_err / scale
+    );
+    assert!(
+        s_err / scale < tol,
+        "S(H psi) relative error {:.3e}",
+        s_err / scale
+    );
+}
+
 fn run_plan<T: Precision>(
     geometry: &Geometry,
     potential: &Potential<T>,
@@ -184,12 +253,12 @@ fn single_precision_matches_dense() {
     let h_err = max_abs_diff(&to_f64(&h), &h_ref);
     let s_err = max_abs_diff(&to_f64(&s), &s_ref);
     assert!(
-        h_err / scale < 1e-4,
+        h_err / scale < 5e-6,
         "f32 H relative error {:.3e}",
         h_err / scale
     );
     assert!(
-        s_err / scale < 1e-4,
+        s_err / scale < 5e-6,
         "f32 S relative error {:.3e}",
         s_err / scale
     );
@@ -208,12 +277,12 @@ fn real_gamma_single_precision_matches_dense() {
     let h_err = max_abs_diff(&to_f64(&h), &h_ref);
     let s_err = max_abs_diff(&to_f64(&s), &s_ref);
     assert!(
-        h_err / scale < 1e-4,
+        h_err / scale < 5e-6,
         "f32 real Γ H relative error {:.3e}",
         h_err / scale
     );
     assert!(
-        s_err / scale < 1e-4,
+        s_err / scale < 5e-6,
         "f32 real Γ S relative error {:.3e}",
         s_err / scale
     );
@@ -255,7 +324,7 @@ fn local_part_alone_matches_dense() {
 }
 
 #[test]
-fn dense_h_is_hermitian_and_s_positive_diagonal() {
+fn dense_h_is_hermitian_and_s_positive_definite() {
     let geometry = Geometry::new([8, 8, 8], 1.7, SphereMode::Full, 2, 2, [0.0, 0.1, 0.0]).unwrap();
     let potential = Potential::<f64>::synthetic(&geometry, 83);
     let projectors = Projectors::<f64>::synthetic(&geometry, 2, 2, 2, 89).unwrap();
@@ -274,8 +343,18 @@ fn dense_h_is_hermitian_and_s_positive_diagonal() {
                 "S not Hermitian at ({row},{col}): {s_diff:.3e}"
             );
         }
-        assert!(s[row + dim * row].re > 0.0, "S diagonal not positive");
     }
+    assert_positive_definite(&s, dim);
+}
+
+#[test]
+fn real_gamma_reuses_buffers_and_accepts_h_psi_f64() {
+    check_real_gamma_reuse::<f64>(1e-11);
+}
+
+#[test]
+fn real_gamma_reuses_buffers_and_accepts_h_psi_f32() {
+    check_real_gamma_reuse::<f32>(5e-6);
 }
 
 #[test]
@@ -292,6 +371,15 @@ fn validation_rejects_invalid_modes_and_sizes() {
     let err =
         Projectors::<f64>::synthetic(&geometry, 1, 1, 0, 1).expect_err("zero chunk size must fail");
     assert!(matches!(err, HpsiError::InvalidChunkSize(0)));
+
+    let real_geometry =
+        Geometry::new([9, 11, 13], 2.2, SphereMode::RealGamma, 1, 1, [0.0; 3]).unwrap();
+    let mut psi = WaveBlock::<f64>::synthetic(&real_geometry, 131);
+    let g0 = real_geometry.g0_stored().unwrap();
+    psi.data_mut()[g0].im = 1.0;
+    let err = psi.validate_input_for(&real_geometry).unwrap_err();
+    assert!(matches!(err, HpsiError::RealGammaRequiresReal { .. }));
+    assert!(psi.validate_for(&real_geometry).is_ok());
 }
 
 #[test]

@@ -79,7 +79,7 @@ impl<T: Precision> HpsiPlan<T> {
         h: &mut WaveBlock<T>,
         mut s: Option<&mut WaveBlock<T>>,
     ) -> Result<(), HpsiError> {
-        psi.validate_for(&self.geometry)?;
+        psi.validate_input_for(&self.geometry)?;
         h.validate_for(&self.geometry)?;
         if let Some(s_block) = s.as_deref_mut() {
             s_block.validate_for(&self.geometry)?;
@@ -202,9 +202,14 @@ impl<T: Precision> HpsiPlan<T> {
                     }
                 }
                 SphereMode::RealGamma => {
+                    let g0 = geometry.g0_stored();
                     for g in 0..n_g {
                         let index = g + n_g * band;
-                        h_data[index] = h_data[index] + box_buf[geometry.box_index(g)];
+                        let mut value = box_buf[geometry.box_index(g)];
+                        if Some(g) == g0 {
+                            value.im = T::zero();
+                        }
+                        h_data[index] = h_data[index] + value;
                     }
                 }
             }

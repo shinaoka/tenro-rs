@@ -83,6 +83,9 @@ impl<T: Precision> WaveBlock<T> {
     }
 
     /// Validate dimensions and length against `geometry`.
+    ///
+    /// This is the output check: the buffers may be reused from a previous
+    /// application and carry rounding-level imaginary parts at `G = 0`.
     pub fn validate_for(&self, geometry: &Geometry) -> Result<(), HpsiError> {
         if self.n_g != geometry.stored_n_g() {
             return Err(HpsiError::WavefunctionMismatch {
@@ -113,6 +116,14 @@ impl<T: Precision> WaveBlock<T> {
                 actual: self.data.len(),
             });
         }
+        Ok(())
+    }
+
+    /// Validate a wavefunction used as input to `H` and `S`.
+    ///
+    /// In real Γ mode the `G = 0` coefficient must be exactly real.
+    pub fn validate_input_for(&self, geometry: &Geometry) -> Result<(), HpsiError> {
+        self.validate_for(geometry)?;
         if geometry.mode() == SphereMode::RealGamma {
             let g0 = geometry
                 .g0_stored()
