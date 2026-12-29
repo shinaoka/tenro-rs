@@ -300,17 +300,6 @@ fn prepare_case(cfg: &CliArgs, comm: &dyn Comm) -> Result<PreparedCase, FftBench
         WavefunctionMode::RealGamma => full.real_gamma_half()?,
     };
 
-    let cpus_allowed = proc_status_field("Cpus_allowed_list:").unwrap_or_else(|| "unknown".into());
-    let os_threads = proc_status_field("Threads:").unwrap_or_else(|| "unknown".into());
-    println!(
-        "rank={}/{} cpus_allowed={} threads={} os_threads={}",
-        comm.rank(),
-        comm.size(),
-        cpus_allowed,
-        cfg.n_threads,
-        os_threads,
-    );
-
     if comm.rank() == 0 {
         let [n0, n1, n2] = full.box_dims();
         println!(
@@ -371,6 +360,19 @@ fn prepare_case(cfg: &CliArgs, comm: &dyn Comm) -> Result<PreparedCase, FftBench
     })
 }
 
+fn print_affinity_header(comm: &dyn Comm, n_threads: usize) {
+    let cpus_allowed = proc_status_field("Cpus_allowed_list:").unwrap_or_else(|| "unknown".into());
+    let os_threads = proc_status_field("Threads:").unwrap_or_else(|| "unknown".into());
+    println!(
+        "rank={}/{} cpus_allowed={} threads={} os_threads={}",
+        comm.rank(),
+        comm.size(),
+        cpus_allowed,
+        n_threads,
+        os_threads,
+    );
+}
+
 fn print_timing_header(comm: &dyn Comm) {
     if comm.rank() == 0 {
         println!();
@@ -415,11 +417,12 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
         v_real,
     } = prepare_case(cfg, comm)?;
     if cfg.line_counts_only {
+        print_affinity_header(comm, cfg.n_threads);
         return Ok(());
     }
-    print_timing_header(comm);
     match cfg.variant {
         VariantKind::A => {
+            let mut header_printed = false;
             for &mode in &cfg.skip_modes {
                 let plan_cfg = VariantAConfig {
                     skip_mode: mode,
@@ -431,6 +434,11 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
                 };
                 let mut plan =
                     VariantAPlan::new(stored.clone(), layout.clone(), &v_real, plan_cfg)?;
+                if !header_printed {
+                    print_affinity_header(comm, cfg.n_threads);
+                    print_timing_header(comm);
+                    header_printed = true;
+                }
                 let report = plan.benchmark(comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
                 print_report_row(comm, mode.as_str(), &report);
             }
@@ -449,6 +457,8 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
                 mode: cfg.mode,
             };
             let mut plan = VariantCPlan::new(stored.clone(), layout.clone(), &v_real, plan_cfg)?;
+            print_affinity_header(comm, cfg.n_threads);
+            print_timing_header(comm);
             let report = plan.benchmark(comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
             print_report_row(comm, cfg.skip_modes[0].as_str(), &report);
         }
@@ -472,9 +482,9 @@ fn run_variant_b_cli<C: mpi::traits::Communicator>(
         v_real,
     } = prepare_case(cfg, &comm)?;
     if cfg.line_counts_only {
+        print_affinity_header(&comm, cfg.n_threads);
         return Ok(());
     }
-    print_timing_header(&comm);
     let plan_cfg = VariantBConfig {
         threading: cfg.threading,
         n_threads: cfg.n_threads,
@@ -483,6 +493,8 @@ fn run_variant_b_cli<C: mpi::traits::Communicator>(
         mode: cfg.mode,
     };
     let mut plan = VariantBPlan::new(world, stored, layout, &v_real, plan_cfg)?;
+    print_affinity_header(&comm, cfg.n_threads);
+    print_timing_header(&comm);
     let report = plan.benchmark(&comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
     print_report_row(&comm, cfg.skip_modes[0].as_str(), &report);
     Ok(())

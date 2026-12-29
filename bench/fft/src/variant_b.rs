@@ -347,6 +347,7 @@ struct OverBandsLocalSlot<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalOp {
+    Touch,
     InverseG,
     MiddleR,
     ForwardG,
@@ -489,7 +490,7 @@ impl VariantBPlan {
         let full_batch_size = config.batch_size.min(n_lanes_total);
         let mut over_band_pencils: Option<(Arc<Pencil<3, 1>>, Arc<Pencil<3, 1>>)> = None;
 
-        let batches = if effective_threading == ThreadingMode::InsideFft {
+        let mut batches = if effective_threading == ThreadingMode::InsideFft {
             let topology = MpiTopology::<1>::new(world, [nranks])
                 .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
             let mut engine =
@@ -530,7 +531,7 @@ impl VariantBPlan {
                 .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
             let active_workers = config.n_threads.min(n_lanes_total.max(1));
             let pool = if active_workers > 1 {
-                Some(OverBandsPool::build(active_workers)?)
+                Some(agree_result(world, OverBandsPool::build(active_workers))?)
             } else {
                 None
             };
@@ -561,7 +562,7 @@ impl VariantBPlan {
                     local_lane_start += n_lanes;
                 }
                 groups.push(group_start..batches.len());
-                engines.push(build_cpu_engine(1, config.backend)?);
+                engines.push(agree_result(world, build_cpu_engine(1, config.backend))?);
                 executors.push(FftExecutor::default());
                 lane_start = worker_lane_end;
             }
@@ -609,6 +610,11 @@ impl VariantBPlan {
                     v_local[local_idx] = v_real[global_idx];
                 }
             }
+        }
+
+        if let PlanBatches::OverBands { batches, state } = &mut batches {
+            // First-touch worker storage on the threads that use it.
+            run_over_bands_local(LocalOp::Touch, state, batches, &[], 0)?;
         }
 
         Ok(Self {
@@ -676,6 +682,10 @@ fn execute_local_op(
     for batch in batches.iter_mut() {
         let n_lanes = batch.n_lanes;
         match op {
+            LocalOp::Touch => {
+                batch.g.fill(Complex64::new(0.0, 0.0));
+                batch.r.fill(Complex64::new(0.0, 0.0));
+            }
             LocalOp::InverseG => {
                 transform_lanes(batch.g, g_dims, n_lanes, 2, false, executor, engine)?;
             }

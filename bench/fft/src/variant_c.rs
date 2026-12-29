@@ -121,7 +121,6 @@ struct OverBandsWorker {
     executor: FftExecutor,
     batches: Vec<OverBandsBatch>,
     band_start: usize,
-    out_buf: Vec<Complex64>,
     line_counts: [[usize; 3]; 2],
     last_error: Option<FftBenchError>,
 }
@@ -352,7 +351,7 @@ impl VariantCPlan {
             }
         }
 
-        let (engine, executor, batches, stick_buf, box_buf, send_buf, recv_buf, over_bands) =
+        let (engine, executor, batches, stick_buf, box_buf, send_buf, recv_buf, mut over_bands) =
             if effective_threading == ThreadingMode::InsideFft {
                 let mut batches = Vec::new();
                 let mut lane_start = 0usize;
@@ -391,7 +390,6 @@ impl VariantCPlan {
                 };
                 let base_lanes = n_lanes_total / active_workers;
                 let rem_lanes = n_lanes_total % active_workers;
-                let n_g_local = g_layout.n_g_local();
                 let mut workers = Vec::with_capacity(active_workers);
                 let mut all_batch_meta = Vec::new();
                 let mut lane_start = 0usize;
@@ -434,7 +432,7 @@ impl VariantCPlan {
                         });
                         local_lane_start += n_lanes;
                     }
-                    let (band_start, band_count) =
+                    let (band_start, _) =
                         band_span(config.mode, worker_lane_start, worker_lanes, n_bands);
                     let worker_engine = build_cpu_engine(1, config.backend)?;
                     workers.push(OverBandsWorker {
@@ -442,7 +440,6 @@ impl VariantCPlan {
                         executor: FftExecutor::default(),
                         batches: worker_batches,
                         band_start,
-                        out_buf: bytemuck::allocation::zeroed_vec(band_count * n_g_local),
                         line_counts: [[0; 3]; 2],
                         last_error: None,
                     });
@@ -467,6 +464,23 @@ impl VariantCPlan {
                     }),
                 )
             };
+
+        // First-touch per-worker work arrays on the threads that use them.
+        if let Some(OverBandsState {
+            pool,
+            workers,
+            shares,
+            ..
+        }) = &mut over_bands
+        {
+            run_c_workers(pool, workers, shares, |worker| {
+                for batch in &mut worker.batches {
+                    batch.stick_buf.fill(Complex64::new(0.0, 0.0));
+                    batch.box_buf.fill(Complex64::new(0.0, 0.0));
+                }
+                Ok(())
+            })?;
+        }
 
         Ok(Self {
             map,
@@ -992,17 +1006,51 @@ impl VariantCPlan {
         transpose_backward += t_bwd.elapsed();
 
         let t_local3 = Instant::now();
-        run_c_workers(
-            &mut state.pool,
-            &mut state.workers,
-            &state.shares,
-            |worker| over_bands_phase3(&ctx, worker),
-        )?;
-        let out_slice = out.as_mut_slice();
-        for worker in &state.workers {
-            let start = worker.band_start * n_g_local;
-            let end = start + worker.out_buf.len();
-            out_slice[start..end].copy_from_slice(&worker.out_buf);
+        {
+            let OverBandsState {
+                pool,
+                workers,
+                shares,
+                ..
+            } = state;
+            let mut rest = out.as_mut_slice();
+            let mut slots = Vec::with_capacity(workers.len());
+            for worker in workers.iter_mut() {
+                let out_len = worker
+                    .batches
+                    .iter()
+                    .map(|batch| batch.band_count)
+                    .sum::<usize>()
+                    * n_g_local;
+                let (head, tail) = rest.split_at_mut(out_len);
+                rest = tail;
+                slots.push(OverBandsOutputSlot { worker, out: head });
+            }
+            if let Some(pool) = pool
+                && slots.len() > 1
+            {
+                let shares = &shares[..slots.len()];
+                pool.with_exec(slots.len(), |exec| {
+                    exec.fork_sized_slots(shares, &mut slots, |_, slot, _| match over_bands_phase3(
+                        &ctx,
+                        slot.worker,
+                        slot.out,
+                    ) {
+                        Ok(()) => slot.worker.last_error = None,
+                        Err(err) => slot.worker.last_error = Some(err),
+                    })
+                    .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
+                })??;
+                for slot in &mut slots {
+                    if let Some(err) = slot.worker.last_error.take() {
+                        return Err(err);
+                    }
+                }
+            } else {
+                for slot in &mut slots {
+                    over_bands_phase3(&ctx, slot.worker, slot.out)?;
+                }
+            }
         }
         local_fft += t_local3.elapsed();
 
@@ -1112,6 +1160,11 @@ struct OverBandsCtx<'a> {
     fft1: &'a FftOptions,
     ifft2: &'a FftOptions,
     fft2: &'a FftOptions,
+}
+
+struct OverBandsOutputSlot<'a> {
+    worker: &'a mut OverBandsWorker,
+    out: &'a mut [Complex64],
 }
 
 fn run_c_workers<F>(
@@ -1248,6 +1301,7 @@ fn over_bands_phase2(
 fn over_bands_phase3(
     ctx: &OverBandsCtx<'_>,
     worker: &mut OverBandsWorker,
+    out: &mut [Complex64],
 ) -> Result<(), FftBenchError> {
     let worker_band_start = worker.band_start;
     for batch in &mut worker.batches {
@@ -1277,7 +1331,7 @@ fn over_bands_phase3(
             ctx.local_minus_stick,
             ctx.local_minus_i0,
             &batch.stick_buf[..stick_len],
-            &mut worker.out_buf[out_start..out_end],
+            &mut out[out_start..out_end],
         )?;
     }
     Ok(())

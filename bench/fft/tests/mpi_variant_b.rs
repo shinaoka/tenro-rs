@@ -217,24 +217,42 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
         }
     }
 
-    // Auto resolves from lanes >= threads across all ranks.
-    for (n_bands, lanes, n_threads, expected) in [
-        (3usize, 3usize, 2usize, ThreadingMode::OverBands),
-        (1usize, 1usize, 2usize, ThreadingMode::InsideFft),
+    // Auto resolves from lanes >= threads across all ranks, in both modes.
+    for (mode, sphere, cases) in [
+        (
+            WavefunctionMode::Full,
+            &full,
+            &[
+                (3usize, 3usize, 2usize, ThreadingMode::OverBands),
+                (2usize, 2usize, 2usize, ThreadingMode::OverBands),
+                (1usize, 1usize, 2usize, ThreadingMode::InsideFft),
+            ][..],
+        ),
+        (
+            WavefunctionMode::RealGamma,
+            &half,
+            &[
+                (4usize, 2usize, 2usize, ThreadingMode::OverBands),
+                (3usize, 2usize, 2usize, ThreadingMode::OverBands),
+                (3usize, 2usize, 3usize, ThreadingMode::InsideFft),
+            ][..],
+        ),
     ] {
-        let layout = GDistributedLayout::new(&full, n_bands, nranks, rank).unwrap();
-        let cfg = VariantBConfig {
-            threading: ThreadingMode::Auto,
-            n_threads,
-            batch_size: usize::MAX,
-            backend: FftBackendKind::RustFft,
-            mode: WavefunctionMode::Full,
-        };
-        let plan = VariantBPlan::new(&world, full.clone(), layout, &v_real, cfg).unwrap();
-        assert_eq!(
-            plan.effective_threading(),
-            expected,
-            "auto n_bands={n_bands} lanes={lanes} threads={n_threads}"
-        );
+        for &(n_bands, lanes, n_threads, expected) in cases {
+            let layout = GDistributedLayout::new(sphere, n_bands, nranks, rank).unwrap();
+            let cfg = VariantBConfig {
+                threading: ThreadingMode::Auto,
+                n_threads,
+                batch_size: usize::MAX,
+                backend: FftBackendKind::RustFft,
+                mode,
+            };
+            let plan = VariantBPlan::new(&world, sphere.clone(), layout, &v_real, cfg).unwrap();
+            assert_eq!(
+                plan.effective_threading(),
+                expected,
+                "auto mode={mode:?} n_bands={n_bands} lanes={lanes} threads={n_threads}"
+            );
+        }
     }
 }

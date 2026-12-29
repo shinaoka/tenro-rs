@@ -436,48 +436,74 @@ fn variant_c_over_bands_agrees_with_inside_fft_and_auto_resolves() {
         }
     }
 
-    // Simulated multi-rank over-bands agrees with inside-fft.
-    let nranks = 2;
+    // Simulated multi-rank over-bands agrees with inside-fft, in both modes.
     let n_bands = 3;
-    let comms = SimulatedComm::group(nranks).unwrap();
-    let results: Vec<(GDistributedLayout, Vec<Complex64>, Vec<Complex64>)> =
-        std::thread::scope(|s| {
-            let handles: Vec<_> = comms
-                .into_iter()
-                .map(|comm| {
-                    let full = full.clone();
-                    let v_real = &v_real;
-                    s.spawn(move || {
-                        let rank = comm.rank();
-                        let layout = GDistributedLayout::new(&full, n_bands, nranks, rank).unwrap();
-                        let psi = WaveBlockG::synthetic(&full, &layout, 613);
-                        let mut out = WaveBlockG::zeros(&layout);
-                        let mut outputs = Vec::new();
-                        for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
-                            let cfg = VariantCConfig {
-                                threading,
-                                n_threads: 2,
-                                batch_size: 2,
-                                backend: FftBackendKind::RustFft,
-                                mode: WavefunctionMode::Full,
-                            };
-                            let mut plan =
-                                VariantCPlan::new(full.clone(), layout.clone(), v_real, cfg)
+    for (sphere, mode) in [
+        (full.clone(), WavefunctionMode::Full),
+        (half.clone(), WavefunctionMode::RealGamma),
+    ] {
+        for nranks in [2usize, 3] {
+            let comms = SimulatedComm::group(nranks).unwrap();
+            let results: Vec<(GDistributedLayout, Vec<Complex64>, Vec<Complex64>)> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = comms
+                        .into_iter()
+                        .map(|comm| {
+                            let sphere = sphere.clone();
+                            let v_real = &v_real;
+                            s.spawn(move || {
+                                let rank = comm.rank();
+                                let layout =
+                                    GDistributedLayout::new(&sphere, n_bands, nranks, rank)
+                                        .unwrap();
+                                let psi = match mode {
+                                    WavefunctionMode::Full => {
+                                        WaveBlockG::synthetic(&sphere, &layout, 613)
+                                    }
+                                    WavefunctionMode::RealGamma => {
+                                        WaveBlockG::synthetic_real_gamma(&sphere, &layout, 613)
+                                    }
+                                };
+                                let mut out = WaveBlockG::zeros(&layout);
+                                let mut outputs = Vec::new();
+                                for threading in
+                                    [ThreadingMode::OverBands, ThreadingMode::InsideFft]
+                                {
+                                    let cfg = VariantCConfig {
+                                        threading,
+                                        n_threads: 2,
+                                        batch_size: 2,
+                                        backend: FftBackendKind::RustFft,
+                                        mode,
+                                    };
+                                    let mut plan = VariantCPlan::new(
+                                        sphere.clone(),
+                                        layout.clone(),
+                                        v_real,
+                                        cfg,
+                                    )
                                     .unwrap();
-                            plan.apply_timed(&comm, &psi, &mut out).unwrap();
-                            outputs.push(out.as_slice().to_vec());
-                        }
-                        let inside = outputs.pop().unwrap();
-                        let over = outputs.pop().unwrap();
-                        (layout, over, inside)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-    for (layout, over, inside) in &results {
-        let a = WaveBlockG::from_vec(layout, over.clone()).unwrap();
-        let b = WaveBlockG::from_vec(layout, inside.clone()).unwrap();
-        assert_outputs_close(layout, &a, &b, "simulated multi-rank variant c");
+                                    plan.apply_timed(&comm, &psi, &mut out).unwrap();
+                                    outputs.push(out.as_slice().to_vec());
+                                }
+                                let inside = outputs.pop().unwrap();
+                                let over = outputs.pop().unwrap();
+                                (layout, over, inside)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+            for (layout, over, inside) in &results {
+                let a = WaveBlockG::from_vec(layout, over.clone()).unwrap();
+                let b = WaveBlockG::from_vec(layout, inside.clone()).unwrap();
+                assert_outputs_close(
+                    layout,
+                    &a,
+                    &b,
+                    &format!("simulated multi-rank variant c mode={mode:?} nranks={nranks}"),
+                );
+            }
+        }
     }
 }

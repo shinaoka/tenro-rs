@@ -244,13 +244,36 @@ fn cli_accepts_threading_for_b_and_c_and_prints_affinity_header() {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let rank_line = stdout
+            .lines()
+            .find(|line| line.starts_with("rank="))
+            .unwrap_or_else(|| {
+                panic!("missing rank/affinity line for --threading {requested}:\n{stdout}")
+            });
+        let field = |key: &str| {
+            rank_line
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix(key)?.strip_prefix('='))
+        };
         assert!(
-            stdout.contains("cpus_allowed="),
-            "missing affinity header for --threading {requested}:\n{stdout}"
+            field("cpus_allowed").is_some_and(|value| !value.is_empty()),
+            "missing CPU affinity on rank line for --threading {requested}: {rank_line}"
         );
+        assert_eq!(
+            field("threads"),
+            Some("2"),
+            "wrong requested thread count on rank line for --threading {requested}: {rank_line}"
+        );
+        let os_threads: usize = field("os_threads")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing or non-numeric OS thread count on rank line for --threading {requested}: {rank_line}"
+                )
+            });
         assert!(
-            stdout.contains("threads=2"),
-            "missing thread count in header for --threading {requested}:\n{stdout}"
+            os_threads > 2,
+            "OS thread count {os_threads} does not reflect --threads 2 on rank line for --threading {requested}: {rank_line}"
         );
         assert!(
             stdout
@@ -262,24 +285,27 @@ fn cli_accepts_threading_for_b_and_c_and_prints_affinity_header() {
 
     // Variant b accepts --threading at the CLI; without the MPI feature it
     // still reports that it needs the feature instead of rejecting the flag.
-    let b = Command::new(bin)
-        .args([
-            "--variant",
-            "b",
-            "--threading",
-            "inside-fft",
-            "--box",
-            "8",
-            "--bands",
-            "2",
-            "--line-counts-only",
-        ])
-        .output()
-        .expect("run bench-fft variant b with threading");
-    assert!(!b.status.success());
-    let stderr = String::from_utf8_lossy(&b.stderr);
-    assert!(
-        stderr.contains("variant b requires building with --features mpi"),
-        "unexpected stderr:\n{stderr}"
-    );
+    #[cfg(not(feature = "mpi"))]
+    {
+        let b = Command::new(bin)
+            .args([
+                "--variant",
+                "b",
+                "--threading",
+                "inside-fft",
+                "--box",
+                "8",
+                "--bands",
+                "2",
+                "--line-counts-only",
+            ])
+            .output()
+            .expect("run bench-fft variant b with threading");
+        assert!(!b.status.success());
+        let stderr = String::from_utf8_lossy(&b.stderr);
+        assert!(
+            stderr.contains("variant b requires building with --features mpi"),
+            "unexpected stderr:\n{stderr}"
+        );
+    }
 }
