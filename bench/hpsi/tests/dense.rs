@@ -65,12 +65,12 @@ fn check_real_gamma_reuse<T: Precision>(tol: f64) {
     let g0 = geometry.g0_stored().unwrap();
     let n_g = geometry.stored_n_g();
     for band in 0..geometry.n_band() {
-        assert_eq!(h.data()[g0 + n_g * band].im, T::zero());
-        assert_eq!(s.data()[g0 + n_g * band].im, T::zero());
+        assert!(h.data()[g0 + n_g * band].im == T::zero());
+        assert!(s.data()[g0 + n_g * band].im == T::zero());
     }
     plan.apply_hs(&psi, &mut h, Some(&mut s)).unwrap();
-    assert_eq!(h.data(), h_first.as_slice());
-    assert_eq!(s.data(), s_first.as_slice());
+    assert!(h.data() == h_first.as_slice());
+    assert!(s.data() == s_first.as_slice());
 
     let mut h_of_h = WaveBlock::zeros(&geometry);
     let mut s_of_h = WaveBlock::zeros(&geometry);
@@ -380,6 +380,16 @@ fn validation_rejects_invalid_modes_and_sizes() {
     let err = psi.validate_input_for(&real_geometry).unwrap_err();
     assert!(matches!(err, HpsiError::RealGammaRequiresReal { .. }));
     assert!(psi.validate_for(&real_geometry).is_ok());
+
+    let mut projectors = Projectors::<f64>::synthetic(&geometry, 1, 2, 1, 137).unwrap();
+    projectors.chunks[0].d[0][1] = Complex::new(1.0, 1.0);
+    let err = projectors.validate(&geometry).unwrap_err();
+    assert!(matches!(err, HpsiError::ProjectorRequiresHermitian { .. }));
+
+    let mut real_projectors = Projectors::<f64>::synthetic(&real_geometry, 1, 2, 1, 139).unwrap();
+    real_projectors.chunks[0].d[0][1] += Complex::new(1.0, 0.0);
+    let err = real_projectors.validate(&real_geometry).unwrap_err();
+    assert!(matches!(err, HpsiError::RealGammaRequiresSymmetric { .. }));
 }
 
 #[test]
