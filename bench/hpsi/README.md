@@ -55,14 +55,18 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   double precision only (single precision is covered only by the step 0.11
   `HpsiPlan`) and covers scalar spinors in full and real Γ modes; spinor length
   2 stays covered by the step 0.11 dense tests. `TimedConfig::n_threads` sets
-  the per-rank thread count for the FFT variant only. All projector
-  contractions (`B† Ψ`, the per-atom `D P`/`q P` blocks, and the
-  back-projections `B D P`/`B q P`), the rank sum and the small elementwise
-  loops (kinetic diagonal, scatter/gather, `G = 0` correction) stay on a serial
-  `tenferro` engine. A second pinned thread pool for the GEMMs shares CPUs with
-  the FFT variant's persistent team and stalls both (the `small` and `slab`
-  cases were 5–9x slower with 2–4 threads), so it is not built; back-projection
-  therefore does not speed up with `--threads`.
+  the per-rank thread count for the FFT variant and the back-projection
+  contractions (`B D P`/`B q P`), which run on the one `tenferro` engine that
+  owns the FFT variant's reserved team. The projection contractions (`B† Ψ` and
+  the per-atom `D P`/`q P` blocks), the rank sum and the small elementwise loops
+  (kinetic diagonal, scatter/gather, `G = 0` correction) stay on a serial
+  engine. A second pinned thread pool for the GEMMs shared CPUs with the FFT
+  team and stalled both (the `small` and `slab` cases were 5–9x slower with
+  2–4 threads), so there is only one team. The projection stays serial because
+  running it on the shared team alternates contraction partition shapes and
+  reallocates the workspace's team barriers per call, which breaks the
+  zero-allocation steady state (`tests/timed_alloc.rs`); threading `B† Ψ` is
+  left open.
 - `src/main.rs` (`bench-hpsi`): timing driver with the three gate cases. The
   presets are provisional until T0.2 stores the gate-case sizes:
 
@@ -97,9 +101,10 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   subspace loop is double precision and full-sphere only: its Gram is a plain
   `X† H X`, so a real Γ half-sphere block would omit the `2 Re` factor and the
   `G = 0` correction and give a wrong result with no error; real Γ is not
-  supported by the subspace loop. `--threads` covers only the FFT variants; the
-  subspace loop, the projector contractions (`B† Ψ`, per-atom `D P`/`q P`,
-  back-projections `B D P`/`B q P`), and the elementwise loops stay serial.
+  supported by the subspace loop. `--threads` covers the FFT variants and the
+  back-projection contractions (`B D P`/`B q P`), which share the FFT variant's
+  thread team; the subspace loop, the projection contractions (`B† Ψ`,
+  per-atom `D P`/`q P`) and the elementwise loops stay serial.
 - The driver cannot represent a slab: the integer G sphere is isotropic and
   limited by the shortest box edge, so the `slab` preset produces the same 895
   G as `small`, and `--case slab --radius 11.99` is rejected with an aliasing

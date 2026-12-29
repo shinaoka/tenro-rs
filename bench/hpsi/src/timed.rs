@@ -7,11 +7,15 @@
 //! amplitudes over G-sharing ranks inside the timed kernel. Timings are split
 //! into FFT, projection, back-projection and rest. It is double precision only:
 //! single precision is covered by the step 0.11 `HpsiPlan`. `TimedConfig::n_threads`
-//! sizes the per-rank FFT variant only. All projector contractions (`B† ψ`, the
-//! small per-atom `D P` / `q P` blocks, and the back-projections `B D P` /
-//! `B q P`), the rank sum and the elementwise loops stay on a serial tenferro
-//! engine: a second pinned thread team shares CPUs with the FFT team and makes
-//! the small and slab cases many times slower, so it is deliberately not built.
+//! sizes the per-rank FFT variant's thread team, and the back-projection
+//! contractions (`B D P` / `B q P`) reuse that same team's `tenferro` engine.
+//! The projection contractions (`B† ψ` and the per-atom `D P` / `q P` blocks),
+//! the rank sum and the small elementwise loops stay on a serial engine: running
+//! the projection on the shared team alternates contraction partition shapes
+//! and reallocates the workspace's team barriers every call, breaking the
+//! zero-allocation steady state. Sharing one team between the FFT and the
+//! back-projection avoids two pinned pools on the same CPUs (which made the
+//! small and slab cases 5-9x slower with 2-4 threads).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -247,6 +251,16 @@ impl LocalFftPlan {
             Self::C(plan) => plan.apply_timed(comm, psi, out),
         }
     }
+
+    /// Engine owning the FFT thread team, when the variant has one. The timed
+    /// plan runs its projector GEMMs on this engine so only one pinned team
+    /// exists.
+    fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
+        match self {
+            Self::A(plan) => plan.shared_engine_mut(),
+            Self::C(plan) => Some(plan.shared_engine_mut()),
+        }
+    }
 }
 
 /// Preallocated timed prototype plan on one rank.
@@ -362,10 +376,12 @@ impl TimedHpsiPlan {
         }
         let scratch_len = max_proj * n_cols;
         let vpsi = WaveBlockG::zeros(&layout);
-        // The FFT variant already owns a pinned thread team. A second pinned
-        // tenferro pool for the GEMMs would share its CPUs with that team and
-        // stall both (small/slab were 5-9x slower with 2-4 threads), so every
-        // projector contraction runs on one serial engine.
+        // The back-projection GEMMs reuse the FFT variant's engine when it owns
+        // a reserved team, so the whole application has one pinned team and no
+        // two teams ever share CPUs. A second pinned pool stalled both (small
+        // and slab were 5-9x slower with 2-4 threads); `serial_engine` runs the
+        // projection contractions and is the fallback when the FFT variant has
+        // no reserved team.
         Ok(Self {
             layout,
             n_cols,
@@ -480,6 +496,7 @@ impl TimedHpsiPlan {
             rhs_batch_dims: [].as_slice().into(),
         };
         let psi_read = read_c64(&[n_g, n_g_bands], &[1, n_g as isize], psi.as_slice())?;
+        let mut shared_engine = self.local_plan.shared_engine_mut();
         for (chunk_idx, chunk) in self.projectors.chunks.iter().enumerate() {
             let n_proj_chunk = chunk.atom_range.len() * self.projectors.n_chan_per_atom;
             let p_len = n_proj_chunk * n_cols;
@@ -591,13 +608,17 @@ impl TimedHpsiPlan {
             projection += t_proj.elapsed();
 
             let t_back = Instant::now();
+            let engine = match shared_engine.as_deref_mut() {
+                Some(engine) => engine,
+                None => &mut self.serial_engine,
+            };
             let x_h_read = read_c64(
                 &[n_proj_chunk, n_cols],
                 &[1, n_proj_chunk as isize],
                 &self.x_h[..p_len],
             )?;
             dot_into(
-                &mut self.serial_engine,
+                engine,
                 b_read,
                 x_h_read,
                 &back_cfg,
@@ -617,7 +638,7 @@ impl TimedHpsiPlan {
                     &self.local_b[chunk_idx][..n_g * n_proj_chunk],
                 )?;
                 dot_into(
-                    &mut self.serial_engine,
+                    engine,
                     b_read_s,
                     x_s_read,
                     &back_cfg,

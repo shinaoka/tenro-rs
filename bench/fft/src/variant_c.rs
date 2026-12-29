@@ -338,6 +338,13 @@ impl VariantCPlan {
         self.config
     }
 
+    /// Engine owning the plan's thread team (serial when `n_threads <= 1`).
+    /// Callers can reuse it for other contractions so the process has one
+    /// pinned team instead of two.
+    pub fn shared_engine_mut(&mut self) -> &mut CpuEngine {
+        &mut self.engine
+    }
+
     /// Exact 1D FFT line counts per axis (one direction, one lane).
     pub fn line_counts(&self) -> LineCounts {
         self.map.line_counts(SkipMode::FirstTwoAxes)

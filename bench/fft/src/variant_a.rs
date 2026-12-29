@@ -5,6 +5,7 @@
 //! threads over bands vs. threads inside one FFT, configurable batch size,
 //! and RustFFT or optional FFTW backends of `tenferro-fft`.
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions};
 use tenferro_tensor::{TypedTensorViewMut, TypedTensorWrite};
-use threadteam::{Exec, Pool, Team};
+use threadteam::{Exec, Pool};
 
 use crate::comm::Comm;
 use crate::error::FftBenchError;
@@ -226,11 +227,13 @@ impl CachedNDimOpts {
 
 /// Execution backend for `OverBands` mode and rank-local parallel loops.
 ///
-/// Reserves a persistent `threadteam::Team` so worker `i` stays mapped to the
-/// same pinned thread between first-touch initialization and timed iterations,
-/// falling back to a plain `Pool` if reservation is refused.
+/// Reserves a persistent team so worker `i` stays mapped to the same pinned
+/// thread between first-touch initialization and timed iterations, falling back
+/// to a plain `Pool` if reservation is refused. The reserved team lives inside a
+/// `CpuEngine` so callers can run their own contractions on the same team
+/// instead of building a second pinned pool.
 enum OverBandsPool {
-    Team(Box<Team>),
+    Engine(Box<CpuEngine>),
     Pool(Pool),
 }
 
@@ -240,15 +243,15 @@ impl OverBandsPool {
             .threads(n_threads)
             .build()
             .map_err(|e| FftBenchError::ThreadPool(e.to_string()))?;
-        match pool.into_team(n_threads) {
-            Ok(team) => Ok(Self::Team(Box::new(team))),
+        match CpuEngine::try_new(pool) {
+            Ok(engine) => Ok(Self::Engine(Box::new(engine))),
             Err(err) => Ok(Self::Pool(err.into_pool())),
         }
     }
 
     fn width(&self) -> usize {
         match self {
-            Self::Team(team) => team.size().get(),
+            Self::Engine(engine) => engine.num_threads(),
             Self::Pool(pool) => pool.width().get(),
         }
     }
@@ -259,7 +262,12 @@ impl OverBandsPool {
         f: impl FnOnce(Exec<'_>) -> R,
     ) -> Result<R, FftBenchError> {
         match self {
-            Self::Team(team) => Ok(f(team.exec_mut(width))),
+            Self::Engine(engine) => {
+                let width = NonZeroUsize::new(width).unwrap_or(NonZeroUsize::MIN);
+                engine
+                    .with_exec(|exec| f(exec.token().limit(width)))
+                    .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
+            }
             Self::Pool(pool) => {
                 let exec =
                     Exec::new(pool, width).map_err(|e| FftBenchError::ThreadPool(e.to_string()))?;
@@ -758,6 +766,16 @@ impl VariantAPlan {
     /// Exact integer 1D FFT line counts per axis for this plan's skip mode.
     pub fn line_counts(&self) -> LineCounts {
         self.map.line_counts(self.config.skip_mode)
+    }
+
+    /// Engine owning the reserved team used by `OverBands` mode, if one was
+    /// reserved. Other computations can run on this engine so that only one
+    /// pinned team exists in the process.
+    pub fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
+        match &mut self.over_bands_pool {
+            Some(OverBandsPool::Engine(engine)) => Some(engine),
+            _ => None,
+        }
     }
 
     /// Total number of cached `tenferro-fft` plan entries across all workers.
