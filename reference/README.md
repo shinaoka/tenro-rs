@@ -17,8 +17,9 @@ described in `docs/reference-format.md`: `projectors`, `augmentation-q`,
 `d-operator`, `onsite`, `energy-terms`, `vloc`, `potential`, and `scf-step`.
 The driver was built out of tree with `scripts/build-sirius-driver.py` against
 SIRIUS commit `035af6f177f761aa2eb9fdb94b30921f9c0a6b2e` (release 7.13.0).
-The stage-2 gate inputs use the standard cubic diamond Si cell (two atoms,
-lattice constant 5.43 A, one k point at Gamma, pw_cutoff 10 bohr^-1,
+The stage-2 gate inputs use the standard diamond Si primitive cell (FCC
+primitive vectors and two atoms, lattice constant 5.43 A, one k point at
+Gamma, pw_cutoff 10 bohr^-1,
 gk_cutoff 5 bohr^-1, smearing width 0.005 Ha), with the LDA functional and
 dataset of `datasets/calculations.toml`.  The generic one-atom simple-cubic
 sweep cell produced small negative US/PAW densities where SIRIUS clips the XC

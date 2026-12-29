@@ -131,12 +131,13 @@ def write_gate_input(
                 f"{calc_id}: dataset {ref} at {path} has sha256 {actual}, expected {entry['sha256']}"
             )
     model = sweep.build_model(calculation, datasets, cache_dir)
-    if calc_id.startswith("stage2-gate-"):
-        # Use the standard cubic diamond Si cell (two atoms, a = 5.43 A) for
-        # the stage-2 gate cases.  The generic sweep cell (one atom in a
-        # simple-cubic 5.43 A box) gives small negative US/PAW densities where
-        # SIRIUS clips the XC field; the book excludes such fields from
-        # reference comparisons.
+    gate_input = calc_id.startswith("stage2-gate-")
+    if gate_input:
+        # Use the standard diamond Si primitive cell (FCC primitive vectors
+        # and two atoms, a = 5.43 A) for the stage-2 gate cases.  The generic
+        # sweep cell (one atom in a simple-cubic 5.43 A box) gives small
+        # negative US/PAW densities where SIRIUS clips the XC field; the book
+        # excludes such fields from reference comparisons.
         if len(model["species"]) != 1:
             raise ReferenceRunError(f"{calc_id}: stage-2 gate input needs one species")
         species = model["species"][0]
@@ -156,6 +157,14 @@ def write_gate_input(
             },
         ]
     sirius_input = sweep.generate_sirius_input(model)
+    if gate_input:
+        # FCC primitive vectors in units of the lattice constant a: a/2*(0,1,1),
+        # a/2*(1,0,1), a/2*(1,1,0); lattice_vectors_scale is a in bohr.
+        sirius_input["unit_cell"]["lattice_vectors"] = [
+            [0.0, 0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+        ]
     sirius_dir = calc_dir / "sirius"
     sirius_dir.mkdir(parents=True, exist_ok=True)
     input_path = sirius_dir / "sirius.json"

@@ -152,6 +152,10 @@ out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
         )
         self.assertEqual(sirius_input["unit_cell"]["atom_types"], ["Si"])
         self.assertEqual(
+            sirius_input["unit_cell"]["lattice_vectors"],
+            [[0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]],
+        )
+        self.assertEqual(
             sirius_input["unit_cell"]["atoms"]["Si"],
             [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
         )

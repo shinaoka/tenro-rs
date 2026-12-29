@@ -698,12 +698,13 @@ write_vloc_record(RecordWriter& w, Options const& opt, Simulation_context const&
         }
         w.array_f64(prefix + "_r", {static_cast<size_t>(np)}, r);
         w.array_f64(prefix + "_vr", {static_cast<size_t>(np)}, vr);
-        // Extract the values stored in SIRIUS' radial-integral spline.  No
-        // integration or truncation rule is repeated here: values_(iat)(0) is
-        // SIRIUS' special V_loc(0) bracket and values_(iat)(iq) for iq>0 is
-        // the stored short-range integral at the SIRIUS q knot.  The regular
-        // transform at a nonzero knot is the book formula
-        // values/q - z_valence*exp(-q^2/4)/q^2.
+        // Extract the transform values stored in SIRIUS' radial-integral
+        // spline: values_(iat)(0) is SIRIUS' special V_loc(0) bracket and
+        // values_(iat)(iq) for iq>0 is the stored short-range integral at the
+        // SIRIUS q knot.  The regular transform at a nonzero knot is the book
+        // formula values/q - z_valence*exp(-q^2/4)/q^2.  No integration loop
+        // is repeated; the radial extent metadata above still uses SIRIUS'
+        // cutoff index selection to describe the input grid.
         auto const& vloc_values = vloc->values_(static_cast<int>(iat));
         double zn = static_cast<double>(type.zn());
         w.scalar(prefix + "_zero", vloc_values(0));

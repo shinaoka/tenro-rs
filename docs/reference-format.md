@@ -140,10 +140,11 @@ Per atom type:
 - `vloc_type_<iat>_q_nonzero` and `_value_nonzero`: the nonzero q knots of
   SIRIUS' linear radial-integral grid (`q = i/(nq-1)*qmax`, `i = 1..nq-1`)
   and the regular short-range transform values there, without `4*pi/omega`.
-  `vloc_type_<iat>_qmax` and `_nq` record the grid.  These values are
+  `vloc_type_<iat>_qmax` and `_nq` record the grid.  These transform values are
   extracted from SIRIUS' stored radial-integral spline (`values_` and
-  `grid_q_`); the driver does not repeat SIRIUS' radial integral or its
-  truncation rule.
+  `grid_q_`); the driver does not repeat SIRIUS' radial integration.  The
+  radial-extent metadata (`last_index`, `last_r`) is still computed with
+  SIRIUS' `pseudo_grid_cutoff` index selection to describe the input grid.
 
 `V_loc(G) = 4*pi/omega * sum_atoms exp(-iG.R_a) * v_loc_type(q)`; compare at
 nonzero knots only, with the same last radial point.
@@ -201,8 +202,9 @@ reference and the complete D of PAW is compared for LDA only.
   `python3 scripts/run-sirius-reference.py --workdir ~/work/tenro-ref/p68.3 --driver <build>/tenro-sirius-reference`
   (writes `stage2-gate-{nc,us,paw}-lda/<id>.ref`, the generated inputs, the
   per-quantity `manifest.tsv` and `run-summary.json` outside the repository).
-  The gate inputs use the standard cubic diamond Si cell (two atoms, lattice
-  constant 5.43 A); the generic one-atom simple-cubic sweep cell produces
+  The gate inputs use the standard diamond Si primitive cell (FCC primitive
+  vectors and two atoms, lattice constant 5.43 A); the generic one-atom
+  simple-cubic sweep cell produces
   small negative US/PAW densities where SIRIUS clips the XC field, which the
   book excludes from reference comparisons.  The run script verifies each
   dataset file's SHA-256 before invoking the driver.
