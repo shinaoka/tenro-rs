@@ -1,5 +1,8 @@
 # tenro-rs
 
+**tenro-rs is an experimental implementation for research. Its purpose is to test and improve
+[tenferro](https://github.com/tensor4all/tenferro-rs), the tensor library it is built on, in a demanding application.**
+
 A plane-wave electronic-structure code in Rust for PAW, ultrasoft and norm-conserving pseudopotentials:
 self-consistent field (SCF), forces, stress, bands, structure relaxation and maximally localized Wannier functions.
 
