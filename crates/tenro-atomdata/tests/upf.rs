@@ -622,8 +622,8 @@ fn us_fixture(q_override: Option<f64>, legacy_polynomial: bool) -> String {
     )
 }
 
-fn two_channel_us_fixture(channel_scales: [f64; 2], q0_12_factor: f64) -> String {
-    two_channel_us_fixture_with_amplitudes(channel_scales, [[1.0, 0.4], [0.4, 0.8]], q0_12_factor)
+fn two_channel_us_fixture(channel_scales: [f64; 2]) -> String {
+    two_channel_us_fixture_with_amplitudes(channel_scales, [[1.0, 0.4], [0.4, 0.8]], 1.0)
 }
 
 fn two_channel_us_fixture_with_amplitudes(
@@ -769,11 +769,10 @@ fn ultrasoft_q_check_fails_for_inconsistent_pp_q() {
 
 #[test]
 fn pp_q_check_is_invariant_under_projector_rescaling() {
-    let species = from_str(&two_channel_us_fixture([1.0, 1.0], 1.0)).expect("unscaled fixture");
+    let species = from_str(&two_channel_us_fixture([1.0, 1.0])).expect("unscaled fixture");
     assert_eq!(species.projectors.len(), 2);
     for scale in [1e-6, 1e4] {
-        let scaled =
-            from_str(&two_channel_us_fixture([1.0, scale], 1.0)).expect("rescaled projector");
+        let scaled = from_str(&two_channel_us_fixture([1.0, scale])).expect("rescaled projector");
         assert_eq!(scaled.projectors.len(), 2);
         for (base, rescaled) in species.projectors[1]
             .radial
@@ -788,7 +787,7 @@ fn pp_q_check_is_invariant_under_projector_rescaling() {
 #[test]
 fn pp_q_check_refuses_a_wrong_factor_in_one_q0_pair() {
     for scales in [[1.0, 1.0], [1.0, 1e-6], [1e4, 1.0]] {
-        let text = two_channel_us_fixture(scales, 1.0);
+        let text = two_channel_us_fixture(scales);
         let text = map_section_numbers(&text, "PP_QIJL.1.2.0", |_, value| 1.01 * value);
         let error = from_str(&text).unwrap_err();
         assert!(
@@ -827,7 +826,7 @@ fn pp_q_check_pins_both_scale_terms() {
 
 #[test]
 fn pp_q_check_zero_case_bounds_the_integral_itself() {
-    let base = two_channel_us_fixture([1.0, 1.0], 1.0);
+    let base = two_channel_us_fixture([1.0, 1.0]);
     let zero = map_section_numbers(&base, "PP_Q", |_, _| 0.0);
     let zero = map_section_numbers(&zero, "PP_QIJL.1.1.0", |_, _| 0.0);
     let zero = map_section_numbers(&zero, "PP_QIJL.1.2.0", |_, _| 0.0);
