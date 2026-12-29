@@ -148,6 +148,10 @@ pub enum HpsiError {
     #[error("simulated communicator lock poisoned")]
     SimulatedCommPoisoned,
 
+    /// Building the per-rank tenferro thread pool failed.
+    #[error("thread pool error: {0}")]
+    ThreadPool(String),
+
     /// Underlying tenferro tensor / FFT / contraction failure.
     #[error("tenferro error: {0}")]
     Tensor(#[from] tenferro_tensor::Error),

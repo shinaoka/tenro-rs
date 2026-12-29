@@ -113,6 +113,7 @@ struct Case {
     sx: Vec<Complex64>,
     out: Vec<Complex64>,
     m: usize,
+    expected_kept: usize,
 }
 
 #[test]
@@ -138,12 +139,14 @@ fn subspace_loop_has_no_allocation_after_warmup() {
             sx,
             out: vec![Complex64::new(0.0, 0.0); n_g * m],
             m,
+            expected_kept: m,
         });
     }
     // Lost rank: last column is a linear combination of the first two.
     let m = 4usize;
     let mut x_lost = vec![Complex64::new(0.0, 0.0); n_g * m];
     for row in 0..n_g {
+        x_lost[row] = x_full[row];
         x_lost[row + n_g] = x_full[row + n_g];
         x_lost[row + 2 * n_g] = x_full[row + 2 * n_g];
         x_lost[row + 3 * n_g] = x_full[row] + x_full[row + n_g];
@@ -156,14 +159,20 @@ fn subspace_loop_has_no_allocation_after_warmup() {
         sx: sx_lost,
         out: vec![Complex64::new(0.0, 0.0); n_g * m],
         m,
+        expected_kept: 3,
     });
 
     let mut plan = SubspacePlan::new(n_g, max_cols, SubspaceConfig::default()).unwrap();
-    // Warm-up over the changing-size sequence and the lost-rank case.
-    for case in &mut cases {
-        plan.step(&case.x, &case.hx, &case.sx, &mut case.out, case.m)
-            .unwrap();
-    }
+    // Warm up only at the maximum size; SubspacePlan::new warms the other sizes.
+    let max_case = cases.iter_mut().find(|case| case.m == max_cols).unwrap();
+    plan.step(
+        &max_case.x,
+        &max_case.hx,
+        &max_case.sx,
+        &mut max_case.out,
+        max_case.m,
+    )
+    .unwrap();
     let mut counts = Vec::new();
     for _ in 0..4 {
         for case in &mut cases {
@@ -171,7 +180,7 @@ fn subspace_loop_has_no_allocation_after_warmup() {
                 let step = plan
                     .step(&case.x, &case.hx, &case.sx, &mut case.out, case.m)
                     .unwrap();
-                assert!(step.n_kept >= 1);
+                assert_eq!(step.n_kept, case.expected_kept);
             });
             counts.push(count);
         }

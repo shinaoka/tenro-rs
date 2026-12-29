@@ -5,13 +5,16 @@
 //! (whole-band 3D FFTs) or variant (c) (sphere columns only) and the nonlocal
 //! projectors through `tenferro` GEMMs, with the sum of the projector
 //! amplitudes over G-sharing ranks inside the timed kernel. Timings are split
-//! into FFT, projection, back-projection and rest.
+//! into FFT, projection, back-projection and rest. It is double precision only:
+//! single precision is covered by the step 0.11 `HpsiPlan`. `TimedConfig::n_threads`
+//! sizes a per-rank tenferro pool used by both the FFT variant and the projector
+//! contractions; the small elementwise loops stay serial.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use num_complex::Complex64;
-use tenferro_cpu::CpuEngine;
+use tenferro_cpu::{CpuEngine, Pool};
 use tenferro_tensor::{
     DType, DotGeneralAccumulation, DotGeneralConfig, TensorDot, TensorRead, TensorView,
     TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
@@ -85,7 +88,7 @@ pub struct HpsiTiming {
     /// Local potential round trip through the FFT variant (transpose + local
     /// FFT + multiply by `V` + backward transpose).
     pub fft: Duration,
-    /// Forward transpose part of `fft`.
+    /// Transpose parts of `fft` (forward plus backward).
     pub fft_transpose: Duration,
     /// Local 3D FFT and potential multiplication part of `fft`.
     pub fft_local: Duration,
@@ -356,6 +359,15 @@ impl TimedHpsiPlan {
         }
         let scratch_len = max_proj * n_cols;
         let vpsi = WaveBlockG::zeros(&layout);
+        let engine = if config.n_threads <= 1 {
+            CpuEngine::serial()
+        } else {
+            let pool = Pool::builder()
+                .threads(config.n_threads)
+                .build()
+                .map_err(|err| HpsiError::ThreadPool(err.to_string()))?;
+            CpuEngine::new(pool)
+        };
         Ok(Self {
             layout,
             n_cols,
@@ -370,7 +382,7 @@ impl TimedHpsiPlan {
             p_buf: vec![Complex64::new(0.0, 0.0); scratch_len],
             x_h: vec![Complex64::new(0.0, 0.0); scratch_len],
             x_s: vec![Complex64::new(0.0, 0.0); scratch_len],
-            engine: CpuEngine::serial(),
+            engine,
         })
     }
 

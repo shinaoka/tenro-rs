@@ -5,8 +5,17 @@
 //! the overlap Gram to orthonormalize the subspace and detect a lost rank, solves
 //! the projected Hermitian problem, and rotates `X` into the Ritz vectors. All
 //! linear algebra goes through `tenferro-linalg` / `tenferro` destination-taking
-//! entry points; buffers are sized for `max_cols` and viewed at the current size
-//! so that changing the subspace size does not reallocate.
+//! entry points; buffers are sized for `max_cols` and viewed at the current size.
+//! `SubspacePlan::new` visits every column count up to `max_cols` once to fill
+//! the engine's per-shape plan cache, so changing the subspace size or losing
+//! rank does not allocate after construction.
+//!
+//! The loop is double precision and full-sphere only. Its Gram is a plain
+//! `X† (H X)`: a real Γ half-sphere block is not detected and would omit the
+//! factor `2 Re` and the `G = 0` correction, giving a wrong result without an
+//! error. Rank selection uses a single spectral cutoff; a nearly dependent
+//! column whose overlap eigenvalue is just above `rank_tol` is kept and is
+//! orthonormalized only to `O(sqrt(w))` accuracy (there is no second pass).
 
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
@@ -23,7 +32,9 @@ use crate::error::HpsiError;
 pub struct SubspaceConfig {
     /// Relative threshold on the overlap Gram eigenvalues below which a column
     /// is treated as linearly dependent. Default: `1e-12` of the largest
-    /// eigenvalue.
+    /// eigenvalue. A column whose eigenvalue is just above the threshold is
+    /// kept, so its orthonormalization error can be `O(sqrt(w))` (a single
+    /// cutoff, no second pass).
     pub rank_tol: f64,
 }
 
@@ -58,6 +69,7 @@ pub struct SubspacePlan {
     h_vals: Vec<f64>,
     h_vecs: Vec<Complex64>,
     z_mat: Vec<Complex64>,
+    x_rot: Vec<Complex64>,
 }
 
 impl SubspacePlan {
@@ -79,7 +91,7 @@ impl SubspacePlan {
             return Err(HpsiError::InvalidSubspaceTolerance(config.rank_tol));
         }
         let sq = max_cols * max_cols;
-        Ok(Self {
+        let mut plan = Self {
             engine: CpuEngine::serial(),
             n_g,
             max_cols,
@@ -94,7 +106,39 @@ impl SubspacePlan {
             h_vals: vec![0.0; max_cols],
             h_vecs: vec![Complex64::new(0.0, 0.0); sq],
             z_mat: vec![Complex64::new(0.0, 0.0); sq],
-        })
+            x_rot: vec![Complex64::new(0.0, 0.0); n_g * max_cols],
+        };
+        plan.warm_up()?;
+        Ok(plan)
+    }
+
+    /// Visit every column count up to `max_cols` once so the engine's per-shape
+    /// contraction and factorization plans are populated before timing.
+    fn warm_up(&mut self) -> Result<(), HpsiError> {
+        let n_g = self.n_g;
+        let max_cols = self.max_cols;
+        let len = n_g * max_cols;
+        let mut x = vec![Complex64::new(0.0, 0.0); len];
+        let mut hx = vec![Complex64::new(0.0, 0.0); len];
+        let mut sx = vec![Complex64::new(0.0, 0.0); len];
+        let mut x_out = vec![Complex64::new(0.0, 0.0); len];
+        for m in 1..=max_cols {
+            let slice_len = n_g * m;
+            x[..slice_len].fill(Complex64::new(0.0, 0.0));
+            for col in 0..m.min(n_g) {
+                x[col + n_g * col] = Complex64::new(1.0, 0.0);
+            }
+            hx[..slice_len].copy_from_slice(&x[..slice_len]);
+            sx[..slice_len].copy_from_slice(&x[..slice_len]);
+            self.step(
+                &x[..slice_len],
+                &hx[..slice_len],
+                &sx[..slice_len],
+                &mut x_out[..slice_len],
+                m,
+            )?;
+        }
+        Ok(())
     }
 
     /// Number of plane-wave rows.
@@ -164,6 +208,7 @@ impl SubspacePlan {
             h_vals,
             h_vecs,
             z_mat,
+            x_rot,
             ..
         } = self;
         let n_g = *n_g;
@@ -232,7 +277,11 @@ impl SubspacePlan {
         if n_kept == 0 {
             return Err(HpsiError::SubspaceLostRank { n_cols: m });
         }
-        let c_read = read_c64(&[m, n_kept], &[1, m as isize], &c_mat[..m * n_kept])?;
+        // Keep all remaining contractions at the current size `m` by padding C
+        // with zero columns, so no rank-dependent shape enters the engine's
+        // per-shape plan cache.
+        c_mat[n_kept * m..mm].fill(Complex64::new(0.0, 0.0));
+        let c_read = read_c64(&[m, m], &[1, m as isize], &c_mat[..mm])?;
 
         // 3. Projected Hermitian problem H_orth = C† H_sub C.
         let h_sub_read = read_c64(&[m, m], &[1, m as isize], &h_sub[..mm])?;
@@ -248,67 +297,69 @@ impl SubspacePlan {
             c_read.clone(),
             &left_cfg,
             false,
-            write_c64(&[m, n_kept], &[1, m as isize], &mut tmp[..m * n_kept])?,
+            write_c64(&[m, m], &[1, m as isize], &mut tmp[..mm])?,
         )?;
-        let tmp_read = read_c64(&[m, n_kept], &[1, m as isize], &tmp[..m * n_kept])?;
+        let tmp_read = read_c64(&[m, m], &[1, m as isize], &tmp[..mm])?;
         dot_into(
             engine,
             c_read.clone(),
             tmp_read,
             &gram_cfg,
             true,
-            write_c64(
-                &[n_kept, n_kept],
-                &[1, n_kept as isize],
-                &mut h_orth[..n_kept * n_kept],
-            )?,
+            write_c64(&[m, m], &[1, m as isize], &mut h_orth[..mm])?,
         )?;
 
-        let h_orth_read = read_c64(
-            &[n_kept, n_kept],
-            &[1, n_kept as isize],
-            &h_orth[..n_kept * n_kept],
-        )?;
+        // The padded columns produce a zero block. Give that block a diagonal
+        // sentinel above the spectral radius of the kept block so eigh keeps
+        // the kept Ritz values first in ascending order.
+        let mut max_row_sum = 0.0f64;
+        for row in 0..m {
+            let mut sum = 0.0f64;
+            for col in 0..m {
+                sum += h_orth[row + m * col].norm();
+            }
+            max_row_sum = max_row_sum.max(sum);
+        }
+        let sentinel = max_row_sum + 1.0;
+        for col in n_kept..m {
+            for row in 0..m {
+                h_orth[row + m * col] = Complex64::new(0.0, 0.0);
+                h_orth[col + m * row] = Complex64::new(0.0, 0.0);
+            }
+            h_orth[col + m * col] = Complex64::new(sentinel, 0.0);
+        }
+
+        let h_orth_read = read_c64(&[m, m], &[1, m as isize], &h_orth[..mm])?;
         h_orth_read.eigh_into(
             &EighOptions::default(),
             engine,
             Eigh {
-                values: Dest::overwrite(write_f64(&[n_kept], &[1], &mut h_vals[..n_kept])?),
-                vectors: Dest::overwrite(write_c64(
-                    &[n_kept, n_kept],
-                    &[1, n_kept as isize],
-                    &mut h_vecs[..n_kept * n_kept],
-                )?),
+                values: Dest::overwrite(write_f64(&[m], &[1], &mut h_vals[..m])?),
+                vectors: Dest::overwrite(write_c64(&[m, m], &[1, m as isize], &mut h_vecs[..mm])?),
             },
         )?;
 
-        // 4. Rotate: Z = C W_h, X_out = X Z.
-        let h_vecs_read = read_c64(
-            &[n_kept, n_kept],
-            &[1, n_kept as isize],
-            &h_vecs[..n_kept * n_kept],
-        )?;
+        // 4. Rotate: Z = C W_h, X_rot = X Z, then copy the kept columns.
+        let h_vecs_read = read_c64(&[m, m], &[1, m as isize], &h_vecs[..mm])?;
         dot_into(
             engine,
             c_read,
             h_vecs_read,
             &left_cfg,
             false,
-            write_c64(&[m, n_kept], &[1, m as isize], &mut z_mat[..m * n_kept])?,
+            write_c64(&[m, m], &[1, m as isize], &mut z_mat[..mm])?,
         )?;
-        let z_read = read_c64(&[m, n_kept], &[1, m as isize], &z_mat[..m * n_kept])?;
+        let z_read = read_c64(&[m, m], &[1, m as isize], &z_mat[..mm])?;
         dot_into(
             engine,
             x_read,
             z_read,
             &left_cfg,
             false,
-            write_c64(
-                &[n_g, n_kept],
-                &[1, n_g as isize],
-                &mut x_out[..n_g * n_kept],
-            )?,
+            write_c64(&[n_g, m], &[1, n_g as isize], &mut x_rot[..n_g * m])?,
         )?;
+        let kept_len = n_g * n_kept;
+        x_out[..kept_len].copy_from_slice(&x_rot[..kept_len]);
 
         Ok(SubspaceStep { n_in: m, n_kept })
     }

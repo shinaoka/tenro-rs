@@ -23,23 +23,36 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
 ## Step 0.12: subspace loop and timed variants
 
 - `src/subspace.rs`: preallocated subspace loop `Gram -> orthonormalize -> eigh
-  -> rotate`. `SubspacePlan` holds buffers sized for `max_cols` and views them
-  at the current column count, so changing the subspace size does not
-  reallocate. Orthonormalization uses the spectral factorization of the overlap
-  Gram; eigenvalues below `rank_tol` (relative to the largest eigenvalue,
-  default `1e-12`) are dropped, so a lost rank reduces the retained column
-  count instead of producing a singular inverse. Losing all rank returns the
-  typed `SubspaceLostRank` error. All contractions and factorizations go through
-  `tenferro` / `tenferro-linalg` destination-taking entry points.
+  -> rotate`, double precision and full-sphere mode only. `SubspacePlan` holds
+  buffers sized for `max_cols` and views them at the current column count;
+  `SubspacePlan::new` visits every column count up to `max_cols` once to fill
+  the engine's per-shape plan cache, so changing the subspace size or losing
+  rank does not allocate in the loop after construction. Orthonormalization
+  uses the spectral factorization of the overlap Gram; eigenvalues below
+  `rank_tol` (relative to the largest eigenvalue, default `1e-12`) are dropped,
+  so a lost rank reduces the retained column count instead of producing a
+  singular inverse. A single cutoff is used: a nearly dependent column whose
+  Gram eigenvalue is just above `rank_tol` is kept and orthonormalized to
+  `O(sqrt(w))` accuracy (no second pass). Losing all rank returns the typed
+  `SubspaceLostRank` error. All contractions and factorizations go through
+  `tenferro` / `tenferro-linalg` destination-taking entry points. The Gram is a
+  plain `X† H X`: a real Γ half-sphere block is not detected and would omit the
+  factor `2 Re` and the `G = 0` correction, so the loop must not be used with
+  one (see *Still open*).
 - `src/timed.rs`: `TimedHpsiPlan` runs the local potential through variant (a)
   or (c) of `bench/fft`, adds the kinetic diagonal, and runs the nonlocal
   projectors through `tenferro` GEMMs. The projector amplitudes `P = B† Ψ` are
   summed over G-sharing ranks inside the timed kernel (in-process simulated
   ranks; real MPI ranks are not wired into this prototype). Timings are split
   into FFT (plus transpose and local FFT), projection (`B† Ψ`, rank sum, `D P`
-  and `q P`), back-projection (`B D P` and `B q P`) and rest. The timed plan
-  covers scalar spinors in full and real Γ modes; spinor length 2 stays covered
-  by the step 0.11 dense tests.
+  and `q P`), back-projection (`B D P` and `B q P`) and rest. The timed plan is
+  double precision only (single precision is covered only by the step 0.11
+  `HpsiPlan`) and covers scalar spinors in full and real Γ modes; spinor length
+  2 stays covered by the step 0.11 dense tests. `TimedConfig::n_threads` sets
+  the per-rank thread count for both the FFT variant and the projector
+  contractions (which use a `tenferro` worker pool of that size); the small
+  elementwise loops (kinetic diagonal, scatter/gather, `G = 0` correction) stay
+  serial.
 - `src/main.rs` (`bench-hpsi`): timing driver with the three gate cases. The
   presets are provisional until T0.2 stores the gate-case sizes:
 
@@ -51,16 +64,31 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
 
   Every field can be overridden on the command line. Example:
   `cargo run --manifest-path bench/hpsi/Cargo.toml --bin bench-hpsi -- --case small --variant a --ranks 2 --warmup 1 --iters 2`.
+  Each printed part is the median over timed iterations of the maximum over
+  ranks, so the parts need not add up to the printed total. The FFT
+  load-imbalance wait is included in `fft` but is not printed separately. The
+  driver is double precision only.
 - `tests/subspace.rs` checks the subspace step against the Rayleigh–Ritz
   identities at changing sizes and with a lost rank.
-- `tests/subspace_alloc.rs` owns a counting global allocator and asserts zero
-  allocations in the subspace loop after warm-up over a sequence of changing
-  sizes and the lost-rank case.
+- `tests/subspace_alloc.rs` owns a counting global allocator, warms up only at
+  the maximum column count, and asserts zero allocations in the subspace loop
+  over a sequence of changing sizes and the lost-rank case.
 - `tests/timed.rs` compares the timed plan with the dense reference for both
-  variants, full and real Γ modes, and 1–3 simulated ranks.
+  variants, full and real Γ modes, and 1–3 simulated ranks, and checks a
+  two-thread plan.
 
 ### Still open in step 0.12
 
+- Scope limits: the timed plan and `bench-hpsi` driver are double precision
+  only; single precision is covered only by the step 0.11 `HpsiPlan`. The
+  subspace loop is double precision and full-sphere only: its Gram is a plain
+  `X† H X`, so a real Γ half-sphere block would omit the `2 Re` factor and the
+  `G = 0` correction and give a wrong result with no error; real Γ is not
+  supported by the subspace loop. `--threads` covers the FFT variants and the
+  projector contractions; the subspace loop and the elementwise loops stay
+  serial.
+- Gamma projector timing uses complex GEMMs, not the planned real-GEMM packing
+  (and two-bands-per-complex-FFT packing) of the real Γ layout.
 - The reference-machine timing against SIRIUS for the small cell, the slab and
   the large Γ cell waits for T0.2 (the gate-case sizes and SIRIUS timing
   driver) and the reference-machine measurement; `bench-hpsi` prints the part
@@ -82,7 +110,7 @@ in step 0.12). The following operations are written outside tenferro:
 | Kinetic diagonal scaling `h[G] = 0.5 |k+G|^2 ψ[G]` | Elementwise diagonal, no contraction or factorization. |
 | Scatter/gather between the sphere and the FFT box, and the real-space potential multiplication | Layout permutation and pointwise multiplication; no contraction. In step 0.12 this is inside the `bench/fft` variant plans. |
 | Real Γ half-sphere reconstruction (partner conjugation) and the G = 0 correction to the projector inner product | Elementwise pairing and a rank-1 correction; the real-GEMM packing of the performance layout is left to a later step. |
-| Subspace rank selection, elementwise `U diag(w^-1/2)` scaling and copying into preallocated buffers | Diagonal scaling and column selection, not a contraction or factorization; the factorizations themselves are `tenferro-linalg` `eigh_into`. |
+| Subspace rank selection, elementwise `U diag(w^-1/2)` scaling, zero padding with the sentinel diagonal and copying into preallocated buffers | Diagonal scaling and column selection, not a contraction or factorization; the factorizations themselves are `tenferro-linalg` `eigh_into`. |
 | Synthetic geometry, potentials, projectors, wavefunctions | Test inputs, not a kernel. |
 | Simulated multi-rank complex sum reduction | Test communicator of the prototype; real MPI reductions belong to the plane-wave communicator steps. |
 | Timing instrumentation and dense reference matrix construction/multiplication | Prototype driver and test reference only, scalar loops like `bench/fft/src/reference.rs`. |

@@ -37,12 +37,13 @@ fn run_one_rank<C: HpsiComm>(
     potential: &Potential<f64>,
     projectors: &Projectors<f64>,
     variant: FftVariant,
+    n_threads: usize,
     psi_global: &[Complex64],
 ) -> (Vec<Complex64>, Vec<Complex64>) {
     let n_cols = geometry.n_spinor() * geometry.n_band();
     let cfg = TimedConfig {
         variant,
-        n_threads: 1,
+        n_threads,
         batch_size: 1,
         skip_mode: tenro_bench_fft::SkipMode::FirstTwoAxes,
         backend: tenro_bench_fft::FftBackendKind::RustFft,
@@ -80,6 +81,7 @@ fn run_ranks(
     projectors: &Projectors<f64>,
     variant: FftVariant,
     nranks: usize,
+    n_threads: usize,
     psi_global: &[Complex64],
 ) -> (Vec<Complex64>, Vec<Complex64>) {
     if nranks == 1 {
@@ -89,6 +91,7 @@ fn run_ranks(
             potential,
             projectors,
             variant,
+            n_threads,
             psi_global,
         );
     }
@@ -104,7 +107,7 @@ fn run_ranks(
                 scope.spawn(move || {
                     let cfg = TimedConfig {
                         variant,
-                        n_threads: 1,
+                        n_threads,
                         batch_size: 1,
                         skip_mode: tenro_bench_fft::SkipMode::FirstTwoAxes,
                         backend: tenro_bench_fft::FftBackendKind::RustFft,
@@ -153,6 +156,7 @@ fn run_ranks(
     (h_total, s_total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_case(
     geometry: Geometry,
     n_atoms: usize,
@@ -161,6 +165,7 @@ fn check_case(
     seed: u64,
     variants: &[FftVariant],
     ranks: &[usize],
+    n_threads: usize,
 ) {
     let potential = Potential::<f64>::synthetic(&geometry, seed);
     let projectors =
@@ -176,6 +181,7 @@ fn check_case(
                 &projectors,
                 variant,
                 nranks,
+                n_threads,
                 &psi_global,
             );
             let h_err = max_abs_diff(&h, &h_ref);
@@ -210,6 +216,7 @@ fn timed_full_sphere_matches_dense_for_both_variants_and_simulated_ranks() {
         11,
         &[FftVariant::A, FftVariant::C],
         &[1, 2, 3],
+        1,
     );
 }
 
@@ -224,6 +231,23 @@ fn timed_real_gamma_matches_dense_for_both_variants_and_simulated_ranks() {
         1,
         19,
         &[FftVariant::A, FftVariant::C],
-        &[1, 2],
+        &[1, 2, 3],
+        1,
+    );
+}
+
+#[test]
+fn timed_threaded_plan_matches_dense() {
+    let geometry =
+        Geometry::new([8, 8, 8], 1.7, SphereMode::Full, 1, 3, [0.13, -0.21, 0.07]).unwrap();
+    check_case(
+        geometry,
+        3,
+        2,
+        2,
+        11,
+        &[FftVariant::A, FftVariant::C],
+        &[1],
+        2,
     );
 }
