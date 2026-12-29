@@ -376,7 +376,11 @@ impl TimedHpsiPlan {
             }
             local_b.push(b);
         }
-        if config.n_threads > 1 && local_plan.shared_engine_mut().is_none() {
+        if config.n_threads > 1
+            && local_plan
+                .shared_engine_mut()
+                .is_none_or(|engine| engine.num_threads() <= 1)
+        {
             eprintln!("note: FFT thread team could not be reserved; back-projection runs serial");
         }
         let scratch_len = max_proj * n_cols;
