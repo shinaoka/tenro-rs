@@ -260,7 +260,7 @@ impl LocalFftPlan {
     fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
         match self {
             Self::A(plan) => plan.shared_engine_mut(),
-            Self::C(plan) => Some(plan.shared_engine_mut()),
+            Self::C(plan) => plan.shared_engine_mut(),
         }
     }
 }
@@ -348,6 +348,7 @@ impl TimedHpsiPlan {
             }
             FftVariant::C => {
                 let cfg = VariantCConfig {
+                    threading: tenro_bench_fft::ThreadingMode::InsideFft,
                     n_threads: config.n_threads,
                     batch_size: config.batch_size,
                     backend: config.backend,

@@ -1,14 +1,139 @@
 //! Real MPI integration test for variant (b), run under `mpirun -np N` in CI.
+#![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use mpi::Count;
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::datatype::{Partition, PartitionMut};
 use num_complex::Complex64;
 use tenro_bench_fft::{
-    Comm, FftBackendKind, GDistributedLayout, GSphere, MpiComm, SkipMode, VariantBConfig,
-    VariantBPlan, WaveBlockG, WavefunctionMode, reference::apply_v_loc_dense, synthetic_coeff,
-    synthetic_potential,
+    Comm, FftBackendKind, FftBenchError, GDistributedLayout, GSphere, MpiComm, SkipMode,
+    ThreadingMode, VariantBConfig, VariantBPlan, WaveBlockG, WavefunctionMode,
+    reference::apply_v_loc_dense, synthetic_coeff, synthetic_potential,
 };
+
+struct CountingAllocator;
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: forwards every method to the system allocator unchanged; the counter
+// only observes calls while armed.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() && ARMED.load(Ordering::Relaxed) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() && ARMED.load(Ordering::Relaxed) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        new_ptr
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn measure(operation: impl FnOnce()) -> usize {
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ARMED.store(true, Ordering::Relaxed);
+    operation();
+    ARMED.store(false, Ordering::Relaxed);
+    ALLOCATIONS.load(Ordering::Relaxed)
+}
+
+const MAX_STACK_RANKS: usize = 64;
+
+/// MPI communicator wrapper whose `all_to_all_v` converts counts on the stack,
+/// so allocation counting observes only the plan's own apply path.
+struct NoAllocMpiComm<'a, C: mpi::traits::Communicator> {
+    world: &'a C,
+    rank: usize,
+    size: usize,
+}
+
+impl<'a, C: mpi::traits::Communicator> NoAllocMpiComm<'a, C> {
+    fn new(world: &'a C) -> Result<Self, FftBenchError> {
+        let size = usize::try_from(world.size())
+            .map_err(|_| FftBenchError::Mpi("negative MPI size".into()))?;
+        let rank = usize::try_from(world.rank())
+            .map_err(|_| FftBenchError::Mpi("negative MPI rank".into()))?;
+        Ok(Self { world, rank, size })
+    }
+}
+
+impl<C: mpi::traits::Communicator> Comm for NoAllocMpiComm<'_, C> {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn barrier(&self) -> Result<(), FftBenchError> {
+        self.world.barrier();
+        Ok(())
+    }
+
+    fn all_to_all_v(
+        &self,
+        send: &[Complex64],
+        send_counts: &[usize],
+        send_displs: &[usize],
+        recv: &mut [Complex64],
+        recv_counts: &[usize],
+        recv_displs: &[usize],
+    ) -> Result<(), FftBenchError> {
+        if self.size > MAX_STACK_RANKS {
+            return Err(FftBenchError::Mpi(format!(
+                "NoAllocMpiComm supports at most {MAX_STACK_RANKS} ranks"
+            )));
+        }
+        let mut sc: [Count; MAX_STACK_RANKS] = [0; MAX_STACK_RANKS];
+        let mut sd: [Count; MAX_STACK_RANKS] = [0; MAX_STACK_RANKS];
+        let mut rc: [Count; MAX_STACK_RANKS] = [0; MAX_STACK_RANKS];
+        let mut rd: [Count; MAX_STACK_RANKS] = [0; MAX_STACK_RANKS];
+        let convert =
+            |src: &[usize], dst: &mut [Count], label: &str| -> Result<(), FftBenchError> {
+                for (out, &value) in dst.iter_mut().zip(src.iter()) {
+                    *out = Count::try_from(value).map_err(|_| {
+                        FftBenchError::Mpi(format!("{label} value {value} exceeds MPI Count"))
+                    })?;
+                }
+                Ok(())
+            };
+        convert(send_counts, &mut sc, "send_count")?;
+        convert(send_displs, &mut sd, "send_displ")?;
+        convert(recv_counts, &mut rc, "recv_count")?;
+        convert(recv_displs, &mut rd, "recv_displ")?;
+        let send_part = Partition::new(send, &sc[..self.size], &sd[..self.size]);
+        let mut recv_part = PartitionMut::new(recv, &rc[..self.size], &rd[..self.size]);
+        self.world
+            .all_to_all_varcount_into(&send_part, &mut recv_part);
+        Ok(())
+    }
+
+    fn all_reduce_max_f64(&self, value: f64) -> Result<f64, FftBenchError> {
+        let mut out = 0.0_f64;
+        self.world
+            .all_reduce_into(&value, &mut out, SystemOperation::max());
+        Ok(out)
+    }
+}
 
 fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex64> {
     let n_g = sphere.n_g();
@@ -77,36 +202,55 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
         let mut out = WaveBlockG::zeros(&layout);
         for batch_size in [1usize, 2, usize::MAX] {
             for n_threads in [1usize, 2] {
-                let cfg = VariantBConfig {
-                    n_threads,
-                    batch_size,
-                    backend: FftBackendKind::RustFft,
-                    mode: WavefunctionMode::Full,
-                };
-                let mut plan =
-                    VariantBPlan::new(&world, full.clone(), layout.clone(), &v_real, cfg).unwrap();
-                let (_, audit) = plan
-                    .apply_timed_with_line_audit(&comm, &psi, &mut out)
-                    .unwrap();
-                let expected = [
-                    per_axis_full[0] * n_bands,
-                    per_axis_full[1] * n_bands,
-                    per_axis_full[2] * n_bands,
-                ];
-                let sum = total_audit(&world, audit);
-                assert_eq!(
-                    sum[0], expected,
-                    "variant b full n_bands={n_bands} batch={batch_size}: fwd audit sum"
-                );
-                assert_eq!(sum[1], expected, "variant b full bwd audit sum");
-                check_local_output(
-                    &layout,
-                    &out,
-                    &ref_global,
-                    full.n_g(),
-                    &format!(
-                        "variant b full n_bands={n_bands} batch={batch_size} threads={n_threads}"
-                    ),
+                let mut outputs = Vec::new();
+                for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
+                    let cfg = VariantBConfig {
+                        threading,
+                        n_threads,
+                        batch_size,
+                        backend: FftBackendKind::RustFft,
+                        mode: WavefunctionMode::Full,
+                    };
+                    let mut plan =
+                        VariantBPlan::new(&world, full.clone(), layout.clone(), &v_real, cfg)
+                            .unwrap();
+                    assert_eq!(plan.effective_threading(), threading);
+                    let (_, audit) = plan
+                        .apply_timed_with_line_audit(&comm, &psi, &mut out)
+                        .unwrap();
+                    let expected = [
+                        per_axis_full[0] * n_bands,
+                        per_axis_full[1] * n_bands,
+                        per_axis_full[2] * n_bands,
+                    ];
+                    let sum = total_audit(&world, audit);
+                    assert_eq!(
+                        sum[0], expected,
+                        "variant b full n_bands={n_bands} batch={batch_size} threading={threading:?}: fwd audit sum"
+                    );
+                    assert_eq!(
+                        sum[1], expected,
+                        "variant b full n_bands={n_bands} batch={batch_size} threading={threading:?}: bwd audit sum"
+                    );
+                    check_local_output(
+                        &layout,
+                        &out,
+                        &ref_global,
+                        full.n_g(),
+                        &format!(
+                            "variant b full n_bands={n_bands} batch={batch_size} threads={n_threads} threading={threading:?}"
+                        ),
+                    );
+                    outputs.push(out.as_slice().to_vec());
+                }
+                let max_diff = outputs[0]
+                    .iter()
+                    .zip(outputs[1].iter())
+                    .map(|(a, b)| (*a - *b).norm())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_diff < 1e-12,
+                    "variant b full over-bands vs inside-fft mismatch n_bands={n_bands} batch={batch_size} threads={n_threads}: {max_diff:.3e}"
                 );
             }
         }
@@ -143,40 +287,135 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
         let ref_global = apply_v_loc_dense(&full, &v_real, &psi_full, n_bands).unwrap();
 
         for batch_size in [1usize, 2, usize::MAX] {
-            let cfg = VariantBConfig {
-                n_threads: 2,
-                batch_size,
-                backend: FftBackendKind::RustFft,
-                mode: WavefunctionMode::RealGamma,
-            };
-            let mut plan =
-                VariantBPlan::new(&world, half.clone(), layout.clone(), &v_real, cfg).unwrap();
-            let (_, audit) = plan
-                .apply_timed_with_line_audit(&comm, &psi, &mut out)
-                .unwrap();
-            let expected = [
-                per_axis_full[0] * lanes,
-                per_axis_full[1] * lanes,
-                per_axis_full[2] * lanes,
-            ];
-            let sum = total_audit(&world, audit);
-            assert_eq!(
-                sum[0], expected,
-                "variant b gamma n_bands={n_bands} batch={batch_size}: fwd audit sum"
-            );
-            assert_eq!(sum[1], expected, "variant b gamma bwd audit sum");
+            let mut outputs = Vec::new();
+            for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
+                let cfg = VariantBConfig {
+                    threading,
+                    n_threads: 2,
+                    batch_size,
+                    backend: FftBackendKind::RustFft,
+                    mode: WavefunctionMode::RealGamma,
+                };
+                let mut plan =
+                    VariantBPlan::new(&world, half.clone(), layout.clone(), &v_real, cfg).unwrap();
+                assert_eq!(plan.effective_threading(), threading);
+                let (_, audit) = plan
+                    .apply_timed_with_line_audit(&comm, &psi, &mut out)
+                    .unwrap();
+                let expected = [
+                    per_axis_full[0] * lanes,
+                    per_axis_full[1] * lanes,
+                    per_axis_full[2] * lanes,
+                ];
+                let sum = total_audit(&world, audit);
+                assert_eq!(
+                    sum[0], expected,
+                    "variant b gamma n_bands={n_bands} batch={batch_size} threading={threading:?}: fwd audit sum"
+                );
+                assert_eq!(
+                    sum[1], expected,
+                    "variant b gamma n_bands={n_bands} batch={batch_size} threading={threading:?}: bwd audit sum"
+                );
 
-            for band in 0..n_bands {
-                for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
-                    let g = half.g_vecs()[g_idx];
-                    let got = out.band_slice(band)[lg];
-                    let want = ref_global[band * n_g_full + full_index[&g]];
-                    assert!(
-                        (got - want).norm() < 1e-12,
-                        "variant b gamma n_bands={n_bands} batch={batch_size} band={band} g={g:?}: got {got:?} want {want:?}"
-                    );
+                for band in 0..n_bands {
+                    for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
+                        let g = half.g_vecs()[g_idx];
+                        let got = out.band_slice(band)[lg];
+                        let want = ref_global[band * n_g_full + full_index[&g]];
+                        assert!(
+                            (got - want).norm() < 1e-12,
+                            "variant b gamma n_bands={n_bands} batch={batch_size} threading={threading:?} band={band} g={g:?}: got {got:?} want {want:?}"
+                        );
+                    }
                 }
+                outputs.push(out.as_slice().to_vec());
             }
+            let max_diff = outputs[0]
+                .iter()
+                .zip(outputs[1].iter())
+                .map(|(a, b)| (*a - *b).norm())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff < 1e-12,
+                "variant b gamma over-bands vs inside-fft mismatch n_bands={n_bands} batch={batch_size}: {max_diff:.3e}"
+            );
         }
+    }
+
+    // Auto resolves from lanes >= threads across all ranks, in both modes.
+    for (mode, sphere, cases) in [
+        (
+            WavefunctionMode::Full,
+            &full,
+            &[
+                (3usize, 3usize, 2usize, ThreadingMode::OverBands),
+                (2usize, 2usize, 2usize, ThreadingMode::OverBands),
+                (1usize, 1usize, 2usize, ThreadingMode::InsideFft),
+            ][..],
+        ),
+        (
+            WavefunctionMode::RealGamma,
+            &half,
+            &[
+                (4usize, 2usize, 2usize, ThreadingMode::OverBands),
+                (3usize, 2usize, 2usize, ThreadingMode::OverBands),
+                (3usize, 2usize, 3usize, ThreadingMode::InsideFft),
+            ][..],
+        ),
+    ] {
+        for &(n_bands, lanes, n_threads, expected) in cases {
+            let layout = GDistributedLayout::new(sphere, n_bands, nranks, rank).unwrap();
+            let cfg = VariantBConfig {
+                threading: ThreadingMode::Auto,
+                n_threads,
+                batch_size: usize::MAX,
+                backend: FftBackendKind::RustFft,
+                mode,
+            };
+            let plan = VariantBPlan::new(&world, sphere.clone(), layout, &v_real, cfg).unwrap();
+            assert_eq!(
+                plan.effective_threading(),
+                expected,
+                "auto mode={mode:?} n_bands={n_bands} lanes={lanes} threads={n_threads}"
+            );
+        }
+    }
+
+    // Over-bands must reserve and expose its worker team and allocate nothing
+    // after warm-up at 1 and 4 threads.
+    let layout = GDistributedLayout::new(&full, 4, nranks, rank).unwrap();
+    let psi = WaveBlockG::synthetic(&full, &layout, 701);
+    let mut out = WaveBlockG::zeros(&layout);
+    let no_alloc_comm = NoAllocMpiComm::new(&world).unwrap();
+    for n_threads in [1usize, 4] {
+        let cfg = VariantBConfig {
+            threading: ThreadingMode::OverBands,
+            n_threads,
+            batch_size: 1,
+            backend: FftBackendKind::RustFft,
+            mode: WavefunctionMode::Full,
+        };
+        let mut plan =
+            VariantBPlan::new(&world, full.clone(), layout.clone(), &v_real, cfg).unwrap();
+        assert_eq!(plan.effective_threading(), ThreadingMode::OverBands);
+        if n_threads > 1 {
+            assert_eq!(
+                plan.shared_engine_mut().map(|engine| engine.num_threads()),
+                Some(n_threads),
+                "variant b over-bands shared engine width at {n_threads} threads"
+            );
+        }
+        for _ in 0..2 {
+            plan.apply_timed_with_line_audit(&no_alloc_comm, &psi, &mut out)
+                .unwrap();
+        }
+        let allocations = measure(|| {
+            plan.apply_timed_with_line_audit(&no_alloc_comm, &psi, &mut out)
+                .unwrap();
+        });
+        assert_eq!(
+            allocations, 0,
+            "variant b over-bands apply allocated after warm-up at {n_threads} threads"
+        );
     }
 }

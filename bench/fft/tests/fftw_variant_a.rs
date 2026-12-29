@@ -91,6 +91,7 @@ fn fftw_backend_matches_dense_reference() {
     }
     let gamma_ref = apply_v_loc_dense(&full, &v_real, &psi_full, gamma_bands).unwrap();
     let cfg = VariantCConfig {
+        threading: ThreadingMode::OverBands,
         n_threads: 2,
         batch_size: 2,
         backend: FftBackendKind::Fftw(tenferro_fft::FftwPlanning::Estimate),

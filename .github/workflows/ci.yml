@@ -125,14 +125,16 @@ jobs:
 
   mpi:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - name: Install OpenMPI
-        run: sudo apt-get update && sudo apt-get install -y openmpi-bin libopenmpi-dev libclang-dev
+        run: |
+          sudo apt-get -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::Retries=3 install -y openmpi-bin libopenmpi-dev libclang-dev
       - name: Clippy bench/fft with MPI
         run: cargo clippy --manifest-path bench/fft/Cargo.toml --features mpi --all-targets --profile ci --locked -- -D warnings
       - name: Build MPI tests

@@ -19,14 +19,16 @@ use crate::layout::{GDistributedLayout, WaveBlockG};
 use crate::sphere::{GSphere, LineCounts, SkipMode, wrap_index};
 use crate::sphere_map::{SphereMap, WavefunctionMode};
 use crate::variant_a::{
-    BenchmarkReport, DurationSummary, FftBackendKind, RoundTripTiming, ThreadingMode,
-    build_cpu_engine, for_chunks_mut_on_engine,
+    BenchmarkReport, DurationSummary, FftBackendKind, OverBandsPool, RoundTripTiming,
+    ThreadingMode, build_cpu_engine, for_chunks_mut_on_engine,
 };
 
 /// Configuration for a [`VariantCPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VariantCConfig {
-    /// Number of threads inside the local FFTs.
+    /// Threading strategy inside each rank.
+    pub threading: ThreadingMode,
+    /// Number of threads available to this rank.
     pub n_threads: usize,
     /// Number of complex FFT lanes (bands, or band pairs at Γ) per batch.
     pub batch_size: usize,
@@ -39,6 +41,7 @@ pub struct VariantCConfig {
 impl Default for VariantCConfig {
     fn default() -> Self {
         Self {
+            threading: ThreadingMode::OverBands,
             n_threads: 1,
             batch_size: usize::MAX,
             backend: FftBackendKind::RustFft,
@@ -60,11 +63,122 @@ struct BatchMeta {
     bwd_recv_displs: Vec<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn make_batch_meta(
+    nranks: usize,
+    lane_start: usize,
+    n_lanes: usize,
+    n_local_sticks: usize,
+    rank_active_sticks: &[Vec<usize>],
+    r0_ranges: &[Range<usize>],
+    r0_count: usize,
+) -> BatchMeta {
+    let mut fwd_send_counts = Vec::with_capacity(nranks);
+    let mut fwd_send_displs = Vec::with_capacity(nranks);
+    let mut fwd_recv_counts = Vec::with_capacity(nranks);
+    let mut fwd_recv_displs = Vec::with_capacity(nranks);
+    let mut send_off = 0usize;
+    let mut recv_off = 0usize;
+    for d in 0..nranks {
+        fwd_send_displs.push(send_off);
+        let count = n_lanes * n_local_sticks * r0_ranges[d].len();
+        fwd_send_counts.push(count);
+        send_off += count;
+
+        fwd_recv_displs.push(recv_off);
+        let count = n_lanes * rank_active_sticks[d].len() * r0_count;
+        fwd_recv_counts.push(count);
+        recv_off += count;
+    }
+    let bwd_send_counts = fwd_recv_counts.clone();
+    let bwd_send_displs = fwd_recv_displs.clone();
+    let bwd_recv_counts = fwd_send_counts.clone();
+    let bwd_recv_displs = fwd_send_displs.clone();
+    BatchMeta {
+        lane_start,
+        n_lanes,
+        fwd_send_counts,
+        fwd_send_displs,
+        fwd_recv_counts,
+        fwd_recv_displs,
+        bwd_send_counts,
+        bwd_send_displs,
+        bwd_recv_counts,
+        bwd_recv_displs,
+    }
+}
+
+struct OverBandsBatch {
+    meta: BatchMeta,
+    band_start: usize,
+    band_count: usize,
+    stick_buf: Vec<Complex64>,
+    box_buf: Vec<Complex64>,
+}
+
+struct OverBandsWorker {
+    engine: CpuEngine,
+    executor: FftExecutor,
+    batches: Vec<OverBandsBatch>,
+    band_start: usize,
+    line_counts: [[usize; 3]; 2],
+    last_error: Option<FftBenchError>,
+}
+
+struct OverBandsState {
+    pool: Option<OverBandsPool>,
+    workers: Vec<OverBandsWorker>,
+    shares: Vec<usize>,
+    send_buf: Vec<Complex64>,
+    recv_buf: Vec<Complex64>,
+}
+
+fn band_span(
+    mode: WavefunctionMode,
+    lane_start: usize,
+    n_lanes: usize,
+    n_bands: usize,
+) -> (usize, usize) {
+    match mode {
+        WavefunctionMode::Full => (lane_start, n_lanes),
+        WavefunctionMode::RealGamma => {
+            let band_start = 2 * lane_start;
+            let band_count = (2 * n_lanes).min(n_bands - band_start);
+            (band_start, band_count)
+        }
+    }
+}
+
+fn max_exchange_lens(batches: &[BatchMeta]) -> (usize, usize) {
+    let max_send = batches
+        .iter()
+        .map(|b| {
+            b.fwd_send_counts
+                .iter()
+                .sum::<usize>()
+                .max(b.bwd_send_counts.iter().sum::<usize>())
+        })
+        .max()
+        .unwrap_or(0);
+    let max_recv = batches
+        .iter()
+        .map(|b| {
+            b.fwd_recv_counts
+                .iter()
+                .sum::<usize>()
+                .max(b.bwd_recv_counts.iter().sum::<usize>())
+        })
+        .max()
+        .unwrap_or(0);
+    (max_send, max_recv)
+}
+
 /// Preallocated plan for variant (c) on one rank.
 pub struct VariantCPlan {
     map: SphereMap,
     g_layout: GDistributedLayout,
     config: VariantCConfig,
+    effective_threading: ThreadingMode,
     engine: CpuEngine,
     executor: FftExecutor,
     n_bands: usize,
@@ -89,6 +203,7 @@ pub struct VariantCPlan {
     fft1: FftOptions,
     ifft2: FftOptions,
     fft2: FftOptions,
+    over_bands: Option<OverBandsState>,
 }
 
 impl VariantCPlan {
@@ -208,45 +323,17 @@ impl VariantCPlan {
 
         let n_bands = g_layout.n_bands();
         let n_lanes_total = config.mode.n_lanes(n_bands);
-        let mut batches = Vec::new();
-        let mut lane_start = 0usize;
-        while lane_start < n_lanes_total {
-            let n_lanes = config.batch_size.min(n_lanes_total - lane_start);
-            let mut fwd_send_counts = Vec::with_capacity(nranks);
-            let mut fwd_send_displs = Vec::with_capacity(nranks);
-            let mut fwd_recv_counts = Vec::with_capacity(nranks);
-            let mut fwd_recv_displs = Vec::with_capacity(nranks);
-            let mut send_off = 0usize;
-            let mut recv_off = 0usize;
-            for d in 0..nranks {
-                fwd_send_displs.push(send_off);
-                let count = n_lanes * n_local_sticks * r0_ranges[d].len();
-                fwd_send_counts.push(count);
-                send_off += count;
-
-                fwd_recv_displs.push(recv_off);
-                let count = n_lanes * rank_active_sticks[d].len() * r0_count;
-                fwd_recv_counts.push(count);
-                recv_off += count;
+        let effective_threading = match config.threading {
+            ThreadingMode::OverBands => ThreadingMode::OverBands,
+            ThreadingMode::InsideFft => ThreadingMode::InsideFft,
+            ThreadingMode::Auto => {
+                if n_lanes_total >= config.n_threads {
+                    ThreadingMode::OverBands
+                } else {
+                    ThreadingMode::InsideFft
+                }
             }
-            let bwd_send_counts = fwd_recv_counts.clone();
-            let bwd_send_displs = fwd_recv_displs.clone();
-            let bwd_recv_counts = fwd_send_counts.clone();
-            let bwd_recv_displs = fwd_send_displs.clone();
-            batches.push(BatchMeta {
-                lane_start,
-                n_lanes,
-                fwd_send_counts,
-                fwd_send_displs,
-                fwd_recv_counts,
-                fwd_recv_displs,
-                bwd_send_counts,
-                bwd_send_displs,
-                bwd_recv_counts,
-                bwd_recv_displs,
-            });
-            lane_start += n_lanes;
-        }
+        };
 
         let n0_local = r0_count;
         let spatial_len = n0_local * n1 * n2;
@@ -264,35 +351,144 @@ impl VariantCPlan {
             }
         }
 
-        let max_lanes = batches.iter().map(|b| b.n_lanes).max().unwrap_or(0);
-        let max_send = batches
-            .iter()
-            .map(|b| {
-                b.fwd_send_counts
-                    .iter()
-                    .sum::<usize>()
-                    .max(b.bwd_send_counts.iter().sum::<usize>())
-            })
-            .max()
-            .unwrap_or(0);
-        let max_recv = batches
-            .iter()
-            .map(|b| {
-                b.fwd_recv_counts
-                    .iter()
-                    .sum::<usize>()
-                    .max(b.bwd_recv_counts.iter().sum::<usize>())
-            })
-            .max()
-            .unwrap_or(0);
+        let (engine, executor, batches, stick_buf, box_buf, send_buf, recv_buf, mut over_bands) =
+            if effective_threading == ThreadingMode::InsideFft {
+                let mut batches = Vec::new();
+                let mut lane_start = 0usize;
+                while lane_start < n_lanes_total {
+                    let n_lanes = config.batch_size.min(n_lanes_total - lane_start);
+                    batches.push(make_batch_meta(
+                        nranks,
+                        lane_start,
+                        n_lanes,
+                        n_local_sticks,
+                        &rank_active_sticks,
+                        &r0_ranges,
+                        r0_count,
+                    ));
+                    lane_start += n_lanes;
+                }
+                let max_lanes = batches.iter().map(|b| b.n_lanes).max().unwrap_or(0);
+                let (max_send, max_recv) = max_exchange_lens(&batches);
+                let engine = build_cpu_engine(config.n_threads, config.backend, nranks == 1)?;
+                (
+                    engine,
+                    FftExecutor::default(),
+                    batches,
+                    bytemuck::allocation::zeroed_vec(n0 * n_local_sticks * max_lanes),
+                    bytemuck::allocation::zeroed_vec(spatial_len * max_lanes),
+                    bytemuck::allocation::zeroed_vec(max_send),
+                    bytemuck::allocation::zeroed_vec(max_recv),
+                    None,
+                )
+            } else {
+                let active_workers = config.n_threads.min(n_lanes_total.max(1));
+                let pool = if active_workers > 1 && n_lanes_total > 0 {
+                    Some(OverBandsPool::build(active_workers, nranks == 1)?)
+                } else {
+                    None
+                };
+                let base_lanes = n_lanes_total / active_workers;
+                let rem_lanes = n_lanes_total % active_workers;
+                let mut workers = Vec::with_capacity(active_workers);
+                let mut all_batch_meta = Vec::new();
+                let mut lane_start = 0usize;
+                for w in 0..active_workers {
+                    let worker_lanes = base_lanes + usize::from(w < rem_lanes);
+                    let worker_lane_start = lane_start;
+                    let mut worker_batches = Vec::new();
+                    let mut local_lane_start = worker_lane_start;
+                    let worker_lane_end = worker_lane_start + worker_lanes;
+                    while local_lane_start < worker_lane_end {
+                        let n_lanes = config.batch_size.min(worker_lane_end - local_lane_start);
+                        let meta = make_batch_meta(
+                            nranks,
+                            local_lane_start,
+                            n_lanes,
+                            n_local_sticks,
+                            &rank_active_sticks,
+                            &r0_ranges,
+                            r0_count,
+                        );
+                        let (band_start, band_count) =
+                            band_span(config.mode, local_lane_start, n_lanes, n_bands);
+                        all_batch_meta.push(make_batch_meta(
+                            nranks,
+                            local_lane_start,
+                            n_lanes,
+                            n_local_sticks,
+                            &rank_active_sticks,
+                            &r0_ranges,
+                            r0_count,
+                        ));
+                        worker_batches.push(OverBandsBatch {
+                            meta,
+                            band_start,
+                            band_count,
+                            stick_buf: bytemuck::allocation::zeroed_vec(
+                                n0 * n_local_sticks * n_lanes,
+                            ),
+                            box_buf: bytemuck::allocation::zeroed_vec(spatial_len * n_lanes),
+                        });
+                        local_lane_start += n_lanes;
+                    }
+                    let (band_start, _) =
+                        band_span(config.mode, worker_lane_start, worker_lanes, n_bands);
+                    let worker_engine = build_cpu_engine(1, config.backend, nranks == 1)?;
+                    workers.push(OverBandsWorker {
+                        engine: worker_engine,
+                        executor: FftExecutor::default(),
+                        batches: worker_batches,
+                        band_start,
+                        line_counts: [[0; 3]; 2],
+                        last_error: None,
+                    });
+                    lane_start = worker_lane_end;
+                }
+                let (max_send, max_recv) = max_exchange_lens(&all_batch_meta);
+                let shares = vec![1usize; active_workers];
+                (
+                    build_cpu_engine(1, config.backend, nranks == 1)?,
+                    FftExecutor::default(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(OverBandsState {
+                        pool,
+                        workers,
+                        shares,
+                        send_buf: bytemuck::allocation::zeroed_vec(max_send),
+                        recv_buf: bytemuck::allocation::zeroed_vec(max_recv),
+                    }),
+                )
+            };
 
-        let engine = build_cpu_engine(config.n_threads, config.backend, nranks == 1)?;
+        // First-touch per-worker work arrays on the threads that use them.
+        if let Some(OverBandsState {
+            pool,
+            workers,
+            shares,
+            ..
+        }) = &mut over_bands
+        {
+            run_c_workers(pool, workers, shares, |worker| {
+                for batch in &mut worker.batches {
+                    batch.stick_buf.fill(Complex64::new(0.0, 0.0));
+                    batch.box_buf.fill(Complex64::new(0.0, 0.0));
+                }
+                Ok(())
+            })?;
+        }
+
         Ok(Self {
             map,
             g_layout,
             config,
+            effective_threading,
             engine,
-            executor: FftExecutor::default(),
+            executor,
             n_bands,
             n_lanes_total,
             n_local_sticks,
@@ -305,16 +501,17 @@ impl VariantCPlan {
             r0_count,
             batches,
             v_scaled_local,
-            stick_buf: bytemuck::allocation::zeroed_vec(n0 * n_local_sticks * max_lanes),
-            box_buf: bytemuck::allocation::zeroed_vec(spatial_len * max_lanes),
-            send_buf: bytemuck::allocation::zeroed_vec(max_send),
-            recv_buf: bytemuck::allocation::zeroed_vec(max_recv),
+            stick_buf,
+            box_buf,
+            send_buf,
+            recv_buf,
             ifft0: FftOptions::default().axis(0).norm(FftNorm::Forward),
             fft0: FftOptions::default().axis(0).norm(FftNorm::Backward),
             ifft1: FftOptions::default().axis(1).norm(FftNorm::Forward),
             fft1: FftOptions::default().axis(1).norm(FftNorm::Backward),
             ifft2: FftOptions::default().axis(2).norm(FftNorm::Forward),
             fft2: FftOptions::default().axis(2).norm(FftNorm::Backward),
+            over_bands,
         })
     }
 
@@ -338,11 +535,22 @@ impl VariantCPlan {
         self.config
     }
 
-    /// Engine owning the plan's thread team (serial when `n_threads <= 1`).
-    /// Callers can reuse it for other contractions so the rank has one team
-    /// instead of two.
-    pub fn shared_engine_mut(&mut self) -> &mut CpuEngine {
-        &mut self.engine
+    /// Engine owning the plan's thread team, if one was reserved.
+    /// In inside-FFT mode this is the plan's engine; in over-bands mode it is
+    /// the pool's engine. Callers can reuse it for other contractions so the
+    /// rank has one team instead of two.
+    pub fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
+        if self.effective_threading == ThreadingMode::OverBands {
+            self.over_bands
+                .as_mut()
+                .and_then(|state| state.pool.as_mut())
+                .and_then(|pool| match pool {
+                    OverBandsPool::Engine(engine) => Some(engine.as_mut()),
+                    OverBandsPool::Pool(_) => None,
+                })
+        } else {
+            Some(&mut self.engine)
+        }
     }
 
     /// Exact 1D FFT line counts per axis (one direction, one lane).
@@ -353,6 +561,11 @@ impl VariantCPlan {
     /// Number of complex FFT lanes (bands, or band pairs at Γ).
     pub const fn n_lanes(&self) -> usize {
         self.n_lanes_total
+    }
+
+    /// Effective threading mode after resolving [`ThreadingMode::Auto`].
+    pub const fn effective_threading(&self) -> ThreadingMode {
+        self.effective_threading
     }
 
     fn validate_call(
@@ -405,6 +618,9 @@ impl VariantCPlan {
         out: &mut WaveBlockG,
     ) -> Result<(RoundTripTiming, [[usize; 3]; 2]), FftBenchError> {
         self.validate_call(comm, psi, out)?;
+        if self.effective_threading == ThreadingMode::OverBands {
+            return self.apply_over_bands(comm, psi, out);
+        }
         let total_start = Instant::now();
         let mut transpose_forward = Duration::ZERO;
         let mut local_fft = Duration::ZERO;
@@ -630,6 +846,249 @@ impl VariantCPlan {
         ))
     }
 
+    fn apply_over_bands(
+        &mut self,
+        comm: &dyn Comm,
+        psi: &WaveBlockG,
+        out: &mut WaveBlockG,
+    ) -> Result<(RoundTripTiming, [[usize; 3]; 2]), FftBenchError> {
+        let total_start = Instant::now();
+        let mut transpose_forward = Duration::ZERO;
+        let mut local_fft = Duration::ZERO;
+        let mut load_imbalance = Duration::ZERO;
+        let mut transpose_backward = Duration::ZERO;
+
+        let full = self.map.full();
+        let [n0, n1, n2] = full.box_dims();
+        let n0_local = self.r0_count;
+        let spatial_len = n0_local * n1 * n2;
+        let mode = self.config.mode;
+        let n_bands = self.n_bands;
+        let n_g_local = self.g_layout.n_g_local();
+        let n_local_sticks = self.n_local_sticks;
+        let ctx = OverBandsCtx {
+            mode,
+            n0,
+            n1,
+            n2,
+            n0_local,
+            spatial_len,
+            n_bands,
+            n_g_local,
+            n_local_sticks,
+            local_plus_stick: &self.local_plus_stick,
+            local_plus_i0: &self.local_plus_i0,
+            local_minus_stick: &self.local_minus_stick,
+            local_minus_i0: &self.local_minus_i0,
+            rank_active_sticks: &self.rank_active_sticks,
+            full_sticks: full.sticks(),
+            active_i2: full.active_i2(),
+            r0_ranges: &self.r0_ranges,
+            v_scaled_local: &self.v_scaled_local,
+            ifft0: &self.ifft0,
+            fft0: &self.fft0,
+            ifft1: &self.ifft1,
+            fft1: &self.fft1,
+            ifft2: &self.ifft2,
+            fft2: &self.fft2,
+        };
+        let state = self
+            .over_bands
+            .as_mut()
+            .expect("over-bands plan has over-bands state");
+        for worker in &mut state.workers {
+            worker.line_counts = [[0; 3]; 2];
+            worker.last_error = None;
+        }
+
+        let t_local1 = Instant::now();
+        run_c_workers(
+            &mut state.pool,
+            &mut state.workers,
+            &state.shares,
+            |worker| over_bands_phase1(&ctx, worker, psi.as_slice()),
+        )?;
+        local_fft += t_local1.elapsed();
+
+        let t_fwd = Instant::now();
+        {
+            let OverBandsState {
+                workers,
+                send_buf,
+                recv_buf,
+                ..
+            } = state;
+            for worker in workers.iter_mut() {
+                for batch in worker.batches.iter_mut() {
+                    let meta = &batch.meta;
+                    let n_lanes = meta.n_lanes;
+                    let stick_len = n0 * n_local_sticks * n_lanes;
+                    let box_len = spatial_len * n_lanes;
+                    let fwd_send_len: usize = meta.fwd_send_counts.iter().sum();
+                    let fwd_recv_len: usize = meta.fwd_recv_counts.iter().sum();
+                    pack_forward_send(
+                        n_lanes,
+                        n0,
+                        n_local_sticks,
+                        ctx.r0_ranges,
+                        &meta.fwd_send_displs,
+                        &batch.stick_buf[..stick_len],
+                        &mut send_buf[..fwd_send_len],
+                    );
+                    comm.all_to_all_v(
+                        &send_buf[..fwd_send_len],
+                        &meta.fwd_send_counts,
+                        &meta.fwd_send_displs,
+                        &mut recv_buf[..fwd_recv_len],
+                        &meta.fwd_recv_counts,
+                        &meta.fwd_recv_displs,
+                    )?;
+                    unpack_forward_recv(
+                        n_lanes,
+                        n0_local,
+                        n1,
+                        n2,
+                        n0_local,
+                        ctx.rank_active_sticks,
+                        ctx.full_sticks,
+                        &meta.fwd_recv_displs,
+                        &recv_buf[..fwd_recv_len],
+                        &mut batch.box_buf[..box_len],
+                    );
+                }
+            }
+        }
+        transpose_forward += t_fwd.elapsed();
+
+        let t_local2 = Instant::now();
+        run_c_workers(
+            &mut state.pool,
+            &mut state.workers,
+            &state.shares,
+            |worker| over_bands_phase2(&ctx, worker),
+        )?;
+        local_fft += t_local2.elapsed();
+
+        let t_imb = Instant::now();
+        comm.barrier()?;
+        load_imbalance += t_imb.elapsed();
+
+        let t_bwd = Instant::now();
+        {
+            let OverBandsState {
+                workers,
+                send_buf,
+                recv_buf,
+                ..
+            } = state;
+            for worker in workers.iter_mut() {
+                for batch in worker.batches.iter_mut() {
+                    let meta = &batch.meta;
+                    let n_lanes = meta.n_lanes;
+                    let stick_len = n0 * n_local_sticks * n_lanes;
+                    let box_len = spatial_len * n_lanes;
+                    let bwd_send_len: usize = meta.bwd_send_counts.iter().sum();
+                    let bwd_recv_len: usize = meta.bwd_recv_counts.iter().sum();
+                    pack_backward_send(
+                        n_lanes,
+                        n0_local,
+                        n1,
+                        n2,
+                        n0_local,
+                        ctx.rank_active_sticks,
+                        ctx.full_sticks,
+                        &meta.bwd_send_displs,
+                        &batch.box_buf[..box_len],
+                        &mut send_buf[..bwd_send_len],
+                    );
+                    comm.all_to_all_v(
+                        &send_buf[..bwd_send_len],
+                        &meta.bwd_send_counts,
+                        &meta.bwd_send_displs,
+                        &mut recv_buf[..bwd_recv_len],
+                        &meta.bwd_recv_counts,
+                        &meta.bwd_recv_displs,
+                    )?;
+                    unpack_backward_recv(
+                        n_lanes,
+                        n0,
+                        n_local_sticks,
+                        ctx.r0_ranges,
+                        &meta.bwd_recv_displs,
+                        &recv_buf[..bwd_recv_len],
+                        &mut batch.stick_buf[..stick_len],
+                    );
+                }
+            }
+        }
+        transpose_backward += t_bwd.elapsed();
+
+        let t_local3 = Instant::now();
+        {
+            let OverBandsState {
+                pool,
+                workers,
+                shares,
+                ..
+            } = state;
+            let n_workers = workers.len();
+            if n_workers <= MAX_STACK_SLOTS {
+                let mut slots: [Option<OverBandsOutputSlot<'_>>; MAX_STACK_SLOTS] =
+                    std::array::from_fn(|_| None);
+                let mut rest = out.as_mut_slice();
+                for (slot, worker) in slots.iter_mut().zip(workers.iter_mut()) {
+                    let out_len = worker
+                        .batches
+                        .iter()
+                        .map(|batch| batch.band_count)
+                        .sum::<usize>()
+                        * n_g_local;
+                    let (head, tail) = rest.split_at_mut(out_len);
+                    rest = tail;
+                    *slot = Some(OverBandsOutputSlot { worker, out: head });
+                }
+                run_phase3_slots(pool, shares, &mut slots[..n_workers], &ctx)?;
+            } else {
+                let mut rest = out.as_mut_slice();
+                let mut slots: Vec<Option<OverBandsOutputSlot<'_>>> = Vec::with_capacity(n_workers);
+                for worker in workers.iter_mut() {
+                    let out_len = worker
+                        .batches
+                        .iter()
+                        .map(|batch| batch.band_count)
+                        .sum::<usize>()
+                        * n_g_local;
+                    let (head, tail) = rest.split_at_mut(out_len);
+                    rest = tail;
+                    slots.push(Some(OverBandsOutputSlot { worker, out: head }));
+                }
+                run_phase3_slots(pool, shares, &mut slots, &ctx)?;
+            }
+        }
+        local_fft += t_local3.elapsed();
+
+        let mut line_counts = [[0usize; 3]; 2];
+        for worker in &state.workers {
+            for (dst_dir, src_dir) in line_counts.iter_mut().zip(worker.line_counts.iter()) {
+                for (dst, &src) in dst_dir.iter_mut().zip(src_dir.iter()) {
+                    *dst += src;
+                }
+            }
+        }
+        let total = total_start.elapsed();
+        Ok((
+            RoundTripTiming {
+                transpose_forward,
+                local_fft,
+                internal_transpose: Duration::ZERO,
+                load_imbalance,
+                transpose_backward,
+                total,
+            },
+            line_counts,
+        ))
+    }
+
     /// Run `warmup` untimed iterations and `iters` barrier-synchronized timed
     /// iterations.
     pub fn benchmark(
@@ -677,11 +1136,7 @@ impl VariantCPlan {
             imbalance_secs.push(imb_s);
         }
         Ok(BenchmarkReport {
-            effective_threading: if self.config.n_threads > 1 {
-                ThreadingMode::InsideFft
-            } else {
-                ThreadingMode::OverBands
-            },
+            effective_threading: self.effective_threading,
             line_counts: self.line_counts(),
             total: DurationSummary::from_secs(&total_secs),
             transpose: DurationSummary::from_secs(&transpose_secs),
@@ -691,6 +1146,247 @@ impl VariantCPlan {
             samples,
         })
     }
+}
+
+struct OverBandsCtx<'a> {
+    mode: WavefunctionMode,
+    n0: usize,
+    n1: usize,
+    n2: usize,
+    n0_local: usize,
+    spatial_len: usize,
+    n_bands: usize,
+    n_g_local: usize,
+    n_local_sticks: usize,
+    local_plus_stick: &'a [usize],
+    local_plus_i0: &'a [usize],
+    local_minus_stick: &'a [Option<usize>],
+    local_minus_i0: &'a [Option<usize>],
+    rank_active_sticks: &'a [Vec<usize>],
+    full_sticks: &'a [crate::sphere::Stick],
+    active_i2: &'a [usize],
+    r0_ranges: &'a [Range<usize>],
+    v_scaled_local: &'a [f64],
+    ifft0: &'a FftOptions,
+    fft0: &'a FftOptions,
+    ifft1: &'a FftOptions,
+    fft1: &'a FftOptions,
+    ifft2: &'a FftOptions,
+    fft2: &'a FftOptions,
+}
+
+struct OverBandsOutputSlot<'a> {
+    worker: &'a mut OverBandsWorker,
+    out: &'a mut [Complex64],
+}
+
+/// Maximum number of over-bands workers whose output slots are kept on the
+/// stack without heap allocation. Larger teams fall back to a `Vec`.
+const MAX_STACK_SLOTS: usize = 256;
+
+fn run_phase3_slots(
+    pool: &mut Option<OverBandsPool>,
+    shares: &[usize],
+    slots: &mut [Option<OverBandsOutputSlot<'_>>],
+    ctx: &OverBandsCtx<'_>,
+) -> Result<(), FftBenchError> {
+    if let Some(pool) = pool
+        && slots.len() > 1
+    {
+        let shares = &shares[..slots.len()];
+        pool.with_exec(slots.len(), |exec| {
+            exec.fork_sized_slots(shares, slots, |_, slot, _| {
+                let slot = slot.as_mut().expect("output slot initialized");
+                match over_bands_phase3(ctx, slot.worker, slot.out) {
+                    Ok(()) => slot.worker.last_error = None,
+                    Err(err) => slot.worker.last_error = Some(err),
+                }
+            })
+            .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
+        })??;
+        for slot in slots.iter_mut() {
+            let slot = slot.as_mut().expect("output slot initialized");
+            if let Some(err) = slot.worker.last_error.take() {
+                return Err(err);
+            }
+        }
+    } else {
+        for slot in slots.iter_mut() {
+            let slot = slot.as_mut().expect("output slot initialized");
+            over_bands_phase3(ctx, slot.worker, slot.out)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_c_workers<F>(
+    pool: &mut Option<OverBandsPool>,
+    workers: &mut [OverBandsWorker],
+    shares: &[usize],
+    f: F,
+) -> Result<(), FftBenchError>
+where
+    F: Fn(&mut OverBandsWorker) -> Result<(), FftBenchError> + Sync,
+{
+    if workers.is_empty() {
+        return Ok(());
+    }
+    if let Some(pool) = pool
+        && workers.len() > 1
+    {
+        let shares = &shares[..workers.len()];
+        pool.with_exec(workers.len(), |exec| {
+            exec.fork_sized_slots(shares, workers, |_, worker, _| match f(worker) {
+                Ok(()) => worker.last_error = None,
+                Err(err) => worker.last_error = Some(err),
+            })
+            .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
+        })??;
+        for worker in workers.iter_mut() {
+            if let Some(err) = worker.last_error.take() {
+                return Err(err);
+            }
+        }
+    } else {
+        f(&mut workers[0])?;
+    }
+    Ok(())
+}
+
+fn over_bands_phase1(
+    ctx: &OverBandsCtx<'_>,
+    worker: &mut OverBandsWorker,
+    psi: &[Complex64],
+) -> Result<(), FftBenchError> {
+    for batch in &mut worker.batches {
+        let lane_start = batch.meta.lane_start;
+        let n_lanes = batch.meta.n_lanes;
+        let stick_len = ctx.n0 * ctx.n_local_sticks * n_lanes;
+        pack_input_to_sticks(
+            &mut worker.engine,
+            ctx.mode,
+            ctx.n0,
+            ctx.n_local_sticks,
+            lane_start,
+            ctx.n_bands,
+            ctx.n_g_local,
+            ctx.local_plus_stick,
+            ctx.local_plus_i0,
+            ctx.local_minus_stick,
+            ctx.local_minus_i0,
+            psi,
+            &mut batch.stick_buf[..stick_len],
+        )?;
+        if ctx.n_local_sticks > 0 {
+            worker.line_counts[0][0] += axis0_transform(
+                &mut worker.executor,
+                &mut worker.engine,
+                &mut batch.stick_buf[..stick_len],
+                ctx.n0,
+                ctx.n_local_sticks * n_lanes,
+                ctx.ifft0,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn over_bands_phase2(
+    ctx: &OverBandsCtx<'_>,
+    worker: &mut OverBandsWorker,
+) -> Result<(), FftBenchError> {
+    for batch in &mut worker.batches {
+        let n_lanes = batch.meta.n_lanes;
+        let box_len = ctx.spatial_len * n_lanes;
+        worker.line_counts[0][1] += axis1_transform(
+            &mut worker.executor,
+            &mut worker.engine,
+            &mut batch.box_buf[..box_len],
+            ctx.n0_local,
+            ctx.n1,
+            ctx.n2,
+            n_lanes,
+            ctx.active_i2,
+            ctx.ifft1,
+        )?;
+        worker.line_counts[0][2] += axis2_transform(
+            &mut worker.executor,
+            &mut worker.engine,
+            &mut batch.box_buf[..box_len],
+            ctx.n0_local,
+            ctx.n1,
+            ctx.n2,
+            n_lanes,
+            ctx.ifft2,
+        )?;
+        multiply_potential(
+            &mut worker.engine,
+            &mut batch.box_buf[..box_len],
+            ctx.spatial_len,
+            ctx.v_scaled_local,
+        )?;
+        worker.line_counts[1][2] += axis2_transform(
+            &mut worker.executor,
+            &mut worker.engine,
+            &mut batch.box_buf[..box_len],
+            ctx.n0_local,
+            ctx.n1,
+            ctx.n2,
+            n_lanes,
+            ctx.fft2,
+        )?;
+        worker.line_counts[1][1] += axis1_transform(
+            &mut worker.executor,
+            &mut worker.engine,
+            &mut batch.box_buf[..box_len],
+            ctx.n0_local,
+            ctx.n1,
+            ctx.n2,
+            n_lanes,
+            ctx.active_i2,
+            ctx.fft1,
+        )?;
+    }
+    Ok(())
+}
+
+fn over_bands_phase3(
+    ctx: &OverBandsCtx<'_>,
+    worker: &mut OverBandsWorker,
+    out: &mut [Complex64],
+) -> Result<(), FftBenchError> {
+    let worker_band_start = worker.band_start;
+    for batch in &mut worker.batches {
+        let n_lanes = batch.meta.n_lanes;
+        let stick_len = ctx.n0 * ctx.n_local_sticks * n_lanes;
+        if ctx.n_local_sticks > 0 {
+            worker.line_counts[1][0] += axis0_transform(
+                &mut worker.executor,
+                &mut worker.engine,
+                &mut batch.stick_buf[..stick_len],
+                ctx.n0,
+                ctx.n_local_sticks * n_lanes,
+                ctx.fft0,
+            )?;
+        }
+        let rel = batch.band_start - worker_band_start;
+        let out_start = rel * ctx.n_g_local;
+        let out_end = out_start + batch.band_count * ctx.n_g_local;
+        gather_sticks_to_output(
+            &mut worker.engine,
+            ctx.mode,
+            ctx.n0,
+            ctx.n_local_sticks,
+            ctx.n_g_local,
+            ctx.local_plus_stick,
+            ctx.local_plus_i0,
+            ctx.local_minus_stick,
+            ctx.local_minus_i0,
+            &batch.stick_buf[..stick_len],
+            &mut out[out_start..out_end],
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
