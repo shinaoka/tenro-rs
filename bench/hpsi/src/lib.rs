@@ -17,6 +17,8 @@ pub mod plan;
 pub mod potential;
 pub mod precision;
 pub mod projectors;
+pub mod subspace;
+pub mod timed;
 pub mod reference;
 pub mod waveblock;
 
@@ -26,4 +28,6 @@ pub use plan::HpsiPlan;
 pub use potential::Potential;
 pub use precision::Precision;
 pub use projectors::{ProjectorChunk, Projectors};
+pub use subspace::{SubspaceConfig, SubspacePlan, SubspaceStep};
+pub use timed::{FftVariant, HpsiComm, HpsiTiming, SimulatedHpsiComm, TimedConfig, TimedHpsiPlan};
 pub use waveblock::WaveBlock;

@@ -98,6 +98,47 @@ pub enum HpsiError {
         actual: usize,
     },
 
+    /// Wavefunction buffer length does not match the requested dimensions.
+    #[error("wavefunction length mismatch: expected {expected}, got {actual}")]
+    InvalidWavefunctionLength {
+        /// Expected length.
+        expected: usize,
+        /// Actual length.
+        actual: usize,
+    },
+
+    /// Subspace column count outside `1..=max_cols`.
+    #[error("subspace columns {n_cols} outside 1..={max_cols}")]
+    SubspaceInvalidColumns {
+        /// Supplied column count.
+        n_cols: usize,
+        /// Plan capacity.
+        max_cols: usize,
+    },
+
+    /// Relative rank threshold must be finite and positive.
+    #[error("invalid subspace rank tolerance {0}")]
+    InvalidSubspaceTolerance(f64),
+
+    /// Every overlap Gram eigenvalue fell below the rank threshold.
+    #[error("subspace lost all rank: none of {n_cols} columns kept")]
+    SubspaceLostRank {
+        /// Supplied column count.
+        n_cols: usize,
+    },
+
+    /// An overlap Gram eigenvalue was not finite.
+    #[error("subspace overlap Gram has a non-finite eigenvalue")]
+    SubspaceNonFiniteEigenvalue,
+
+    /// The timed prototype currently supports scalar spinors only.
+    #[error("timed H/S plan supports scalar spinor blocks, got spinor length {0}")]
+    UnsupportedTimedSpinor(usize),
+
+    /// A simulated-communicator mutex was poisoned.
+    #[error("simulated communicator lock poisoned")]
+    SimulatedCommPoisoned,
+
     /// Underlying tenferro tensor / FFT / contraction failure.
     #[error("tenferro error: {0}")]
     Tensor(#[from] tenferro_tensor::Error),
