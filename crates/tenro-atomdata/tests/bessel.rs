@@ -252,6 +252,14 @@ fn table_range_and_mesh_validation_are_typed() {
         Err(BesselError::InvalidSpacing { .. })
     ));
     assert!(matches!(
+        BesselTransformTable::new(&grid, &values, 0, 1.0, 2.0_f64.powi(-64)),
+        Err(BesselError::InvalidSpacing { .. })
+    ));
+    assert!(matches!(
+        BesselTransformTable::new(&grid, &values, 0, 1.0, 1e-15),
+        Err(BesselError::InvalidSpacing { .. })
+    ));
+    assert!(matches!(
         BesselTransformTable::new(&grid, &[0.0, 1.0], 0, 1.0, DEFAULT_Q_SPACING),
         Err(BesselError::Spline(_))
     ));
