@@ -348,6 +348,7 @@ impl TimedHpsiPlan {
             }
             FftVariant::C => {
                 let cfg = VariantCConfig {
+                    threading: tenro_bench_fft::ThreadingMode::InsideFft,
                     n_threads: config.n_threads,
                     batch_size: config.batch_size,
                     backend: config.backend,
