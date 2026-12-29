@@ -24,10 +24,8 @@ fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex6
 
 #[test]
 fn fftw_backend_matches_dense_reference() {
-    if tenferro_fft::Fftw::load(tenferro_fft::FftwPlanning::Estimate, NonZeroUsize::MIN).is_err() {
-        eprintln!("skipping FFTW test: libfftw3 is not installed");
-        return;
-    }
+    let _fftw = tenferro_fft::Fftw::load(tenferro_fft::FftwPlanning::Estimate, NonZeroUsize::MIN)
+        .expect("libfftw3 is required to run the FFTW dense-reference test");
 
     let box_dims = [8, 8, 8];
     let sphere = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();

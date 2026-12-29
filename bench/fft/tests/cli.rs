@@ -100,3 +100,112 @@ fn cli_runs_variant_c_and_real_gamma_and_rejects_variant_b_without_mpi() {
         );
     }
 }
+
+#[test]
+fn cli_variant_b_and_c_use_effective_skip_and_reject_incompatible_skip() {
+    let bin = env!("CARGO_BIN_EXE_bench-fft");
+
+    // Variant c always uses FirstTwoAxes; both the line-count table and the
+    // timing row must show only that effective mode.
+    for extra in [vec![], vec!["--skip", "first-two"]] {
+        let mut args = vec![
+            "--variant",
+            "c",
+            "--box",
+            "8",
+            "--bands",
+            "3",
+            "--warmup",
+            "1",
+            "--iters",
+            "1",
+        ];
+        args.extend(extra);
+        let c = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run bench-fft variant c");
+        assert!(
+            c.status.success(),
+            "variant c failed, stderr: {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&c.stdout);
+        assert!(
+            !stdout.lines().any(|line| line.starts_with("none ")),
+            "unexpected none row:\n{stdout}"
+        );
+        assert!(
+            !stdout.lines().any(|line| line.starts_with("first-axis ")),
+            "unexpected first-axis row:\n{stdout}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .filter(|line| line.starts_with("first-two-axes"))
+                .count()
+                >= 2,
+            "expected first-two-axes in both line-count table and timing row:\n{stdout}"
+        );
+    }
+
+    // Incompatible explicit --skip values are rejected for variants b and c.
+    for (variant, skip) in [
+        ("c", "none"),
+        ("c", "first"),
+        ("c", "all"),
+        ("b", "first"),
+        ("b", "first-two"),
+        ("b", "all"),
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "--variant",
+                variant,
+                "--skip",
+                skip,
+                "--box",
+                "8",
+                "--bands",
+                "2",
+                "--line-counts-only",
+            ])
+            .output()
+            .expect("run bench-fft with incompatible skip");
+        assert!(
+            !out.status.success(),
+            "--skip {skip} should be rejected for variant {variant}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("incompatible --skip"),
+            "unexpected stderr for variant {variant} --skip {skip}:\n{stderr}"
+        );
+    }
+
+    // Variant b's effective mode is none, so an explicit compatible value is
+    // accepted by the CLI (it then reaches the MPI feature check when absent).
+    #[cfg(not(feature = "mpi"))]
+    {
+        let out = Command::new(bin)
+            .args([
+                "--variant",
+                "b",
+                "--skip",
+                "none",
+                "--box",
+                "8",
+                "--bands",
+                "2",
+                "--line-counts-only",
+            ])
+            .output()
+            .expect("run bench-fft variant b with compatible skip");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("variant b requires building with --features mpi"),
+            "unexpected stderr:\n{stderr}"
+        );
+    }
+}

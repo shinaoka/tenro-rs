@@ -27,6 +27,15 @@ impl VariantKind {
             Self::C => "c",
         }
     }
+
+    /// Fixed skip mode for variants whose implementation always uses one mode.
+    const fn fixed_skip_mode(self) -> Option<SkipMode> {
+        match self {
+            Self::A => None,
+            Self::B => Some(SkipMode::None),
+            Self::C => Some(SkipMode::FirstTwoAxes),
+        }
+    }
 }
 
 struct CliArgs {
@@ -36,6 +45,7 @@ struct CliArgs {
     radius: Option<f64>,
     n_bands: usize,
     skip_modes: Vec<SkipMode>,
+    skip_explicit: bool,
     threading: ThreadingMode,
     n_threads: usize,
     batch_size: usize,
@@ -55,6 +65,7 @@ impl Default for CliArgs {
             radius: None,
             n_bands: 16,
             skip_modes: SkipMode::ALL.to_vec(),
+            skip_explicit: false,
             threading: ThreadingMode::OverBands,
             n_threads: 1,
             batch_size: 1,
@@ -117,6 +128,7 @@ fn parse_args() -> Result<CliArgs, FftBenchError> {
             }
             "--skip" => {
                 let raw = next_val(&mut args, "--skip")?;
+                cfg.skip_explicit = true;
                 cfg.skip_modes = match raw.as_str() {
                     "none" => vec![SkipMode::None],
                     "first" | "first-axis" => vec![SkipMode::FirstAxis],
@@ -191,6 +203,22 @@ fn parse_args() -> Result<CliArgs, FftBenchError> {
                 return Err(FftBenchError::Cli(format!("unknown argument {other:?}")));
             }
         }
+    }
+    if let Some(fixed) = cfg.variant.fixed_skip_mode() {
+        if cfg.skip_explicit && !(cfg.skip_modes.len() == 1 && cfg.skip_modes[0] == fixed) {
+            let requested = cfg
+                .skip_modes
+                .iter()
+                .map(|mode| mode.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            return Err(FftBenchError::Cli(format!(
+                "incompatible --skip {requested:?} for --variant {} (effective skip mode is {})",
+                cfg.variant.as_str(),
+                fixed.as_str()
+            )));
+        }
+        cfg.skip_modes = vec![fixed];
     }
     Ok(cfg)
 }
@@ -402,7 +430,7 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
             };
             let mut plan = VariantCPlan::new(stored.clone(), layout.clone(), &v_real, plan_cfg)?;
             let report = plan.benchmark(comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
-            print_report_row(comm, "first-two-axes", &report);
+            print_report_row(comm, cfg.skip_modes[0].as_str(), &report);
         }
     }
     let _ = full;
@@ -435,7 +463,7 @@ fn run_variant_b_cli<C: mpi::traits::Communicator>(
     };
     let mut plan = VariantBPlan::new(world, stored, layout, &v_real, plan_cfg)?;
     let report = plan.benchmark(&comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
-    print_report_row(&comm, "none", &report);
+    print_report_row(&comm, cfg.skip_modes[0].as_str(), &report);
     Ok(())
 }
 
