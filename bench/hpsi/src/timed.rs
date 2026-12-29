@@ -7,15 +7,17 @@
 //! amplitudes over G-sharing ranks inside the timed kernel. Timings are split
 //! into FFT, projection, back-projection and rest. It is double precision only:
 //! single precision is covered by the step 0.11 `HpsiPlan`. `TimedConfig::n_threads`
-//! sizes the per-rank FFT variant and the threaded back-projection contractions;
-//! the projector amplitudes `B† ψ`, the small per-atom `D P` / `q P` blocks, the
-//! rank sum and the elementwise loops stay on a serial engine.
+//! sizes the per-rank FFT variant only. All projector contractions (`B† ψ`, the
+//! small per-atom `D P` / `q P` blocks, and the back-projections `B D P` /
+//! `B q P`), the rank sum and the elementwise loops stay on a serial tenferro
+//! engine: a second pinned thread team shares CPUs with the FFT team and makes
+//! the small and slab cases many times slower, so it is deliberately not built.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use num_complex::Complex64;
-use tenferro_cpu::{CpuEngine, Pool};
+use tenferro_cpu::CpuEngine;
 use tenferro_tensor::{
     DType, DotGeneralAccumulation, DotGeneralConfig, TensorDot, TensorRead, TensorView,
     TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
@@ -262,7 +264,6 @@ pub struct TimedHpsiPlan {
     p_buf: Vec<Complex64>,
     x_h: Vec<Complex64>,
     x_s: Vec<Complex64>,
-    engine: CpuEngine,
     serial_engine: CpuEngine,
 }
 
@@ -361,18 +362,10 @@ impl TimedHpsiPlan {
         }
         let scratch_len = max_proj * n_cols;
         let vpsi = WaveBlockG::zeros(&layout);
-        // Only the back-projection GEMMs use the threaded pool; keeping the
-        // many small projection contractions serial avoids pool dispatch
-        // overhead and per-call team allocations.
-        let engine = if config.n_threads <= 1 {
-            CpuEngine::serial()
-        } else {
-            let pool = Pool::builder()
-                .threads(config.n_threads)
-                .build()
-                .map_err(|err| HpsiError::ThreadPool(err.to_string()))?;
-            CpuEngine::new(pool)
-        };
+        // The FFT variant already owns a pinned thread team. A second pinned
+        // tenferro pool for the GEMMs would share its CPUs with that team and
+        // stall both (small/slab were 5-9x slower with 2-4 threads), so every
+        // projector contraction runs on one serial engine.
         Ok(Self {
             layout,
             n_cols,
@@ -387,7 +380,6 @@ impl TimedHpsiPlan {
             p_buf: vec![Complex64::new(0.0, 0.0); scratch_len],
             x_h: vec![Complex64::new(0.0, 0.0); scratch_len],
             x_s: vec![Complex64::new(0.0, 0.0); scratch_len],
-            engine,
             serial_engine: CpuEngine::serial(),
         })
     }
@@ -605,7 +597,7 @@ impl TimedHpsiPlan {
                 &self.x_h[..p_len],
             )?;
             dot_into(
-                &mut self.engine,
+                &mut self.serial_engine,
                 b_read,
                 x_h_read,
                 &back_cfg,
@@ -625,7 +617,7 @@ impl TimedHpsiPlan {
                     &self.local_b[chunk_idx][..n_g * n_proj_chunk],
                 )?;
                 dot_into(
-                    &mut self.engine,
+                    &mut self.serial_engine,
                     b_read_s,
                     x_s_read,
                     &back_cfg,

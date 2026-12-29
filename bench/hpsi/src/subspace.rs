@@ -270,7 +270,10 @@ impl SubspacePlan {
             max_eig = max_eig.max(value);
             eig_scale = eig_scale.max(value.abs());
         }
-        let negative_threshold = -eig_scale * *rank_tol;
+        // Floor the relative tolerance at `m * eps` so that a `rank_tol` set
+        // near machine epsilon cannot turn rounding noise into an error.
+        let negative_floor = (m as f64 * f64::EPSILON).max(*rank_tol);
+        let negative_threshold = -eig_scale * negative_floor;
         if let Some(&eigenvalue) = s_vals[..m].iter().find(|&&v| v < negative_threshold) {
             return Err(HpsiError::SubspaceNegativeOverlap {
                 eigenvalue,
