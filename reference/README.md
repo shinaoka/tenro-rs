@@ -29,9 +29,12 @@ potentials are admissible references.  No dataset file is in the repository.
 `stage2-gate-manifest.tsv` is the compact repository manifest (one row per
 record with program, version, input, dataset hashes, command and machine);
 `stage2-gate-run-summary.json` records the host, tolerances and driver hash.
-Every record itself repeats the manifest fields, so every stored number
-carries its provenance.  The complete per-quantity manifest is
-`~/work/tenro-ref/p68.3/manifest.tsv`.
+In both committed copies, machine-local absolute paths are replaced by
+workdir-relative paths or placeholders (`<driver>`, `<workdir>`,
+`<dataset-cache>`); the exact invocation with absolute paths is kept only in
+the out-of-tree evidence.  Every record itself repeats the manifest fields, so
+every stored number carries its provenance.  The complete per-quantity manifest
+is `~/work/tenro-ref/p68.3/manifest.tsv`.
 
 Regenerate with:
 

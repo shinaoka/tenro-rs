@@ -211,4 +211,6 @@ reference and the complete D of PAW is compared for LDA only.
 - The stored records are under `~/work/tenro-ref/p68.3/` on the worker host;
   `reference/stage2-gate-manifest.tsv` is the repository record of the
   command and inputs (one row per record, and every record carries the same
-  manifest metadata for each of its numbers).
+  manifest metadata for each of its numbers).  Its machine-local absolute
+  paths are replaced by workdir-relative paths and placeholders; the exact
+  invocation is kept in the out-of-tree evidence only.

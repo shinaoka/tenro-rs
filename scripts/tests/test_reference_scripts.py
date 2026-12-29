@@ -60,26 +60,40 @@ for arg in sys.argv[1:]:
     args[key] = value
 out = pathlib.Path(args["--output"])
 datasets = [arg for arg in sys.argv[1:] if arg.startswith("--dataset=")]
-lines = [
-    "tenro-reference 1",
-    "record scf-step",
-    "meta program SIRIUS",
-    "meta version 035af6f",
-    "meta command " + args.get("--command", ""),
-    "meta machine test-machine",
-    "meta input " + args["--input"],
-    "meta calculation " + args["--calculation"],
+kinds = [
+    "projectors",
+    "augmentation-q",
+    "d-operator",
+    "onsite",
+    "energy-terms",
+    "vloc",
+    "potential",
+    "scf-step",
 ]
-for item in datasets:
-    name, _, value = item[len("--dataset="):].partition("=")
-    lines.append("meta dataset." + name + " " + value)
-lines += [
-    "int num_atoms 1",
-    "float total -1.0",
-    "array density_input c128 1 1",
-    "1.0 0.0",
-    "end",
-]
+lines = ["tenro-reference 1"]
+for kind in kinds:
+    lines += [
+        "record " + kind,
+        "meta program SIRIUS",
+        "meta version 035af6f",
+        "meta command " + args.get("--command", ""),
+        "meta machine test-machine",
+        "meta input " + args["--input"],
+        "meta calculation " + args["--calculation"],
+    ]
+    for item in datasets:
+        name, _, value = item[len("--dataset="):].partition("=")
+        lines.append("meta dataset." + name + " " + value)
+    if kind == "scf-step":
+        lines += [
+            "int num_atoms 1",
+            "float total -1.0",
+            "array density_input c128 1 1",
+            "1.0 0.0",
+        ]
+    else:
+        lines.append("float value 0.0")
+    lines.append("end")
 out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
 """,
             encoding="utf-8",
@@ -128,6 +142,9 @@ out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
                 "machine",
                 "file",
             ],
+        )
+        self.assertEqual(
+            {row["record"] for row in rows}, set(REFERENCE_RUNNER.EXPECTED_RECORDS)
         )
         by_quantity = {row["quantity"]: row for row in rows}
         self.assertIn("num_atoms", by_quantity)
@@ -209,6 +226,53 @@ out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
             )
         self.assertEqual(result, 1)
         self.assertIn("inside the repository", stderr.getvalue())
+
+    def test_partial_driver_output_is_rejected_before_publishing(self) -> None:
+        partial = self.root / "partial_driver"
+        partial.write_text(
+            f"""#!{sys.executable}
+import pathlib
+import sys
+
+args = {{}}
+for arg in sys.argv[1:]:
+    key, _, value = arg.partition("=")
+    args[key] = value
+out = pathlib.Path(args["--output"])
+lines = [
+    "tenro-reference 1",
+    "record scf-step",
+    "meta program SIRIUS",
+    "meta version 035af6f",
+    "int num_atoms 1",
+    "end",
+]
+out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+""",
+            encoding="utf-8",
+        )
+        partial.chmod(0o755)
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            result = REFERENCE_RUNNER.main(
+                [
+                    "--workdir",
+                    str(self.workdir),
+                    "--driver",
+                    str(partial),
+                    "--cache",
+                    str(self.cache),
+                    "--manifest",
+                    str(self.manifest),
+                    "--only",
+                    "stage2-gate-nc-lda",
+                ]
+            )
+        self.assertEqual(result, 1)
+        self.assertIn("incomplete driver output", stderr.getvalue())
+        self.assertIn("missing", stderr.getvalue())
+        self.assertFalse((self.workdir / "manifest.tsv").exists())
+        self.assertFalse((self.workdir / "run-summary.json").exists())
 
     def test_failed_driver_is_reported(self) -> None:
         failing = self.root / "failing_driver"

@@ -33,6 +33,16 @@ DEFAULT_CALCULATIONS = (
     "stage2-gate-us-lda",
     "stage2-gate-paw-lda",
 )
+EXPECTED_RECORDS = (
+    "projectors",
+    "augmentation-q",
+    "d-operator",
+    "onsite",
+    "energy-terms",
+    "vloc",
+    "potential",
+    "scf-step",
+)
 MANIFEST_COLUMNS = (
     "calculation",
     "record",
@@ -94,6 +104,31 @@ def parse_records(text: str) -> list[dict]:
     if current is not None:
         raise ReferenceRunError("driver output ended inside a record")
     return records
+
+
+def validate_records(calc_id: str, records: list[dict]) -> None:
+    """Require each expected record kind exactly once before publishing."""
+    counts = {kind: 0 for kind in EXPECTED_RECORDS}
+    unexpected: list[str] = []
+    for record in records:
+        kind = record["record"]
+        if kind in counts:
+            counts[kind] += 1
+        else:
+            unexpected.append(kind)
+    missing = [kind for kind, count in counts.items() if count == 0]
+    duplicate = [f"{kind} (x{count})" for kind, count in counts.items() if count > 1]
+    problems = []
+    if missing:
+        problems.append("missing " + ", ".join(missing))
+    if duplicate:
+        problems.append("duplicate " + ", ".join(duplicate))
+    if unexpected:
+        problems.append("unexpected " + ", ".join(unexpected))
+    if problems:
+        raise ReferenceRunError(
+            f"{calc_id}: incomplete driver output: " + "; ".join(problems)
+        )
 
 
 CALC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -259,6 +294,7 @@ def run(args: argparse.Namespace) -> int:
             tail = detail[-1] if detail else ""
             raise ReferenceRunError(f"{calc_id}: driver failed ({result.returncode}): {tail}")
         records = parse_records(output_path.read_text(encoding="utf-8"))
+        validate_records(calc_id, records)
         for record in records:
             meta = record["meta"]
             datasets_text = ";".join(
