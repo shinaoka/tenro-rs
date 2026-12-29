@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import hashlib
 import importlib.util
 import io
 import sys
@@ -38,8 +39,13 @@ class ReferenceRunTest(unittest.TestCase):
         self.cache = self.root / "cache"
         self.cache.mkdir()
         self.workdir = self.root / "work"
+        fixture_hash = hashlib.sha256(b"fixture\n").hexdigest()
+        manifest_text = MANIFEST.read_text(encoding="utf-8")
+        old_hash = "6af85a098ae3dbc4b76c3995bda941d2b67950df43d4a4c3dc7db41bae27e35c"
+        self.manifest = self.root / "manifest.toml"
+        self.manifest.write_text(manifest_text.replace(old_hash, fixture_hash), encoding="utf-8")
         fetch_datasets = REFERENCE_RUNNER.load_sweep().load_fetch_datasets()
-        self.datasets, _ = fetch_datasets.validate(MANIFEST, CALCULATIONS)
+        self.datasets, _ = fetch_datasets.validate(self.manifest, CALCULATIONS)
         for entry in self.datasets.values():
             (self.cache / entry["filename"]).write_text("fixture\n", encoding="utf-8")
         self.driver = self.root / "fake_driver"
@@ -93,6 +99,8 @@ out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
                     str(self.driver),
                     "--cache",
                     str(self.cache),
+                    "--manifest",
+                    str(self.manifest),
                     "--only",
                     "stage2-gate-nc-lda",
                     "--machine",
@@ -136,6 +144,47 @@ out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
         self.assertEqual(row["file"], str(output))
         summary = (self.workdir / "run-summary.json").read_text(encoding="utf-8")
         self.assertIn('"driver_sha256"', summary)
+        import json
+        sirius_input = json.loads(
+            (self.workdir / "stage2-gate-nc-lda" / "sirius" / "sirius.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(sirius_input["unit_cell"]["atom_types"], ["Si"])
+        self.assertEqual(
+            sirius_input["unit_cell"]["atoms"]["Si"],
+            [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
+        )
+        self.assertAlmostEqual(
+            sirius_input["unit_cell"]["lattice_vectors_scale"],
+            5.43 / REFERENCE_RUNNER.load_sweep().BOHR_TO_ANGSTROM,
+        )
+
+    def test_calculation_id_traversal_is_rejected(self) -> None:
+        for bad in ("../escape", "a/b", ".", "..", ""):
+            with self.assertRaisesRegex(REFERENCE_RUNNER.ReferenceRunError, "invalid calculation id"):
+                REFERENCE_RUNNER.safe_calc_dir(self.workdir, bad)
+
+    def test_dataset_hash_mismatch_is_rejected(self) -> None:
+        (self.cache / "Si.pw-mt_fhi.UPF").write_text("wrong\n", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            result = REFERENCE_RUNNER.main(
+                [
+                    "--workdir",
+                    str(self.workdir),
+                    "--driver",
+                    str(self.driver),
+                    "--cache",
+                    str(self.cache),
+                    "--manifest",
+                    str(self.manifest),
+                    "--only",
+                    "stage2-gate-nc-lda",
+                ]
+            )
+        self.assertEqual(result, 1)
+        self.assertIn("has sha256", stderr.getvalue())
 
     def test_workdir_inside_repository_is_rejected(self) -> None:
         stderr = io.StringIO()
@@ -148,6 +197,8 @@ out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
                     str(self.driver),
                     "--cache",
                     str(self.cache),
+                    "--manifest",
+                    str(self.manifest),
                     "--only",
                     "stage2-gate-nc-lda",
                 ]
@@ -169,6 +220,8 @@ out.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
                     str(failing),
                     "--cache",
                     str(self.cache),
+                    "--manifest",
+                    str(self.manifest),
                     "--only",
                     "stage2-gate-nc-lda",
                 ]

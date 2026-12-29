@@ -1,11 +1,11 @@
 {
-  "generated_utc": "2026-12-29T00:00:50.601355+00:00",
+  "generated_utc": "2026-12-29T00:12:05.829240+00:00",
   "host": "shinaoka-EVO-X1Pro",
   "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
   "workdir": "/home/shinaoka/work/tenro-ref/p68.3",
   "cache_dir": "/home/shinaoka/.cache/tenro/datasets",
   "driver": "/home/shinaoka/work/tenro-ref/p68.3/driver-build/tenro-sirius-reference",
-  "driver_sha256": "a98d246dea9fb287f4f4a090edccc1ab7b13542f9e2fb7609601aeab62f82e18",
+  "driver_sha256": "f953e9c53d6b5a7874df5c1d840937ba63eea58f87f7af40c13e95985f362426",
   "max_iter": 50,
   "density_tol": 1e-08,
   "energy_tol": 1e-10,
@@ -17,5 +17,5 @@
     "stage2-gate-paw-lda"
   ],
   "manifest": "/home/shinaoka/work/tenro-ref/p68.3/manifest.tsv",
-  "rows": 1455
+  "rows": 1458
 }

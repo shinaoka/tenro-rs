@@ -140,15 +140,19 @@ Per atom type:
 - `vloc_type_<iat>_q_nonzero` and `_value_nonzero`: the nonzero q knots of
   SIRIUS' linear radial-integral grid (`q = i/(nq-1)*qmax`, `i = 1..nq-1`)
   and the regular short-range transform values there, without `4*pi/omega`.
-  `vloc_type_<iat>_qmax` and `_nq` record the grid.
+  `vloc_type_<iat>_qmax` and `_nq` record the grid.  These values are
+  extracted from SIRIUS' stored radial-integral spline (`values_` and
+  `grid_q_`); the driver does not repeat SIRIUS' radial integral or its
+  truncation rule.
 
 `V_loc(G) = 4*pi/omega * sum_atoms exp(-iG.R_a) * v_loc_type(q)`; compare at
 nonzero knots only, with the same last radial point.
 
 ### `potential`
 
-All arrays are on the dense FFT grid, indexed
-`index = x + nx*(y + ny*z)` (shape `[nx, ny, nz]`):
+All arrays are on the dense FFT grid with shape `[nx, ny, nz]` in the format's
+row-major order, i.e. `index = (x*ny + y)*nz + z` (SIRIUS' internal x-fastest
+order is converted before writing):
 
 - `density_valence_charge`, `density_valence_mag_z`,
   `density_valence_up`, `density_valence_dn`
@@ -178,9 +182,12 @@ One complete SIRIUS SCF step for the stage-2 gate:
   `density_output` and `occupation_output`.
 
 The driver runs SIRIUS to convergence (with `density_tol`, `energy_tol`,
-`iter_tol` and `max_iter` passed on the command line), then performs and
-records one additional complete SCF step from that state.  The input density
-and input occupation matrices are therefore from the same mixed iteration.
+`iter_tol` and `max_iter` passed on the command line), checks that both the
+SCF loop and the recorded step's iterative diagonalization converged, then
+performs and records one additional complete SCF step from that state.  The
+input density and input occupation matrices are therefore from the same mixed
+iteration.  The driver rejects GGA functionals: on-site GGA is not a stored
+reference and the complete D of PAW is compared for LDA only.
 
 ## Driver, build and regeneration
 
@@ -194,6 +201,11 @@ and input occupation matrices are therefore from the same mixed iteration.
   `python3 scripts/run-sirius-reference.py --workdir ~/work/tenro-ref/p68.3 --driver <build>/tenro-sirius-reference`
   (writes `stage2-gate-{nc,us,paw}-lda/<id>.ref`, the generated inputs, the
   per-quantity `manifest.tsv` and `run-summary.json` outside the repository).
+  The gate inputs use the standard cubic diamond Si cell (two atoms, lattice
+  constant 5.43 A); the generic one-atom simple-cubic sweep cell produces
+  small negative US/PAW densities where SIRIUS clips the XC field, which the
+  book excludes from reference comparisons.  The run script verifies each
+  dataset file's SHA-256 before invoking the driver.
 - The stored records are under `~/work/tenro-ref/p68.3/` on the worker host;
   `reference/stage2-gate-manifest.tsv` is the repository record of the
   command and inputs (one row per record, and every record carries the same

@@ -20,8 +20,8 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shlex
-import shutil
 import socket
 import subprocess
 import sys
@@ -96,6 +96,73 @@ def parse_records(text: str) -> list[dict]:
     return records
 
 
+CALC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def safe_calc_dir(workdir: Path, calc_id: str) -> Path:
+    if not CALC_ID_RE.fullmatch(calc_id) or calc_id in (".", ".."):
+        raise ReferenceRunError(f"invalid calculation id {calc_id!r}")
+    calc_dir = (workdir / calc_id).resolve()
+    if not calc_dir.is_relative_to(workdir) or calc_dir == workdir:
+        raise ReferenceRunError(f"calculation path {calc_dir} escapes {workdir}")
+    return calc_dir
+
+
+def write_gate_input(
+    sweep,
+    workdir: Path,
+    calculation: dict,
+    datasets: dict[str, dict],
+    cache_dir: Path,
+    fetch_datasets,
+) -> Path:
+    calc_id = calculation["id"]
+    calc_dir = safe_calc_dir(workdir, calc_id)
+    for ref in calculation["datasets"]:
+        entry = datasets[ref]
+        path = (cache_dir / entry["filename"]).resolve()
+        if not path.is_file():
+            raise ReferenceRunError(
+                f"{calc_id}: missing dataset file {path} for {ref}; run scripts/fetch-datasets.py"
+            )
+        actual = fetch_datasets.sha256_file(path)
+        if actual != entry["sha256"]:
+            raise ReferenceRunError(
+                f"{calc_id}: dataset {ref} at {path} has sha256 {actual}, expected {entry['sha256']}"
+            )
+    model = sweep.build_model(calculation, datasets, cache_dir)
+    if calc_id.startswith("stage2-gate-"):
+        # Use the standard cubic diamond Si cell (two atoms, a = 5.43 A) for
+        # the stage-2 gate cases.  The generic sweep cell (one atom in a
+        # simple-cubic 5.43 A box) gives small negative US/PAW densities where
+        # SIRIUS clips the XC field; the book excludes such fields from
+        # reference comparisons.
+        if len(model["species"]) != 1:
+            raise ReferenceRunError(f"{calc_id}: stage-2 gate input needs one species")
+        species = model["species"][0]
+        model["cell_angstrom"] = 5.43
+        model["atoms"] = [
+            {
+                "species": species["label"],
+                "element": species["element"],
+                "frac": (0.0, 0.0, 0.0),
+                "mag": 0.0,
+            },
+            {
+                "species": species["label"],
+                "element": species["element"],
+                "frac": (0.25, 0.25, 0.25),
+                "mag": 0.0,
+            },
+        ]
+    sirius_input = sweep.generate_sirius_input(model)
+    sirius_dir = calc_dir / "sirius"
+    sirius_dir.mkdir(parents=True, exist_ok=True)
+    input_path = sirius_dir / "sirius.json"
+    input_path.write_text(json.dumps(sirius_input, indent=2) + "\n", encoding="utf-8")
+    return input_path
+
+
 def write_manifest(path: Path, rows: list[dict]) -> None:
     lines = ["\t".join(MANIFEST_COLUMNS)]
     for row in rows:
@@ -136,15 +203,13 @@ def run(args: argparse.Namespace) -> int:
     machine = args.machine or socket.gethostname()
     for calc_id in requested:
         calculation = by_id[calc_id]
-        paths = sweep.write_inputs(workdir, calculation, datasets, cache_dir)
-        input_path = paths["sirius_input"]
-        output_path = workdir / calc_id / f"{calc_id}.ref"
+        input_path = write_gate_input(sweep, workdir, calculation, datasets, cache_dir, fetch_datasets)
+        calc_dir = safe_calc_dir(workdir, calc_id)
+        output_path = calc_dir / f"{calc_id}.ref"
         dataset_args = []
-        dataset_hashes = []
         for ref in calculation["datasets"]:
             entry = datasets[ref]
             dataset_args.append(f"--dataset={ref}={entry['sha256']}")
-            dataset_hashes.append(f"{ref}={entry['sha256']}")
         base_command = [
             str(driver),
             f"--input={input_path}",

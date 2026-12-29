@@ -430,6 +430,13 @@ fn check_shape(
     Ok(())
 }
 
+fn has_field(record: &Record, key: &str) -> bool {
+    record.meta.contains_key(key)
+        || record.ints.contains_key(key)
+        || record.floats.contains_key(key)
+        || record.arrays.contains_key(key)
+}
+
 /// Parses a `tenro-reference` v1 text.
 ///
 /// # Errors
@@ -512,7 +519,7 @@ pub fn parse(text: &str) -> Result<ReferenceFile, ReferenceError> {
                     line: line_no,
                     message: "meta needs a key".to_owned(),
                 })?;
-                if record.meta.contains_key(key) {
+                if has_field(record, key) {
                     return Err(ReferenceError::DuplicateField {
                         record: record.kind.clone(),
                         field: key.to_owned(),
@@ -534,7 +541,7 @@ pub fn parse(text: &str) -> Result<ReferenceFile, ReferenceError> {
                         line: line_no,
                         message: format!("invalid integer {:?}", parts[1]),
                     })?;
-                if record.ints.contains_key(parts[0]) {
+                if has_field(record, parts[0]) {
                     return Err(ReferenceError::DuplicateField {
                         record: record.kind.clone(),
                         field: parts[0].to_owned(),
@@ -556,7 +563,7 @@ pub fn parse(text: &str) -> Result<ReferenceFile, ReferenceError> {
                         line: line_no,
                         message: format!("invalid float {:?}", parts[1]),
                     })?;
-                if record.floats.contains_key(parts[0]) {
+                if has_field(record, parts[0]) {
                     return Err(ReferenceError::DuplicateField {
                         record: record.kind.clone(),
                         field: parts[0].to_owned(),
@@ -573,7 +580,7 @@ pub fn parse(text: &str) -> Result<ReferenceFile, ReferenceError> {
                     });
                 }
                 let key = parts[0];
-                if record.arrays.contains_key(key) {
+                if has_field(record, key) {
                     return Err(ReferenceError::DuplicateField {
                         record: record.kind.clone(),
                         field: key.to_owned(),
@@ -586,7 +593,7 @@ pub fn parse(text: &str) -> Result<ReferenceFile, ReferenceError> {
                         line: line_no,
                         message: format!("invalid array rank {:?}", parts[2]),
                     })?;
-                if parts.len() != 3 + rank {
+                if parts.len() - 3 != rank {
                     return Err(ReferenceError::Syntax {
                         line: line_no,
                         message: "array rank does not match dimension count".to_owned(),

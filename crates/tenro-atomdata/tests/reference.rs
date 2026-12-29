@@ -111,6 +111,14 @@ fn malformed_inputs_are_typed() {
         parse("tenro-reference 1\nrecord a\narray x f64 1 2\n1.0 nope\nend\n").unwrap_err(),
         ReferenceError::Syntax { .. }
     ));
+    assert!(matches!(
+        parse("tenro-reference 1\nrecord a\nint x 1\nfloat x 2.0\nend\n").unwrap_err(),
+        ReferenceError::DuplicateField { .. }
+    ));
+    assert!(matches!(
+        parse("tenro-reference 1\nrecord a\narray x f64 18446744073709551615\nend\n").unwrap_err(),
+        ReferenceError::Syntax { .. }
+    ));
 }
 
 #[test]

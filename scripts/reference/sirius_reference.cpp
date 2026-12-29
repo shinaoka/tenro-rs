@@ -153,7 +153,15 @@ class RecordWriter
         if (!os_) {
             throw std::runtime_error("cannot open output file " + path);
         }
+        os_.exceptions(std::ios::failbit | std::ios::badbit);
         os_ << "tenro-reference 1\n";
+    }
+
+    void
+    close()
+    {
+        os_.flush();
+        os_.close();
     }
 
     void
@@ -312,7 +320,6 @@ struct Geometry
     std::vector<long long> atom_packed_offset;
     std::vector<long long> atom_type_nbf;
     std::vector<long long> atom_type_nrad;
-    std::vector<std::string> type_labels;
 };
 
 Geometry
@@ -332,12 +339,10 @@ build_geometry(Simulation_context const& ctx)
     g.atom_packed_offset.assign(g.num_atoms + 1, 0);
     g.atom_type_nbf.resize(g.num_types);
     g.atom_type_nrad.resize(g.num_types);
-    g.type_labels.resize(g.num_types);
     for (size_t iat = 0; iat < g.num_types; iat++) {
         auto const& type = uc.atom_type(static_cast<int>(iat));
         g.atom_type_nbf[iat] = type.mt_basis_size();
         g.atom_type_nrad[iat] = type.mt_radial_basis_size();
-        g.type_labels[iat] = type.label();
     }
     for (size_t ia = 0; ia < g.num_atoms; ia++) {
         auto const& atom = uc.atom(static_cast<int>(ia));
@@ -531,16 +536,6 @@ packed_occupations(Simulation_context const& ctx, Density const& density, Geomet
     return out;
 }
 
-std::vector<double>
-grid_values(Smooth_periodic_function<double> const& f, size_t n)
-{
-    std::vector<double> out(n);
-    for (size_t ir = 0; ir < n; ir++) {
-        out[ir] = f.value(static_cast<int>(ir));
-    }
-    return out;
-}
-
 int
 paw_index(Unit_cell const& uc, int ia)
 {
@@ -703,34 +698,23 @@ write_vloc_record(RecordWriter& w, Options const& opt, Simulation_context const&
         }
         w.array_f64(prefix + "_r", {static_cast<size_t>(np)}, r);
         w.array_f64(prefix + "_vr", {static_cast<size_t>(np)}, vr);
-        // Compute the radial transform on the same truncated grid as SIRIUS
-        // (Radial_integrals_vloc::generate), including the qmax knot where
-        // SIRIUS' interpolating accessor is out of range.
-        auto rg = type.radial_grid().segment(np);
+        // Extract the values stored in SIRIUS' radial-integral spline.  No
+        // integration or truncation rule is repeated here: values_(iat)(0) is
+        // SIRIUS' special V_loc(0) bracket and values_(iat)(iq) for iq>0 is
+        // the stored short-range integral at the SIRIUS q knot.  The regular
+        // transform at a nonzero knot is the book formula
+        // values/q - z_valence*exp(-q^2/4)/q^2.
+        auto const& vloc_values = vloc->values_(static_cast<int>(iat));
         double zn = static_cast<double>(type.zn());
-        auto vloc_value = [&](double q) -> double {
-            Spline<double> s(rg);
-            if (std::abs(q) < 1e-12) {
-                for (int ir = 0; ir < np; ir++) {
-                    double x = rg[ir];
-                    s(ir) = (x * vr[ir] + zn) * x;
-                }
-                return s.interpolate().integrate(0);
-            }
-            for (int ir = 0; ir < np; ir++) {
-                double x = rg[ir];
-                s(ir) = (x * vr[ir] + zn * std::erf(x)) * std::sin(q * x);
-            }
-            return s.interpolate().integrate(0) / q - zn * std::exp(-q * q / 4.0) / (q * q);
-        };
-        w.scalar(prefix + "_zero", vloc_value(0.0));
+        w.scalar(prefix + "_zero", vloc_values(0));
         std::vector<double> qs, vals;
         qs.reserve(nq - 1);
         vals.reserve(nq - 1);
         for (int iq = 1; iq < nq; iq++) {
-            double q = (nq > 1) ? qmax * static_cast<double>(iq) / static_cast<double>(nq - 1) : 0.0;
+            double q = vloc->grid_q_[iq];
+            double integral = vloc_values(iq);
             qs.push_back(q);
-            vals.push_back(vloc_value(q));
+            vals.push_back(integral / q - zn * std::exp(-q * q / 4.0) / (q * q));
         }
         w.array_f64(prefix + "_q_nonzero", {qs.size()}, qs);
         w.array_f64(prefix + "_value_nonzero", {vals.size()}, vals);
@@ -745,7 +729,7 @@ write_potential_record(RecordWriter& w, Options const& opt, Simulation_context c
     w.begin("potential");
     write_common_meta(w, opt, ctx);
     w.meta("potential_note",
-           "arrays are on the dense FFT grid in order index=x+nx*(y+ny*z); valence/core densities are per spin "
+           "arrays are on the dense FFT grid with shape [nx,ny,nz] in row-major order index=(x*ny+y)*nz+z; valence/core densities are per spin "
            "(up,dn); v_eff_up=v_eff_charge+v_eff_mag_z, v_eff_dn=v_eff_charge-v_eff_mag_z; V_eff=V_loc+V_H+V_xc");
     write_common_input(w, ctx, g);
     write_kpoints_and_gvec(w, ctx, kset);
@@ -764,8 +748,8 @@ write_potential_record(RecordWriter& w, Options const& opt, Simulation_context c
     }
     potential.local_potential().fft_transform(1);
     potential.hartree_potential().rg().fft_transform(1);
-    potential.xc_potential().rg().fft_transform(1);
-    potential.xc_energy_density().rg().fft_transform(1);
+    // xc_potential_ and xc_energy_density_ have valid real-space values but
+    // unpopulated Fourier buffers; do not transform them from G space.
 
     std::vector<double> rho(npts), mag(npts, 0.0), core(npts);
     for (size_t ir = 0; ir < npts; ir++) {
@@ -800,24 +784,40 @@ write_potential_record(RecordWriter& w, Options const& opt, Simulation_context c
         veff_dn[ir] = veff[ir] - veff_mag[ir];
         exc[ir] = potential.xc_energy_density().rg().value(static_cast<int>(ir));
     }
+    auto row_major = [&](std::vector<double> const& src) {
+        std::vector<double> out(npts);
+        for (size_t iz = 0; iz < nz; iz++) {
+            for (size_t iy = 0; iy < ny; iy++) {
+                for (size_t ix = 0; ix < nx; ix++) {
+                    size_t sirius_index = ix + nx * (iy + ny * iz);
+                    size_t row_major_index = (ix * ny + iy) * nz + iz;
+                    out[row_major_index] = src[sirius_index];
+                }
+            }
+        }
+        return out;
+    };
     std::vector<size_t> dims{nx, ny, nz};
-    w.array_f64("density_valence_charge", dims, rho);
-    w.array_f64("density_valence_mag_z", dims, mag);
-    w.array_f64("density_valence_up", dims, up);
-    w.array_f64("density_valence_dn", dims, dn);
-    w.array_f64("density_core_total", dims, core);
-    w.array_f64("density_core_up", dims, cup);
-    w.array_f64("density_core_dn", dims, cdn);
-    w.array_f64("rho_xc_total", dims, rho_tot);
-    w.array_f64("v_local", dims, vloc);
-    w.array_f64("v_hartree", dims, vha);
-    w.array_f64("v_xc_charge", dims, vxc);
-    w.array_f64("b_xc_z", dims, bxc);
-    w.array_f64("v_eff_charge", dims, veff);
-    w.array_f64("v_eff_mag_z", dims, veff_mag);
-    w.array_f64("v_eff_up", dims, veff_up);
-    w.array_f64("v_eff_dn", dims, veff_dn);
-    w.array_f64("xc_energy_density", dims, exc);
+    auto write_grid = [&](std::string const& name, std::vector<double> const& values) {
+        w.array_f64(name, dims, row_major(values));
+    };
+    write_grid("density_valence_charge", rho);
+    write_grid("density_valence_mag_z", mag);
+    write_grid("density_valence_up", up);
+    write_grid("density_valence_dn", dn);
+    write_grid("density_core_total", core);
+    write_grid("density_core_up", cup);
+    write_grid("density_core_dn", cdn);
+    write_grid("rho_xc_total", rho_tot);
+    write_grid("v_local", vloc);
+    write_grid("v_hartree", vha);
+    write_grid("v_xc_charge", vxc);
+    write_grid("b_xc_z", bxc);
+    write_grid("v_eff_charge", veff);
+    write_grid("v_eff_mag_z", veff_mag);
+    write_grid("v_eff_up", veff_up);
+    write_grid("v_eff_dn", veff_dn);
+    write_grid("xc_energy_density", exc);
     w.end();
 }
 
@@ -913,8 +913,13 @@ write_onsite_record(RecordWriter& w, Options const& opt, Simulation_context cons
     double paw_hartree = potential.paw_hartree_total_energy_;
     double paw_xc = potential.PAW_xc_total_energy(density);
     double paw_one = potential.PAW_one_elec_energy(density);
+    // Frozen-core XC term included in SIRIUS' PAW_xc_total_energy: the same
+    // expression as SIRIUS potential/paw_potential.cpp (commit 035af6f),
+    // evaluated through SIRIUS' Spheric_function::inner rather than a copied
+    // radial integration loop.
     double paw_core_xc = 0.0;
     if (npaw > 0 && potential.paw_ae_exc_ && potential.paw_ps_exc_) {
+        double inv_y00 = 1.0 / y00;
         for (int i = 0; i < npaw; i++) {
             int ia = uc.paw_atom_index(paw_atom_index_t::global(i)).get();
             auto const& type = uc.atom(ia).type();
@@ -923,16 +928,16 @@ write_onsite_record(RecordWriter& w, Options const& opt, Simulation_context cons
             if (ps_core.empty() || ae_core.empty()) {
                 continue;
             }
-            Spline<double> s(type.radial_grid());
-            double inv_y00 = 1.0 / y00;
+            Spheric_function<function_domain_t::spectral, double> core_ae(1, type.radial_grid());
+            Spheric_function<function_domain_t::spectral, double> core_ps(1, type.radial_grid());
+            core_ae.zero();
+            core_ps.zero();
             for (int ir = 0; ir < type.num_mt_points(); ir++) {
-                double r = type.radial_grid(ir);
-                s(ir) = inv_y00 *
-                        ((*potential.paw_ae_exc_)[ia](0, ir) * ae_core[ir] -
-                         (*potential.paw_ps_exc_)[ia](0, ir) * ps_core[ir]) *
-                        r * r;
+                core_ae(0, ir) = inv_y00 * ae_core[ir];
+                core_ps(0, ir) = inv_y00 * ps_core[ir];
             }
-            paw_core_xc += s.interpolate().integrate(0);
+            paw_core_xc += sirius::inner((*potential.paw_ae_exc_)[ia], core_ae) -
+                           sirius::inner((*potential.paw_ps_exc_)[ia], core_ps);
         }
     }
     w.scalar("paw_total_energy", paw_total);
@@ -1074,7 +1079,8 @@ write_scf_step_record(RecordWriter& w, Options const& opt, Simulation_context co
                       std::vector<std::complex<double>> const& output_density_g,
                       std::vector<double> const& occ_input, std::vector<double> const& occ_output,
                       std::vector<double> const& d_complete, std::vector<double> const& d_onsite,
-                      std::vector<double> const& d_augmentation, double step_tol, double scf_correction)
+                      std::vector<double> const& d_augmentation, double step_tol, double scf_correction,
+                      long long scf_iterations)
 {
     w.begin("scf-step");
     write_common_meta(w, opt, ctx);
@@ -1086,6 +1092,7 @@ write_scf_step_record(RecordWriter& w, Options const& opt, Simulation_context co
     write_kpoints_and_gvec(w, ctx, kset);
     w.scalar("step_iter_solver_tolerance", step_tol);
     w.scalar("scf_correction", scf_correction);
+    w.integer("scf_iterations", scf_iterations);
     w.array_c128("density_input", {g.num_mag_comp, static_cast<size_t>(ctx.gvec().num_gvec())},
                  input_density_g);
     w.array_c128("density_output", {g.num_mag_comp, static_cast<size_t>(ctx.gvec().num_gvec())},
@@ -1153,6 +1160,13 @@ main(int argc, char** argv)
         cfg.iterative_solver().energy_tolerance(opt.iter_tol);
         cfg.iterative_solver().min_tolerance(1e-13);
         ctx.initialize();
+        for (auto const& xc : cfg.parameters().xc_functionals()) {
+            if (xc.find("GGA") != std::string::npos) {
+                throw std::runtime_error(
+                        "GGA reference records are not supported: on-site GGA is not a stored reference and "
+                        "the complete D of PAW is compared for LDA only");
+            }
+        }
 
         auto& par = cfg.parameters();
         bool reduce_kp = ctx.use_symmetry() && par.use_ibz();
@@ -1161,6 +1175,10 @@ main(int argc, char** argv)
         dft.initial_state();
         auto scf = dft.find(par.density_tol(), par.energy_tol(), cfg.iterative_solver().energy_tolerance(),
                             par.num_dft_iter(), false);
+        if (!scf["converged"].get<bool>()) {
+            throw std::runtime_error("SIRIUS SCF did not converge within the iteration limit");
+        }
+        long long scf_iterations = scf["num_scf_iterations"].get<long long>();
 
         Geometry g = build_geometry(ctx);
         auto& density = dft.density();
@@ -1178,7 +1196,10 @@ main(int argc, char** argv)
         extract_d(ctx, potential, H0.D(), g, d_complete, d_onsite, d_augmentation);
 
         double step_tol = opt.step_tol;
-        ::sirius::diagonalize<double, double>(H0, kset, step_tol, cfg.iterative_solver().num_steps());
+        auto diag = ::sirius::diagonalize<double, double>(H0, kset, step_tol, cfg.iterative_solver().num_steps());
+        if (!diag.converged) {
+            throw std::runtime_error("recorded SCF step: iterative diagonalization did not converge");
+        }
         kset.find_band_occupancies<double>();
         kset.sync_band<double, sync_band_t::energy>();
         kset.sync_band<double, sync_band_t::occupancy>();
@@ -1204,9 +1225,10 @@ main(int argc, char** argv)
             auto occ_output = packed_occupations(ctx, density, g);
             auto output_density_g = density_g(ctx, density);
             write_scf_step_record(w, opt, ctx, g, kset, input_density_g, output_density_g, occ_input, occ_output,
-                                  d_complete, d_onsite, d_augmentation, step_tol, scf_correction);
+                                  d_complete, d_onsite, d_augmentation, step_tol, scf_correction,
+                                  scf_iterations);
         }
-        (void)scf;
+        w.close();
         }
         sirius::finalize(true, false);
     } catch (std::exception const& e) {
