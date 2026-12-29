@@ -535,11 +535,22 @@ impl VariantCPlan {
         self.config
     }
 
-    /// Engine owning the plan's thread team (serial when `n_threads <= 1`).
-    /// Callers can reuse it for other contractions so the rank has one team
-    /// instead of two.
-    pub fn shared_engine_mut(&mut self) -> &mut CpuEngine {
-        &mut self.engine
+    /// Engine owning the plan's thread team, if one was reserved.
+    /// In inside-FFT mode this is the plan's engine; in over-bands mode it is
+    /// the pool's engine. Callers can reuse it for other contractions so the
+    /// rank has one team instead of two.
+    pub fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
+        if self.effective_threading == ThreadingMode::OverBands {
+            self.over_bands
+                .as_mut()
+                .and_then(|state| state.pool.as_mut())
+                .and_then(|pool| match pool {
+                    OverBandsPool::Engine(engine) => Some(engine.as_mut()),
+                    OverBandsPool::Pool(_) => None,
+                })
+        } else {
+            Some(&mut self.engine)
+        }
     }
 
     /// Exact 1D FFT line counts per axis (one direction, one lane).
@@ -1020,43 +1031,38 @@ impl VariantCPlan {
                 shares,
                 ..
             } = state;
-            let mut rest = out.as_mut_slice();
-            let mut slots = Vec::with_capacity(workers.len());
-            for worker in workers.iter_mut() {
-                let out_len = worker
-                    .batches
-                    .iter()
-                    .map(|batch| batch.band_count)
-                    .sum::<usize>()
-                    * n_g_local;
-                let (head, tail) = rest.split_at_mut(out_len);
-                rest = tail;
-                slots.push(OverBandsOutputSlot { worker, out: head });
-            }
-            if let Some(pool) = pool
-                && slots.len() > 1
-            {
-                let shares = &shares[..slots.len()];
-                pool.with_exec(slots.len(), |exec| {
-                    exec.fork_sized_slots(shares, &mut slots, |_, slot, _| match over_bands_phase3(
-                        &ctx,
-                        slot.worker,
-                        slot.out,
-                    ) {
-                        Ok(()) => slot.worker.last_error = None,
-                        Err(err) => slot.worker.last_error = Some(err),
-                    })
-                    .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
-                })??;
-                for slot in &mut slots {
-                    if let Some(err) = slot.worker.last_error.take() {
-                        return Err(err);
-                    }
+            let n_workers = workers.len();
+            if n_workers <= MAX_STACK_SLOTS {
+                let mut slots: [Option<OverBandsOutputSlot<'_>>; MAX_STACK_SLOTS] =
+                    std::array::from_fn(|_| None);
+                let mut rest = out.as_mut_slice();
+                for (slot, worker) in slots.iter_mut().zip(workers.iter_mut()) {
+                    let out_len = worker
+                        .batches
+                        .iter()
+                        .map(|batch| batch.band_count)
+                        .sum::<usize>()
+                        * n_g_local;
+                    let (head, tail) = rest.split_at_mut(out_len);
+                    rest = tail;
+                    *slot = Some(OverBandsOutputSlot { worker, out: head });
                 }
+                run_phase3_slots(pool, shares, &mut slots[..n_workers], &ctx)?;
             } else {
-                for slot in &mut slots {
-                    over_bands_phase3(&ctx, slot.worker, slot.out)?;
+                let mut rest = out.as_mut_slice();
+                let mut slots: Vec<Option<OverBandsOutputSlot<'_>>> = Vec::with_capacity(n_workers);
+                for worker in workers.iter_mut() {
+                    let out_len = worker
+                        .batches
+                        .iter()
+                        .map(|batch| batch.band_count)
+                        .sum::<usize>()
+                        * n_g_local;
+                    let (head, tail) = rest.split_at_mut(out_len);
+                    rest = tail;
+                    slots.push(Some(OverBandsOutputSlot { worker, out: head }));
                 }
+                run_phase3_slots(pool, shares, &mut slots, &ctx)?;
             }
         }
         local_fft += t_local3.elapsed();
@@ -1172,6 +1178,45 @@ struct OverBandsCtx<'a> {
 struct OverBandsOutputSlot<'a> {
     worker: &'a mut OverBandsWorker,
     out: &'a mut [Complex64],
+}
+
+/// Maximum number of over-bands workers whose output slots are kept on the
+/// stack without heap allocation. Larger teams fall back to a `Vec`.
+const MAX_STACK_SLOTS: usize = 256;
+
+fn run_phase3_slots(
+    pool: &mut Option<OverBandsPool>,
+    shares: &[usize],
+    slots: &mut [Option<OverBandsOutputSlot<'_>>],
+    ctx: &OverBandsCtx<'_>,
+) -> Result<(), FftBenchError> {
+    if let Some(pool) = pool
+        && slots.len() > 1
+    {
+        let shares = &shares[..slots.len()];
+        pool.with_exec(slots.len(), |exec| {
+            exec.fork_sized_slots(shares, slots, |_, slot, _| {
+                let slot = slot.as_mut().expect("output slot initialized");
+                match over_bands_phase3(ctx, slot.worker, slot.out) {
+                    Ok(()) => slot.worker.last_error = None,
+                    Err(err) => slot.worker.last_error = Some(err),
+                }
+            })
+            .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
+        })??;
+        for slot in slots.iter_mut() {
+            let slot = slot.as_mut().expect("output slot initialized");
+            if let Some(err) = slot.worker.last_error.take() {
+                return Err(err);
+            }
+        }
+    } else {
+        for slot in slots.iter_mut() {
+            let slot = slot.as_mut().expect("output slot initialized");
+            over_bands_phase3(ctx, slot.worker, slot.out)?;
+        }
+    }
+    Ok(())
 }
 
 fn run_c_workers<F>(

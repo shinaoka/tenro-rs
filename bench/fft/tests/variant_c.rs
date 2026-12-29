@@ -507,3 +507,28 @@ fn variant_c_over_bands_agrees_with_inside_fft_and_auto_resolves() {
         }
     }
 }
+
+#[test]
+fn variant_c_shared_engine_width_matches_threads() {
+    let box_dims = [8, 8, 8];
+    let sphere = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let v_real = synthetic_potential(box_dims, 709);
+    let n_bands = 4;
+    let layout = GDistributedLayout::new(&sphere, n_bands, 1, 0).unwrap();
+    for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
+        let cfg = VariantCConfig {
+            threading,
+            n_threads: 4,
+            batch_size: 1,
+            backend: FftBackendKind::RustFft,
+            mode: WavefunctionMode::Full,
+        };
+        let mut plan = VariantCPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();
+        assert_eq!(plan.effective_threading(), threading);
+        assert_eq!(
+            plan.shared_engine_mut().map(|engine| engine.num_threads()),
+            Some(4),
+            "variant c shared engine width for {threading:?} at 4 threads"
+        );
+    }
+}

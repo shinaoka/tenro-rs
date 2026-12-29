@@ -1,14 +1,139 @@
 //! Real MPI integration test for variant (b), run under `mpirun -np N` in CI.
+#![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use mpi::Count;
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::datatype::{Partition, PartitionMut};
 use num_complex::Complex64;
 use tenro_bench_fft::{
-    Comm, FftBackendKind, GDistributedLayout, GSphere, MpiComm, SkipMode, ThreadingMode,
-    VariantBConfig, VariantBPlan, WaveBlockG, WavefunctionMode, reference::apply_v_loc_dense,
-    synthetic_coeff, synthetic_potential,
+    Comm, FftBackendKind, FftBenchError, GDistributedLayout, GSphere, MpiComm, SkipMode,
+    ThreadingMode, VariantBConfig, VariantBPlan, WaveBlockG, WavefunctionMode,
+    reference::apply_v_loc_dense, synthetic_coeff, synthetic_potential,
 };
+
+struct CountingAllocator;
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: forwards every method to the system allocator unchanged; the counter
+// only observes calls while armed.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() && ARMED.load(Ordering::Relaxed) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() && ARMED.load(Ordering::Relaxed) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        new_ptr
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn measure(operation: impl FnOnce()) -> usize {
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ARMED.store(true, Ordering::Relaxed);
+    operation();
+    ARMED.store(false, Ordering::Relaxed);
+    ALLOCATIONS.load(Ordering::Relaxed)
+}
+
+const MAX_STACK_RANKS: usize = 64;
+
+/// MPI communicator wrapper whose `all_to_all_v` converts counts on the stack,
+/// so allocation counting observes only the plan's own apply path.
+struct NoAllocMpiComm<'a, C: mpi::traits::Communicator> {
+    world: &'a C,
+    rank: usize,
+    size: usize,
+}
+
+impl<'a, C: mpi::traits::Communicator> NoAllocMpiComm<'a, C> {
+    fn new(world: &'a C) -> Result<Self, FftBenchError> {
+        let size = usize::try_from(world.size())
+            .map_err(|_| FftBenchError::Mpi("negative MPI size".into()))?;
+        let rank = usize::try_from(world.rank())
+            .map_err(|_| FftBenchError::Mpi("negative MPI rank".into()))?;
+        Ok(Self { world, rank, size })
+    }
+}
+
+impl<C: mpi::traits::Communicator> Comm for NoAllocMpiComm<'_, C> {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn barrier(&self) -> Result<(), FftBenchError> {
+        self.world.barrier();
+        Ok(())
+    }
+
+    fn all_to_all_v(
+        &self,
+        send: &[Complex64],
+        send_counts: &[usize],
+        send_displs: &[usize],
+        recv: &mut [Complex64],
+        recv_counts: &[usize],
+        recv_displs: &[usize],
+    ) -> Result<(), FftBenchError> {
+        if self.size > MAX_STACK_RANKS {
+            return Err(FftBenchError::Mpi(format!(
+                "NoAllocMpiComm supports at most {MAX_STACK_RANKS} ranks"
+            )));
+        }
+        let mut sc: [Count; MAX_STACK_RANKS] = [0; MAX_STACK_RANKS];
+        let mut sd: [Count; MAX_STACK_RANKS] = [0; MAX_STACK_RANKS];
+        let mut rc: [Count; MAX_STACK_RANKS] = [0; MAX_STACK_RANKS];
+        let mut rd: [Count; MAX_STACK_RANKS] = [0; MAX_STACK_RANKS];
+        let convert =
+            |src: &[usize], dst: &mut [Count], label: &str| -> Result<(), FftBenchError> {
+                for (out, &value) in dst.iter_mut().zip(src.iter()) {
+                    *out = Count::try_from(value).map_err(|_| {
+                        FftBenchError::Mpi(format!("{label} value {value} exceeds MPI Count"))
+                    })?;
+                }
+                Ok(())
+            };
+        convert(send_counts, &mut sc, "send_count")?;
+        convert(send_displs, &mut sd, "send_displ")?;
+        convert(recv_counts, &mut rc, "recv_count")?;
+        convert(recv_displs, &mut rd, "recv_displ")?;
+        let send_part = Partition::new(send, &sc[..self.size], &sd[..self.size]);
+        let mut recv_part = PartitionMut::new(recv, &rc[..self.size], &rd[..self.size]);
+        self.world
+            .all_to_all_varcount_into(&send_part, &mut recv_part);
+        Ok(())
+    }
+
+    fn all_reduce_max_f64(&self, value: f64) -> Result<f64, FftBenchError> {
+        let mut out = 0.0_f64;
+        self.world
+            .all_reduce_into(&value, &mut out, SystemOperation::max());
+        Ok(out)
+    }
+}
 
 fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex64> {
     let n_g = sphere.n_g();
@@ -254,5 +379,43 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
                 "auto mode={mode:?} n_bands={n_bands} lanes={lanes} threads={n_threads}"
             );
         }
+    }
+
+    // Over-bands must reserve and expose its worker team and allocate nothing
+    // after warm-up at 1 and 4 threads.
+    let layout = GDistributedLayout::new(&full, 4, nranks, rank).unwrap();
+    let psi = WaveBlockG::synthetic(&full, &layout, 701);
+    let mut out = WaveBlockG::zeros(&layout);
+    let no_alloc_comm = NoAllocMpiComm::new(&world).unwrap();
+    for n_threads in [1usize, 4] {
+        let cfg = VariantBConfig {
+            threading: ThreadingMode::OverBands,
+            n_threads,
+            batch_size: 1,
+            backend: FftBackendKind::RustFft,
+            mode: WavefunctionMode::Full,
+        };
+        let mut plan =
+            VariantBPlan::new(&world, full.clone(), layout.clone(), &v_real, cfg).unwrap();
+        assert_eq!(plan.effective_threading(), ThreadingMode::OverBands);
+        if n_threads > 1 {
+            assert_eq!(
+                plan.shared_engine_mut().map(|engine| engine.num_threads()),
+                Some(n_threads),
+                "variant b over-bands shared engine width at {n_threads} threads"
+            );
+        }
+        for _ in 0..2 {
+            plan.apply_timed_with_line_audit(&no_alloc_comm, &psi, &mut out)
+                .unwrap();
+        }
+        let allocations = measure(|| {
+            plan.apply_timed_with_line_audit(&no_alloc_comm, &psi, &mut out)
+                .unwrap();
+        });
+        assert_eq!(
+            allocations, 0,
+            "variant b over-bands apply allocated after warm-up at {n_threads} threads"
+        );
     }
 }

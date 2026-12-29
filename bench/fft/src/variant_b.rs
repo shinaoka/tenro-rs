@@ -217,14 +217,19 @@ impl PencilBatch {
     }
 }
 
+/// Sendable per-batch storage touched by the local over-bands workers.
+struct OverBandsBatchBuffers {
+    n_lanes: usize,
+    g_storage: Vec<Complex64>,
+    r_storage: Vec<Complex64>,
+}
+
 struct OverBandsBatch {
     lane_start: usize,
     exchange: ExchangeBuffers,
     extra: ExtraShape,
     g_pencil: Arc<Pencil<3, 1>>,
     r_pencil: Arc<Pencil<3, 1>>,
-    g_storage: Vec<Complex64>,
-    r_storage: Vec<Complex64>,
     g_to_r_plan: AllToAllvTransposePlan<3, 1>,
     r_to_g_plan: AllToAllvTransposePlan<3, 1>,
     g_to_r_workspace: TransposeWorkspace<Complex64>,
@@ -237,7 +242,7 @@ impl OverBandsBatch {
         r_pencil: Arc<Pencil<3, 1>>,
         lane_start: usize,
         n_lanes: usize,
-    ) -> Result<Self, FftBenchError> {
+    ) -> Result<(Self, OverBandsBatchBuffers), FftBenchError> {
         let extra = ExtraShape::new([n_lanes]).map_err(|e| FftBenchError::Pencil(e.to_string()))?;
         let g_len = g_pencil
             .local_len()
@@ -259,14 +264,12 @@ impl OverBandsBatch {
         let r_to_g_req = r_to_g_plan
             .workspace_requirements(&extra)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
-        Ok(Self {
+        let batch = Self {
             lane_start,
             exchange: ExchangeBuffers::new(n_lanes),
             extra,
             g_pencil,
             r_pencil,
-            g_storage: bytemuck::allocation::zeroed_vec(g_len),
-            r_storage: bytemuck::allocation::zeroed_vec(r_len),
             g_to_r_plan,
             r_to_g_plan,
             g_to_r_workspace: TransposeWorkspace::from_vecs(
@@ -277,7 +280,13 @@ impl OverBandsBatch {
                 bytemuck::allocation::zeroed_vec(r_to_g_req.send_len),
                 bytemuck::allocation::zeroed_vec(r_to_g_req.receive_len),
             ),
-        })
+        };
+        let buffers = OverBandsBatchBuffers {
+            n_lanes,
+            g_storage: bytemuck::allocation::zeroed_vec(g_len),
+            r_storage: bytemuck::allocation::zeroed_vec(r_len),
+        };
+        Ok((batch, buffers))
     }
 
     fn build_exchange(
@@ -289,20 +298,21 @@ impl OverBandsBatch {
         self.exchange.build_exchange(map, g_layout, g_decomp)
     }
 
-    fn transpose_g_to_r(&mut self) -> Result<Duration, FftBenchError> {
+    fn transpose_g_to_r(
+        &mut self,
+        buffers: &mut OverBandsBatchBuffers,
+    ) -> Result<Duration, FftBenchError> {
         let Self {
             extra,
             g_pencil,
             r_pencil,
-            g_storage,
-            r_storage,
             g_to_r_plan,
             g_to_r_workspace,
             ..
         } = self;
-        let src = PencilArrayView::from_slice(g_pencil, extra, g_storage)
+        let src = PencilArrayView::from_slice(g_pencil, extra, &buffers.g_storage)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
-        let dst = PencilArrayViewMut::from_slice_mut(r_pencil, extra, r_storage)
+        let dst = PencilArrayViewMut::from_slice_mut(r_pencil, extra, &mut buffers.r_storage)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
         let timing = g_to_r_plan
             .execute_views_with_timing(src, dst, g_to_r_workspace)
@@ -310,39 +320,27 @@ impl OverBandsBatch {
         Ok(timing.total)
     }
 
-    fn transpose_r_to_g(&mut self) -> Result<Duration, FftBenchError> {
+    fn transpose_r_to_g(
+        &mut self,
+        buffers: &mut OverBandsBatchBuffers,
+    ) -> Result<Duration, FftBenchError> {
         let Self {
             extra,
             g_pencil,
             r_pencil,
-            g_storage,
-            r_storage,
             r_to_g_plan,
             r_to_g_workspace,
             ..
         } = self;
-        let src = PencilArrayView::from_slice(r_pencil, extra, r_storage)
+        let src = PencilArrayView::from_slice(r_pencil, extra, &buffers.r_storage)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
-        let dst = PencilArrayViewMut::from_slice_mut(g_pencil, extra, g_storage)
+        let dst = PencilArrayViewMut::from_slice_mut(g_pencil, extra, &mut buffers.g_storage)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
         let timing = r_to_g_plan
             .execute_views_with_timing(src, dst, r_to_g_workspace)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
         Ok(timing.total)
     }
-}
-
-struct OverBandsLocalBatch<'a> {
-    g: &'a mut [Complex64],
-    r: &'a mut [Complex64],
-    n_lanes: usize,
-}
-
-struct OverBandsLocalSlot<'a> {
-    engine: &'a mut LocalCpuEngine,
-    executor: &'a mut FftExecutor,
-    batches: Vec<OverBandsLocalBatch<'a>>,
-    error: Option<FftBenchError>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,12 +351,15 @@ enum LocalOp {
     ForwardG,
 }
 
+struct OverBandsWorker {
+    engine: LocalCpuEngine,
+    executor: FftExecutor,
+    range: Range<usize>,
+}
+
 struct OverBandsState {
     pool: Option<OverBandsPool>,
-    engines: Vec<LocalCpuEngine>,
-    executors: Vec<FftExecutor>,
     shares: Vec<usize>,
-    groups: Vec<Range<usize>>,
     g_dims: [usize; 3],
     r_dims: [usize; 3],
 }
@@ -371,6 +372,8 @@ enum PlanBatches {
     },
     OverBands {
         batches: Vec<OverBandsBatch>,
+        buffers: Vec<OverBandsBatchBuffers>,
+        workers: Vec<OverBandsWorker>,
         state: Box<OverBandsState>,
     },
 }
@@ -541,19 +544,18 @@ impl VariantBPlan {
             let base_lanes = n_lanes_total / active_workers;
             let rem_lanes = n_lanes_total % active_workers;
             let mut batches = Vec::new();
-            let mut engines = Vec::with_capacity(active_workers);
-            let mut executors = Vec::with_capacity(active_workers);
-            let mut groups = Vec::with_capacity(active_workers);
+            let mut buffers = Vec::new();
+            let mut workers = Vec::with_capacity(active_workers);
             let mut lane_start = 0usize;
             for w in 0..active_workers {
                 let worker_lanes = base_lanes + usize::from(w < rem_lanes);
                 let worker_lane_start = lane_start;
                 let worker_lane_end = worker_lane_start + worker_lanes;
-                let group_start = batches.len();
+                let range_start = batches.len();
                 let mut local_lane_start = worker_lane_start;
                 while local_lane_start < worker_lane_end {
                     let n_lanes = config.batch_size.min(worker_lane_end - local_lane_start);
-                    batches.push(agree_result(
+                    let (batch, batch_buffers) = agree_result(
                         world,
                         OverBandsBatch::new(
                             Arc::clone(&g_pencil),
@@ -561,15 +563,17 @@ impl VariantBPlan {
                             local_lane_start,
                             n_lanes,
                         ),
-                    )?);
+                    )?;
+                    batches.push(batch);
+                    buffers.push(batch_buffers);
                     local_lane_start += n_lanes;
                 }
-                groups.push(group_start..batches.len());
-                engines.push(agree_result(
-                    world,
-                    build_cpu_engine(1, config.backend, nranks == 1),
-                )?);
-                executors.push(FftExecutor::default());
+                let engine = agree_result(world, build_cpu_engine(1, config.backend, nranks == 1))?;
+                workers.push(OverBandsWorker {
+                    engine,
+                    executor: FftExecutor::default(),
+                    range: range_start..batches.len(),
+                });
                 lane_start = worker_lane_end;
             }
             let g_decomp = compute_g_decomp(&g_pencil, nranks, [n0, n1, n2])?;
@@ -579,12 +583,11 @@ impl VariantBPlan {
             over_band_pencils = Some((r_pencil.clone(), g_pencil.clone()));
             PlanBatches::OverBands {
                 batches,
+                buffers,
+                workers,
                 state: Box::new(OverBandsState {
                     pool,
-                    engines,
-                    executors,
                     shares: vec![1usize; active_workers],
-                    groups,
                     g_dims: g_pencil.local_shape_logical(),
                     r_dims: r_pencil.local_shape_logical(),
                 }),
@@ -618,9 +621,18 @@ impl VariantBPlan {
             }
         }
 
-        if let PlanBatches::OverBands { batches, state } = &mut batches {
+        if let PlanBatches::OverBands {
+            workers,
+            buffers,
+            state,
+            ..
+        } = &mut batches
+        {
             // First-touch worker storage on the threads that use it.
-            run_over_bands_local(LocalOp::Touch, state, batches, &[], 0)?;
+            agree_result(
+                world,
+                run_over_bands_local(LocalOp::Touch, state, workers, buffers, &[], 0),
+            )?;
         }
 
         Ok(Self {
@@ -671,6 +683,17 @@ fn transform_lanes(
     Ok(())
 }
 
+struct OverBandsLocalSlot<'a> {
+    engine: &'a mut LocalCpuEngine,
+    executor: &'a mut FftExecutor,
+    buffers: &'a mut [OverBandsBatchBuffers],
+    error: Option<FftBenchError>,
+}
+
+/// Maximum number of over-bands workers whose local slots are kept on the
+/// stack without heap allocation. Larger teams fall back to a `Vec`.
+const MAX_STACK_SLOTS: usize = 256;
+
 fn execute_local_op(
     slot: &mut OverBandsLocalSlot<'_>,
     op: LocalOp,
@@ -682,29 +705,70 @@ fn execute_local_op(
     let OverBandsLocalSlot {
         engine,
         executor,
-        batches,
+        buffers,
         ..
     } = slot;
-    for batch in batches.iter_mut() {
+    for batch in buffers.iter_mut() {
         let n_lanes = batch.n_lanes;
+        let g = &mut batch.g_storage[..];
+        let r = &mut batch.r_storage[..];
         match op {
             LocalOp::Touch => {
-                batch.g.fill(Complex64::new(0.0, 0.0));
-                batch.r.fill(Complex64::new(0.0, 0.0));
+                g.fill(Complex64::new(0.0, 0.0));
+                r.fill(Complex64::new(0.0, 0.0));
             }
             LocalOp::InverseG => {
-                transform_lanes(batch.g, g_dims, n_lanes, 2, false, executor, engine)?;
+                transform_lanes(g, g_dims, n_lanes, 2, false, executor, engine)?;
             }
             LocalOp::MiddleR => {
-                transform_lanes(batch.r, r_dims, n_lanes, 1, false, executor, engine)?;
-                transform_lanes(batch.r, r_dims, n_lanes, 0, false, executor, engine)?;
-                multiply_potential(batch.r, spatial_len, v_local);
-                transform_lanes(batch.r, r_dims, n_lanes, 0, true, executor, engine)?;
-                transform_lanes(batch.r, r_dims, n_lanes, 1, true, executor, engine)?;
+                transform_lanes(r, r_dims, n_lanes, 1, false, executor, engine)?;
+                transform_lanes(r, r_dims, n_lanes, 0, false, executor, engine)?;
+                multiply_potential(r, spatial_len, v_local);
+                transform_lanes(r, r_dims, n_lanes, 0, true, executor, engine)?;
+                transform_lanes(r, r_dims, n_lanes, 1, true, executor, engine)?;
             }
             LocalOp::ForwardG => {
-                transform_lanes(batch.g, g_dims, n_lanes, 2, true, executor, engine)?;
+                transform_lanes(g, g_dims, n_lanes, 2, true, executor, engine)?;
             }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local_slots(
+    pool: &mut Option<OverBandsPool>,
+    shares: &[usize],
+    slots: &mut [Option<OverBandsLocalSlot<'_>>],
+    op: LocalOp,
+    g_dims: [usize; 3],
+    r_dims: [usize; 3],
+    v_local: &[f64],
+    spatial_len: usize,
+) -> Result<(), FftBenchError> {
+    if let Some(pool) = pool
+        && slots.len() > 1
+    {
+        let shares = &shares[..slots.len()];
+        pool.with_exec(slots.len(), |exec| {
+            exec.fork_sized_slots(shares, slots, |_, slot, _| {
+                let slot = slot.as_mut().expect("local slot initialized");
+                if let Err(err) = execute_local_op(slot, op, g_dims, r_dims, v_local, spatial_len) {
+                    slot.error = Some(err);
+                }
+            })
+            .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
+        })??;
+        for slot in slots.iter_mut() {
+            let slot = slot.as_mut().expect("local slot initialized");
+            if let Some(err) = slot.error.take() {
+                return Err(err);
+            }
+        }
+    } else {
+        for slot in slots.iter_mut() {
+            let slot = slot.as_mut().expect("local slot initialized");
+            execute_local_op(slot, op, g_dims, r_dims, v_local, spatial_len)?;
         }
     }
     Ok(())
@@ -713,67 +777,67 @@ fn execute_local_op(
 fn run_over_bands_local(
     op: LocalOp,
     state: &mut OverBandsState,
-    batches: &mut [OverBandsBatch],
+    workers: &mut [OverBandsWorker],
+    buffers: &mut [OverBandsBatchBuffers],
     v_local: &[f64],
     spatial_len: usize,
 ) -> Result<(), FftBenchError> {
     let OverBandsState {
         pool,
-        engines,
-        executors,
         shares,
-        groups,
         g_dims,
         r_dims,
     } = state;
     let g_dims = *g_dims;
     let r_dims = *r_dims;
-    let mut slots = Vec::with_capacity(groups.len());
-    let mut rest = batches;
-    for (range, (engine, executor)) in groups
-        .iter()
-        .zip(engines.iter_mut().zip(executors.iter_mut()))
-    {
-        let (head, tail) = rest.split_at_mut(range.len());
-        rest = tail;
-        let local_batches = head
-            .iter_mut()
-            .map(|batch| OverBandsLocalBatch {
-                n_lanes: batch.exchange.n_lanes,
-                g: &mut batch.g_storage[..],
-                r: &mut batch.r_storage[..],
-            })
-            .collect();
-        slots.push(OverBandsLocalSlot {
-            engine,
-            executor,
-            batches: local_batches,
-            error: None,
-        });
-    }
-    if let Some(pool) = pool
-        && slots.len() > 1
-    {
-        let shares = &shares[..slots.len()];
-        pool.with_exec(slots.len(), |exec| {
-            exec.fork_sized_slots(shares, &mut slots, |_, slot, _| {
-                if let Err(err) = execute_local_op(slot, op, g_dims, r_dims, v_local, spatial_len) {
-                    slot.error = Some(err);
-                }
-            })
-            .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
-        })??;
-        for slot in &mut slots {
-            if let Some(err) = slot.error.take() {
-                return Err(err);
-            }
+    let n_workers = workers.len();
+    let mut rest = buffers;
+    if n_workers <= MAX_STACK_SLOTS {
+        let mut slots: [Option<OverBandsLocalSlot<'_>>; MAX_STACK_SLOTS] =
+            std::array::from_fn(|_| None);
+        for (slot, worker) in slots.iter_mut().zip(workers.iter_mut()) {
+            let (head, tail) = rest.split_at_mut(worker.range.len());
+            rest = tail;
+            *slot = Some(OverBandsLocalSlot {
+                engine: &mut worker.engine,
+                executor: &mut worker.executor,
+                buffers: head,
+                error: None,
+            });
         }
+        run_local_slots(
+            pool,
+            shares,
+            &mut slots[..n_workers],
+            op,
+            g_dims,
+            r_dims,
+            v_local,
+            spatial_len,
+        )
     } else {
-        for slot in &mut slots {
-            execute_local_op(slot, op, g_dims, r_dims, v_local, spatial_len)?;
+        let mut slots: Vec<Option<OverBandsLocalSlot<'_>>> = Vec::with_capacity(n_workers);
+        for worker in workers.iter_mut() {
+            let (head, tail) = rest.split_at_mut(worker.range.len());
+            rest = tail;
+            slots.push(Some(OverBandsLocalSlot {
+                engine: &mut worker.engine,
+                executor: &mut worker.executor,
+                buffers: head,
+                error: None,
+            }));
         }
+        run_local_slots(
+            pool,
+            shares,
+            &mut slots,
+            op,
+            g_dims,
+            r_dims,
+            v_local,
+            spatial_len,
+        )
     }
-    Ok(())
 }
 
 fn agree_result<T, C: mpi::traits::Communicator>(
@@ -1095,6 +1159,19 @@ impl VariantBPlan {
         self.effective_threading
     }
 
+    /// Engine owning the over-bands worker team, if one was reserved.
+    /// Other computations can reuse it so the rank has one team instead of
+    /// building a second pool.
+    pub fn shared_engine_mut(&mut self) -> Option<&mut tenferro_cpu::CpuEngine> {
+        match &mut self.batches {
+            PlanBatches::OverBands { state, .. } => match state.pool.as_mut()? {
+                OverBandsPool::Engine(engine) => Some(engine),
+                OverBandsPool::Pool(_) => None,
+            },
+            PlanBatches::InsideFft { .. } => None,
+        }
+    }
+
     fn validate_call(
         &self,
         comm: &dyn Comm,
@@ -1345,12 +1422,18 @@ impl VariantBPlan {
         let g_layout = &self.g_layout;
         let g_decomp = &self.g_decomp;
         let v_local = &self.v_local;
-        let PlanBatches::OverBands { batches, state } = &mut self.batches else {
+        let PlanBatches::OverBands {
+            batches,
+            buffers,
+            workers,
+            state,
+        } = &mut self.batches
+        else {
             unreachable!("over-bands plan has over-bands batches");
         };
 
         let t_fwd = Instant::now();
-        for batch in batches.iter_mut() {
+        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
             let lane_start = batch.lane_start;
             pack_forward_send(
                 &mut batch.exchange,
@@ -1375,7 +1458,7 @@ impl VariantBPlan {
             )?;
             unpack_forward_recv(
                 &mut batch.exchange,
-                &mut batch.g_storage,
+                &mut batch_buffers.g_storage,
                 map,
                 g_layout,
                 g_decomp,
@@ -1384,23 +1467,44 @@ impl VariantBPlan {
         transpose_forward += t_fwd.elapsed();
 
         let t_local_g = Instant::now();
-        run_over_bands_local(LocalOp::InverseG, state, batches, v_local, spatial_len)?;
+        run_over_bands_local(
+            LocalOp::InverseG,
+            state,
+            workers,
+            buffers,
+            v_local,
+            spatial_len,
+        )?;
         local_fft += t_local_g.elapsed();
 
-        for batch in batches.iter_mut() {
-            internal_transpose += batch.transpose_g_to_r()?;
+        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
+            internal_transpose += batch.transpose_g_to_r(batch_buffers)?;
         }
 
         let t_local_r = Instant::now();
-        run_over_bands_local(LocalOp::MiddleR, state, batches, v_local, spatial_len)?;
+        run_over_bands_local(
+            LocalOp::MiddleR,
+            state,
+            workers,
+            buffers,
+            v_local,
+            spatial_len,
+        )?;
         local_fft += t_local_r.elapsed();
 
-        for batch in batches.iter_mut() {
-            internal_transpose += batch.transpose_r_to_g()?;
+        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
+            internal_transpose += batch.transpose_r_to_g(batch_buffers)?;
         }
 
         let t_local_g2 = Instant::now();
-        run_over_bands_local(LocalOp::ForwardG, state, batches, v_local, spatial_len)?;
+        run_over_bands_local(
+            LocalOp::ForwardG,
+            state,
+            workers,
+            buffers,
+            v_local,
+            spatial_len,
+        )?;
         local_fft += t_local_g2.elapsed();
 
         let t_imb = Instant::now();
@@ -1408,11 +1512,11 @@ impl VariantBPlan {
         load_imbalance += t_imb.elapsed();
 
         let t_bwd = Instant::now();
-        for batch in batches.iter_mut() {
+        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
             let lane_start = batch.lane_start;
             pack_reverse_send(
                 &mut batch.exchange,
-                &batch.g_storage,
+                &batch_buffers.g_storage,
                 map,
                 g_layout,
                 g_decomp,

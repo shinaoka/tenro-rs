@@ -260,7 +260,7 @@ impl LocalFftPlan {
     fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
         match self {
             Self::A(plan) => plan.shared_engine_mut(),
-            Self::C(plan) => Some(plan.shared_engine_mut()),
+            Self::C(plan) => plan.shared_engine_mut(),
         }
     }
 }
