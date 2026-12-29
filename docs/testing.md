@@ -68,7 +68,9 @@ message when it is absent; in CI its absence is a failure. First set: Si, O, Al,
 norm-conserving files for the same elements, at least one of them without partial waves. For stage 4 also Cu, Sr and V.
 
 The manifest is `datasets/manifest.toml` (element, kind, functional, role, relativistic flag, core-correction flag, augmentation
-flags, URL, SHA-256, licence as stated by the source and source name). The table mapping calculations of T0.2 and the stages to
+flags, primary URL and optional `fallback_urls` list, SHA-256, licence as stated by the source and source name). URLs are tried
+in order on a network failure; the URL that served each file is printed and recorded in `<cache>/sources.json`, and the
+SHA-256 remains the gate for every file. The table mapping calculations of T0.2 and the stages to
 manifest entries is `datasets/calculations.toml`; each calculation names one functional shared by all of its datasets, and an LDA
 norm-conserving Si file without core correction is included for part 2a. `python3 scripts/fetch-datasets.py --check` validates both
 files, reports missing table entries and checks that the required calculations and T0.2 combinations are present.

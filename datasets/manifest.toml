@@ -48,7 +48,10 @@ augmented = false
 has_qijl = false
 has_partial_waves = false
 filename = "Si_ONCV_PBE-1.2.upf"
-url = "https://web.archive.org/web/20230323015508id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Si_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Si_ONCV_PBE-1.2.upf"
+fallback_urls = [
+  "https://web.archive.org/web/20230323015508id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Si_ONCV_PBE-1.2.upf",
+]
 sha256 = "73d21061e1050ef8134ba50a20e61b9d0bcef98d0a9e0a110bbd076e47282eee"
 license = "CC BY-SA 4.0"
 source = "SG15 ONCV 1.2"
@@ -99,7 +102,10 @@ augmented = false
 has_qijl = false
 has_partial_waves = false
 filename = "O_ONCV_PBE-1.2.upf"
-url = "https://web.archive.org/web/20230324215020id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/O_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/O_ONCV_PBE-1.2.upf"
+fallback_urls = [
+  "https://web.archive.org/web/20230324215020id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/O_ONCV_PBE-1.2.upf",
+]
 sha256 = "bf397a93a4ffafcf86a08fe73d38b2e0c15e83716fdd5e74ede5439dd7328d1f"
 license = "CC BY-SA 4.0"
 source = "SG15 ONCV 1.2"
@@ -150,7 +156,10 @@ augmented = false
 has_qijl = false
 has_partial_waves = false
 filename = "Al_ONCV_PBE-1.2.upf"
-url = "https://web.archive.org/web/20230323023846id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Al_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Al_ONCV_PBE-1.2.upf"
+fallback_urls = [
+  "https://web.archive.org/web/20230323023846id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Al_ONCV_PBE-1.2.upf",
+]
 sha256 = "910b34816f7b34c3be772ab3c61b03aa569b45cbff9f73ef21269e70a19fa3bc"
 license = "CC BY-SA 4.0"
 source = "SG15 ONCV 1.2"
@@ -201,7 +210,10 @@ augmented = false
 has_qijl = false
 has_partial_waves = false
 filename = "Fe_ONCV_PBE-1.2.upf"
-url = "https://web.archive.org/web/20230323023736id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Fe_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Fe_ONCV_PBE-1.2.upf"
+fallback_urls = [
+  "https://web.archive.org/web/20230323023736id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Fe_ONCV_PBE-1.2.upf",
+]
 sha256 = "0f83c0be7f24a0b09323c0f0329438f2b824dd15d48dd4a8201cad405cf9e886"
 license = "CC BY-SA 4.0"
 source = "SG15 ONCV 1.2"
@@ -252,7 +264,10 @@ augmented = false
 has_qijl = false
 has_partial_waves = false
 filename = "Ti_ONCV_PBE-1.2.upf"
-url = "https://web.archive.org/web/20230323015659id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Ti_ONCV_PBE-1.2.upf"
+url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Ti_ONCV_PBE-1.2.upf"
+fallback_urls = [
+  "https://web.archive.org/web/20230323015659id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Ti_ONCV_PBE-1.2.upf",
+]
 sha256 = "302e665985d3dcd5765282f2c15d787a02c9a8e6c58eb3376d795175573e6e60"
 license = "CC BY-SA 4.0"
 source = "SG15 ONCV 1.2"
@@ -304,6 +319,9 @@ has_qijl = false
 has_partial_waves = false
 filename = "Cu_ONCV_PBE-1.2.upf"
 url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Cu_ONCV_PBE-1.2.upf"
+fallback_urls = [
+  "https://web.archive.org/web/20230323010504id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Cu_ONCV_PBE-1.2.upf",
+]
 sha256 = "ef9b82afdafc6a3bf4fedaa26d61d1444543f262ae187200dbf433bf5db09203"
 license = "CC BY-SA 4.0"
 source = "SG15 ONCV 1.2"
@@ -355,6 +373,9 @@ has_qijl = false
 has_partial_waves = false
 filename = "Sr_ONCV_PBE-1.2.upf"
 url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/Sr_ONCV_PBE-1.2.upf"
+fallback_urls = [
+  "https://web.archive.org/web/20230324230305id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/Sr_ONCV_PBE-1.2.upf",
+]
 sha256 = "e5e969e3df6aa1252b8009925d8bc9d00283b26c10454b3de541dfdb37847bec"
 license = "CC BY-SA 4.0"
 source = "SG15 ONCV 1.2"
@@ -406,6 +427,9 @@ has_qijl = false
 has_partial_waves = false
 filename = "V_ONCV_PBE-1.2.upf"
 url = "http://www.quantum-simulation.org/potentials/sg15_oncv/upf/V_ONCV_PBE-1.2.upf"
+fallback_urls = [
+  "https://web.archive.org/web/20230323011844id_/http://quantum-simulation.org/potentials/sg15_oncv/upf/V_ONCV_PBE-1.2.upf",
+]
 sha256 = "464dbd069327a68eb23f142f1876fead908d5175eacde3d9cd3d507fd25d5048"
 license = "CC BY-SA 4.0"
 source = "SG15 ONCV 1.2"
