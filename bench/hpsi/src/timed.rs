@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use num_complex::Complex64;
+use tenferro_cpu::CpuEngine;
+use tenferro_tensor::{
+    DType, DotGeneralAccumulation, DotGeneralConfig, TensorDot, TensorRead, TensorView,
+    TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+};
 use tenro_bench_fft::{
     Comm, FftBackendKind, FftBenchError, GDistributedLayout, GSphere, RoundTripTiming, SerialComm,
     SimulatedComm, SkipMode, VariantAConfig, VariantAPlan, VariantCConfig, VariantCPlan,
     WaveBlockG, WavefunctionMode,
-};
-use tenferro_cpu::CpuEngine;
-use tenferro_tensor::{
-    DotGeneralAccumulation, DotGeneralConfig, DType, TensorDot, TensorRead, TensorView,
-    TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::error::HpsiError;
@@ -170,8 +170,14 @@ impl Comm for SimulatedHpsiComm {
         recv_counts: &[usize],
         recv_displs: &[usize],
     ) -> Result<(), FftBenchError> {
-        self.inner
-            .all_to_all_v(send, send_counts, send_displs, recv, recv_counts, recv_displs)
+        self.inner.all_to_all_v(
+            send,
+            send_counts,
+            send_displs,
+            recv,
+            recv_counts,
+            recv_displs,
+        )
     }
 
     fn all_reduce_max_f64(&self, value: f64) -> Result<f64, FftBenchError> {
@@ -219,8 +225,8 @@ impl HpsiComm for SimulatedHpsiComm {
 }
 
 enum LocalFftPlan {
-    A(VariantAPlan),
-    C(VariantCPlan),
+    A(Box<VariantAPlan>),
+    C(Box<VariantCPlan>),
 }
 
 impl LocalFftPlan {
@@ -269,9 +275,9 @@ impl TimedHpsiPlan {
             return Err(HpsiError::UnsupportedTimedSpinor(geometry.n_spinor()));
         }
         if config.nranks == 0 || config.rank >= config.nranks {
-            return Err(HpsiError::SubspaceInvalidColumns {
-                n_cols: config.rank,
-                max_cols: config.nranks,
+            return Err(HpsiError::InvalidRankConfig {
+                rank: config.rank,
+                nranks: config.nranks,
             });
         }
         let mode = match geometry.mode() {
@@ -311,12 +317,12 @@ impl TimedHpsiPlan {
                     backend: config.backend,
                     mode,
                 };
-                LocalFftPlan::A(VariantAPlan::new(
+                LocalFftPlan::A(Box::new(VariantAPlan::new(
                     stored_sphere,
                     layout.clone(),
                     v_real,
                     cfg,
-                )?)
+                )?))
             }
             FftVariant::C => {
                 let cfg = VariantCConfig {
@@ -325,12 +331,12 @@ impl TimedHpsiPlan {
                     backend: config.backend,
                     mode,
                 };
-                LocalFftPlan::C(VariantCPlan::new(
+                LocalFftPlan::C(Box::new(VariantCPlan::new(
                     stored_sphere,
                     layout.clone(),
                     v_real,
                     cfg,
-                )?)
+                )?))
             }
         };
 
@@ -389,10 +395,7 @@ impl TimedHpsiPlan {
                 actual: comm.size(),
             });
         }
-        for (label, len) in [
-            ("psi", psi.as_slice().len()),
-            ("H psi", h.as_slice().len()),
-        ] {
+        for (label, len) in [("psi", psi.as_slice().len()), ("H psi", h.as_slice().len())] {
             if len != expected {
                 return Err(HpsiError::WavefunctionMismatch {
                     context: label,
@@ -401,19 +404,19 @@ impl TimedHpsiPlan {
                 });
             }
         }
-        if let Some(s_block) = s.as_deref() {
-            if s_block.as_slice().len() != expected {
-                return Err(HpsiError::WavefunctionMismatch {
-                    context: "S psi",
-                    expected,
-                    actual: s_block.as_slice().len(),
-                });
-            }
+        if let Some(s_block) = s.as_deref()
+            && s_block.as_slice().len() != expected
+        {
+            return Err(HpsiError::WavefunctionMismatch {
+                context: "S psi",
+                expected,
+                actual: s_block.as_slice().len(),
+            });
         }
         if psi.n_g_local() != self.n_g_local || psi.n_bands() != self.n_cols {
             return Err(HpsiError::WavefunctionMismatch {
                 context: "psi shape",
-                expected: expected,
+                expected,
                 actual: psi.as_slice().len(),
             });
         }
@@ -432,9 +435,7 @@ impl TimedHpsiPlan {
             }
         }
         if let Some(s_block) = s.as_deref_mut() {
-            s_block
-                .as_mut_slice()
-                .copy_from_slice(psi.as_slice());
+            s_block.as_mut_slice().copy_from_slice(psi.as_slice());
         }
 
         // Local potential through the selected FFT variant.
@@ -444,11 +445,7 @@ impl TimedHpsiPlan {
         let fft = round_trip.total;
         let fft_transpose = round_trip.transpose_total();
         let fft_local = round_trip.local_fft;
-        for (dst, src) in h
-            .as_mut_slice()
-            .iter_mut()
-            .zip(self.vpsi.as_slice().iter())
-        {
+        for (dst, src) in h.as_mut_slice().iter_mut().zip(self.vpsi.as_slice().iter()) {
             *dst += *src;
         }
 
@@ -592,11 +589,7 @@ impl TimedHpsiPlan {
                 &back_cfg,
                 false,
                 true,
-                write_c64(
-                    &[n_g, n_cols],
-                    &[1, n_g as isize],
-                    h.as_mut_slice(),
-                )?,
+                write_c64(&[n_g, n_cols], &[1, n_g as isize], h.as_mut_slice())?,
             )?;
             if let Some(s_block) = s.as_deref_mut() {
                 let x_s_read = read_c64(
@@ -616,11 +609,7 @@ impl TimedHpsiPlan {
                     &back_cfg,
                     false,
                     true,
-                    write_c64(
-                        &[n_g, n_cols],
-                        &[1, n_g as isize],
-                        s_block.as_mut_slice(),
-                    )?,
+                    write_c64(&[n_g, n_cols], &[1, n_g as isize], s_block.as_mut_slice())?,
                 )?;
             }
             back_projection += t_back.elapsed();

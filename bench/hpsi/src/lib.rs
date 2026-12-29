@@ -17,9 +17,9 @@ pub mod plan;
 pub mod potential;
 pub mod precision;
 pub mod projectors;
+pub mod reference;
 pub mod subspace;
 pub mod timed;
-pub mod reference;
 pub mod waveblock;
 
 pub use error::HpsiError;

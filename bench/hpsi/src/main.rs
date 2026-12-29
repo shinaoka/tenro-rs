@@ -260,9 +260,7 @@ fn parse_args() -> Result<Args, String> {
                 let raw = args
                     .next()
                     .ok_or_else(|| "missing value for --seed".to_string())?;
-                cfg.seed = raw
-                    .parse()
-                    .map_err(|_| format!("invalid --seed {raw:?}"))?;
+                cfg.seed = raw.parse().map_err(|_| format!("invalid --seed {raw:?}"))?;
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -345,7 +343,7 @@ fn run_rank<C: HpsiComm>(
     geometry: &Geometry,
     potential: &Potential<f64>,
     projectors: &Projectors<f64>,
-) -> Result<(HpsiTiming, Vec<HpsiTiming>), String> {
+) -> Result<HpsiTiming, String> {
     let timed_cfg = TimedConfig {
         variant: cfg.variant,
         n_threads: cfg.n_threads,
@@ -355,9 +353,13 @@ fn run_rank<C: HpsiComm>(
         nranks: comm.size(),
         rank: comm.rank(),
     };
-    let mut plan =
-        TimedHpsiPlan::new(geometry.clone(), potential.clone(), projectors.clone(), timed_cfg)
-            .map_err(|err| err.to_string())?;
+    let mut plan = TimedHpsiPlan::new(
+        geometry.clone(),
+        potential.clone(),
+        projectors.clone(),
+        timed_cfg,
+    )
+    .map_err(|err| err.to_string())?;
     let layout = plan.layout().clone();
     let psi = match cfg.case.mode {
         SphereMode::Full => WaveBlockG::synthetic(geometry.sphere(), &layout, cfg.seed),
@@ -377,9 +379,8 @@ fn run_rank<C: HpsiComm>(
         plan.apply_hs(comm, &psi, &mut h, Some(&mut s))
             .map_err(|err| err.to_string())?;
     }
-    let mut samples = Vec::with_capacity(cfg.iters);
-    let mut median_timing = HpsiTiming::default();
-    let parts: [(&str, fn(&HpsiTiming) -> f64); 6] = [
+    type TimingGetter = fn(&HpsiTiming) -> f64;
+    let parts: [(&str, TimingGetter); 6] = [
         ("fft", |t| t.fft.as_secs_f64()),
         ("fft_transpose", |t| t.fft_transpose.as_secs_f64()),
         ("fft_local", |t| t.fft_local.as_secs_f64()),
@@ -387,7 +388,8 @@ fn run_rank<C: HpsiComm>(
         ("back_projection", |t| t.back_projection.as_secs_f64()),
         ("rest", |t| t.rest.as_secs_f64()),
     ];
-    let mut total_secs = Vec::with_capacity(cfg.iters);
+    let mut part_samples: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(cfg.iters));
+    let mut total_samples = Vec::with_capacity(cfg.iters);
     for _ in 0..cfg.iters {
         comm.barrier().map_err(|err| err.to_string())?;
         let timing = plan
@@ -396,22 +398,24 @@ fn run_rank<C: HpsiComm>(
         let total = comm
             .all_reduce_max_f64(timing.total.as_secs_f64())
             .map_err(|err| err.to_string())?;
-        total_secs.push(total);
-        samples.push(timing);
+        total_samples.push(total);
+        for ((_, getter), samples) in parts.iter().zip(part_samples.iter_mut()) {
+            let value = comm
+                .all_reduce_max_f64(getter(&timing))
+                .map_err(|err| err.to_string())?;
+            samples.push(value);
+        }
     }
-    let mut med = [0.0_f64; 6];
-    for (slot, (_, getter)) in med.iter_mut().zip(parts.iter()) {
-        let secs: Vec<f64> = samples.iter().map(getter).collect();
-        *slot = median(&secs);
-    }
-    median_timing.fft = std::time::Duration::from_secs_f64(med[0]);
-    median_timing.fft_transpose = std::time::Duration::from_secs_f64(med[1]);
-    median_timing.fft_local = std::time::Duration::from_secs_f64(med[2]);
-    median_timing.projection = std::time::Duration::from_secs_f64(med[3]);
-    median_timing.back_projection = std::time::Duration::from_secs_f64(med[4]);
-    median_timing.rest = std::time::Duration::from_secs_f64(med[5]);
-    median_timing.total = std::time::Duration::from_secs_f64(median(&total_secs));
-    Ok((median_timing, samples))
+    let median_timing = HpsiTiming {
+        fft: std::time::Duration::from_secs_f64(median(&part_samples[0])),
+        fft_transpose: std::time::Duration::from_secs_f64(median(&part_samples[1])),
+        fft_local: std::time::Duration::from_secs_f64(median(&part_samples[2])),
+        projection: std::time::Duration::from_secs_f64(median(&part_samples[3])),
+        back_projection: std::time::Duration::from_secs_f64(median(&part_samples[4])),
+        rest: std::time::Duration::from_secs_f64(median(&part_samples[5])),
+        total: std::time::Duration::from_secs_f64(median(&total_samples)),
+    };
+    Ok(median_timing)
 }
 
 fn run_case(cfg: &Args) -> Result<(), String> {
@@ -424,8 +428,7 @@ fn run_case(cfg: &Args) -> Result<(), String> {
         cfg.case.k,
     )
     .map_err(|err| err.to_string())?;
-    let potential =
-        Potential::<f64>::synthetic(&geometry, cfg.seed ^ 0x1111_2222_3333_4444);
+    let potential = Potential::<f64>::synthetic(&geometry, cfg.seed ^ 0x1111_2222_3333_4444);
     let projectors = Projectors::<f64>::synthetic(
         &geometry,
         cfg.case.n_atoms,
@@ -460,14 +463,7 @@ fn run_case(cfg: &Args) -> Result<(), String> {
     );
 
     let result = if cfg.n_ranks == 1 {
-        run_rank(
-            &SerialComm,
-            cfg,
-            &geometry,
-            &potential,
-            &projectors,
-        )
-        .map(|(timing, _)| timing)
+        run_rank(&SerialComm, cfg, &geometry, &potential, &projectors)
     } else {
         let comms = SimulatedHpsiComm::group(cfg.n_ranks).map_err(|err| err.to_string())?;
         let results: Vec<Result<HpsiTiming, String>> = std::thread::scope(|scope| {
@@ -477,10 +473,7 @@ fn run_case(cfg: &Args) -> Result<(), String> {
                     let geometry = geometry.clone();
                     let potential = potential.clone();
                     let projectors = projectors.clone();
-                    scope.spawn(move || {
-                        run_rank(comm, cfg, &geometry, &potential, &projectors)
-                            .map(|(timing, _)| timing)
-                    })
+                    scope.spawn(move || run_rank(comm, cfg, &geometry, &potential, &projectors))
                 })
                 .collect();
             handles
@@ -492,7 +485,10 @@ fn run_case(cfg: &Args) -> Result<(), String> {
                 })
                 .collect()
         });
-        results.into_iter().next().unwrap_or_else(|| Err("no ranks".into()))
+        results
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err("no ranks".into()))
     };
     let timing = result?;
     println!(
@@ -528,4 +524,3 @@ fn main() -> ExitCode {
         }
     }
 }
-

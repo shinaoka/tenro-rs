@@ -35,13 +35,20 @@ fn spd(n: usize, seed: u64) -> Vec<Complex64> {
             for k in 0..n {
                 sum += a[row + n * k] * a[col + n * k].conj();
             }
-            s[row + n * col] = sum / (n as f64) + Complex64::new(if row == col { 2.0 } else { 0.0 }, 0.0);
+            s[row + n * col] =
+                sum / (n as f64) + Complex64::new(if row == col { 2.0 } else { 0.0 }, 0.0);
         }
     }
     s
 }
 
-fn matmul(a: &[Complex64], b: &[Complex64], rows: usize, mid: usize, cols: usize) -> Vec<Complex64> {
+fn matmul(
+    a: &[Complex64],
+    b: &[Complex64],
+    rows: usize,
+    mid: usize,
+    cols: usize,
+) -> Vec<Complex64> {
     let mut out = vec![Complex64::new(0.0, 0.0); rows * cols];
     for col in 0..cols {
         for row in 0..rows {
@@ -69,7 +76,12 @@ fn max_abs(a: &[Complex64]) -> f64 {
     a.iter().map(|z| z.norm()).fold(0.0, f64::max)
 }
 
-fn solve_complex(mut a: Vec<Complex64>, mut b: Vec<Complex64>, n: usize, nrhs: usize) -> Vec<Complex64> {
+fn solve_complex(
+    mut a: Vec<Complex64>,
+    mut b: Vec<Complex64>,
+    n: usize,
+    nrhs: usize,
+) -> Vec<Complex64> {
     // Gaussian elimination with partial pivoting; test reference only.
     for col in 0..n {
         let mut pivot = col;
@@ -121,6 +133,7 @@ fn solve_complex(mut a: Vec<Complex64>, mut b: Vec<Complex64>, n: usize, nrhs: u
     b
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_step(
     plan: &mut SubspacePlan,
     n_g: usize,
@@ -177,8 +190,20 @@ fn check_step(
             basis[row + n_g * col] = x[row + n_g * col];
         }
     }
-    let gram_b = matmul(&adjoint(&basis, n_g, span_cols), &basis, span_cols, n_g, span_cols);
-    let rhs = matmul(&adjoint(&basis, n_g, span_cols), x_out, span_cols, n_g, kept);
+    let gram_b = matmul(
+        &adjoint(&basis, n_g, span_cols),
+        &basis,
+        span_cols,
+        n_g,
+        span_cols,
+    );
+    let rhs = matmul(
+        &adjoint(&basis, n_g, span_cols),
+        x_out,
+        span_cols,
+        n_g,
+        kept,
+    );
     let coeff = solve_complex(gram_b, rhs, span_cols, kept);
     let reconstructed = matmul(&basis, &coeff, n_g, span_cols, kept);
     let scale = max_abs(x_out).max(1.0);
@@ -189,7 +214,10 @@ fn check_step(
             .map(|(a, b)| *a - *b)
             .collect::<Vec<_>>(),
     ) / scale;
-    assert!(span_err < 1e-10, "rotated block left the subspace: {span_err:.3e}");
+    assert!(
+        span_err < 1e-10,
+        "rotated block left the subspace: {span_err:.3e}"
+    );
 }
 
 #[test]
@@ -222,20 +250,18 @@ fn subspace_step_drops_lost_rank_columns() {
     // Columns 0, 1, 2, and column 3 = column 0 + column 1 (linearly dependent).
     let mut x = vec![Complex64::new(0.0, 0.0); n_g * m];
     for row in 0..n_g {
-        x[row + n_g * 0] = base[row + n_g * 0];
-        x[row + n_g * 1] = base[row + n_g * 1];
-        x[row + n_g * 2] = base[row + n_g * 2];
-        x[row + n_g * 3] = base[row + n_g * 0] + base[row + n_g * 1];
+        x[row] = base[row];
+        x[row + n_g] = base[row + n_g];
+        x[row + 2 * n_g] = base[row + 2 * n_g];
+        x[row + 3 * n_g] = base[row] + base[row + n_g];
     }
     let mut plan = SubspacePlan::new(n_g, max_cols, SubspaceConfig::default()).unwrap();
     check_step(&mut plan, n_g, &x, &h, &s, m, 3, 3);
 
     // Two identical columns: rank 1.
     let mut x_dup = vec![Complex64::new(0.0, 0.0); n_g * 2];
-    for row in 0..n_g {
-        x_dup[row] = base[row];
-        x_dup[row + n_g] = base[row];
-    }
+    x_dup[..n_g].copy_from_slice(&base[..n_g]);
+    x_dup[n_g..2 * n_g].copy_from_slice(&base[..n_g]);
     check_step(&mut plan, n_g, &x_dup, &h, &s, 2, 1, 1);
 
     // Zero block: all rank lost.

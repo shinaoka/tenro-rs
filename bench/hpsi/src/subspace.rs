@@ -12,7 +12,7 @@ use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::{Eigh, EighOptions, LinalgOps};
 use tenferro_tensor::{
-    Dest, DotGeneralAccumulation, DotGeneralConfig, DType, TensorDot, TensorRead, TensorView,
+    DType, Dest, DotGeneralAccumulation, DotGeneralConfig, TensorDot, TensorRead, TensorView,
     TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
 };
 
@@ -64,7 +64,10 @@ impl SubspacePlan {
     /// Allocate the plan for `n_g` plane waves and at most `max_cols` vectors.
     pub fn new(n_g: usize, max_cols: usize, config: SubspaceConfig) -> Result<Self, HpsiError> {
         if n_g == 0 {
-            return Err(HpsiError::InvalidWavefunctionLength { expected: 1, actual: 0 });
+            return Err(HpsiError::InvalidWavefunctionLength {
+                expected: 1,
+                actual: 0,
+            });
         }
         if max_cols == 0 {
             return Err(HpsiError::SubspaceInvalidColumns {
@@ -201,14 +204,13 @@ impl SubspacePlan {
             engine,
             Eigh {
                 values: Dest::overwrite(write_f64(&[m], &[1], &mut s_vals[..m])?),
-                vectors: Dest::overwrite(write_c64(
-                    &[m, m],
-                    &[1, m as isize],
-                    &mut s_vecs[..mm],
-                )?),
+                vectors: Dest::overwrite(write_c64(&[m, m], &[1, m as isize], &mut s_vecs[..mm])?),
             },
         )?;
-        let max_eig = s_vals[..m].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let max_eig = s_vals[..m]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
         if !max_eig.is_finite() {
             return Err(HpsiError::SubspaceNonFiniteEigenvalue);
         }
@@ -246,11 +248,7 @@ impl SubspacePlan {
             c_read.clone(),
             &left_cfg,
             false,
-            write_c64(
-                &[m, n_kept],
-                &[1, m as isize],
-                &mut tmp[..m * n_kept],
-            )?,
+            write_c64(&[m, n_kept], &[1, m as isize], &mut tmp[..m * n_kept])?,
         )?;
         let tmp_read = read_c64(&[m, n_kept], &[1, m as isize], &tmp[..m * n_kept])?;
         dot_into(
@@ -296,11 +294,7 @@ impl SubspacePlan {
             h_vecs_read,
             &left_cfg,
             false,
-            write_c64(
-                &[m, n_kept],
-                &[1, m as isize],
-                &mut z_mat[..m * n_kept],
-            )?,
+            write_c64(&[m, n_kept], &[1, m as isize], &mut z_mat[..m * n_kept])?,
         )?;
         let z_read = read_c64(&[m, n_kept], &[1, m as isize], &z_mat[..m * n_kept])?;
         dot_into(

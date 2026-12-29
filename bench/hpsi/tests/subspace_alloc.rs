@@ -53,11 +53,8 @@ fn sample_matrix(n: usize, seed: u64) -> Vec<Complex64> {
     let mut data = vec![Complex64::new(0.0, 0.0); n * n];
     for col in 0..n {
         for row in 0..n {
-            data[row + n * col] = tenro_bench_fft::synthetic_coeff(
-                [row as i32, col as i32, 0],
-                0,
-                seed,
-            );
+            data[row + n * col] =
+                tenro_bench_fft::synthetic_coeff([row as i32, col as i32, 0], 0, seed);
         }
     }
     data
@@ -83,14 +80,20 @@ fn spd(n: usize, seed: u64) -> Vec<Complex64> {
             for k in 0..n {
                 sum += a[row + n * k] * a[col + n * k].conj();
             }
-            s[row + n * col] = sum / (n as f64)
-                + Complex64::new(if row == col { 2.0 } else { 0.0 }, 0.0);
+            s[row + n * col] =
+                sum / (n as f64) + Complex64::new(if row == col { 2.0 } else { 0.0 }, 0.0);
         }
     }
     s
 }
 
-fn matmul(a: &[Complex64], b: &[Complex64], rows: usize, mid: usize, cols: usize) -> Vec<Complex64> {
+fn matmul(
+    a: &[Complex64],
+    b: &[Complex64],
+    rows: usize,
+    mid: usize,
+    cols: usize,
+) -> Vec<Complex64> {
     let mut out = vec![Complex64::new(0.0, 0.0); rows * cols];
     for col in 0..cols {
         for row in 0..rows {

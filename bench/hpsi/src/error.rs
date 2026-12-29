@@ -131,6 +131,15 @@ pub enum HpsiError {
     #[error("subspace overlap Gram has a non-finite eigenvalue")]
     SubspaceNonFiniteEigenvalue,
 
+    /// Rank index outside `0..nranks`.
+    #[error("rank {rank} outside 0..{nranks}")]
+    InvalidRankConfig {
+        /// Supplied rank.
+        rank: usize,
+        /// Communicator size.
+        nranks: usize,
+    },
+
     /// The timed prototype currently supports scalar spinors only.
     #[error("timed H/S plan supports scalar spinor blocks, got spinor length {0}")]
     UnsupportedTimedSpinor(usize),

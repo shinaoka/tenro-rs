@@ -19,11 +19,7 @@ fn max_abs_diff(actual: &[Complex64], expected: &[Complex64]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-fn local_block(
-    global: &[Complex64],
-    layout: &GDistributedLayout,
-    n_cols: usize,
-) -> WaveBlockG {
+fn local_block(global: &[Complex64], layout: &GDistributedLayout, n_cols: usize) -> WaveBlockG {
     let n_g_stored = layout.n_g_global();
     let n_g_local = layout.n_g_local();
     let mut data = vec![Complex64::new(0.0, 0.0); n_g_local * n_cols];
@@ -174,7 +170,14 @@ fn check_case(
     let (h_ref, s_ref) = dense_apply_f64(&geometry, &potential, &projectors, &psi).unwrap();
     for &variant in variants {
         for &nranks in ranks {
-            let (h, s) = run_ranks(&geometry, &potential, &projectors, variant, nranks, &psi_global);
+            let (h, s) = run_ranks(
+                &geometry,
+                &potential,
+                &projectors,
+                variant,
+                nranks,
+                &psi_global,
+            );
             let h_err = max_abs_diff(&h, &h_ref);
             let s_err = max_abs_diff(&s, &s_ref);
             assert!(
@@ -197,15 +200,8 @@ fn check_case(
 
 #[test]
 fn timed_full_sphere_matches_dense_for_both_variants_and_simulated_ranks() {
-    let geometry = Geometry::new(
-        [8, 8, 8],
-        1.7,
-        SphereMode::Full,
-        1,
-        3,
-        [0.13, -0.21, 0.07],
-    )
-    .unwrap();
+    let geometry =
+        Geometry::new([8, 8, 8], 1.7, SphereMode::Full, 1, 3, [0.13, -0.21, 0.07]).unwrap();
     check_case(
         geometry,
         3,
@@ -219,15 +215,8 @@ fn timed_full_sphere_matches_dense_for_both_variants_and_simulated_ranks() {
 
 #[test]
 fn timed_real_gamma_matches_dense_for_both_variants_and_simulated_ranks() {
-    let geometry = Geometry::new(
-        [8, 8, 8],
-        1.7,
-        SphereMode::RealGamma,
-        1,
-        4,
-        [0.0, 0.0, 0.0],
-    )
-    .unwrap();
+    let geometry =
+        Geometry::new([8, 8, 8], 1.7, SphereMode::RealGamma, 1, 4, [0.0, 0.0, 0.0]).unwrap();
     check_case(
         geometry,
         2,
