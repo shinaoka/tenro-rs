@@ -99,6 +99,9 @@ class InputGenerationTest(unittest.TestCase):
         self.assertEqual(sum(len(v) for v in sirius["unit_cell"]["atoms"].values()), 5)
         self.assertIn("  nat = 5", qe)
         self.assertIn("  ntyp = 3", qe)
+        # Cubic SrVO3 is ~3.84 A, not the 7.26 bohr value mistakenly used as A.
+        self.assertAlmostEqual(sirius["unit_cell"]["lattice_vectors_scale"], 3.84 / RUNNER.BOHR_TO_ANGSTROM)
+        self.assertIn("3.8400000000 0.0 0.0", qe)
 
         sirius, qe = RUNNER.generate_inputs(by_id["t0.2-isolated-si-paw"], self.datasets, self.cache)
         self.assertEqual(sirius["unit_cell"]["lattice_vectors_scale"], 12.0 / RUNNER.BOHR_TO_ANGSTROM)

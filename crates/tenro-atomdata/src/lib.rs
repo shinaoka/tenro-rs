@@ -6,6 +6,7 @@ pub mod gaunt;
 pub mod harmonics;
 pub mod lebedev;
 pub mod radial_grid;
+pub mod reference;
 pub mod rotation;
 pub mod species;
 pub mod spline;
@@ -25,6 +26,9 @@ pub use harmonics::{
 };
 pub use lebedev::{DEFAULT_LEBEDEV_POINTS, LebedevError, LebedevRule, SUPPORTED_LEBEDEV_ORDERS};
 pub use radial_grid::{RadialGrid, RadialGridError};
+pub use reference::{
+    Array, Complex64, FORMAT_VERSION, Record, ReferenceError, ReferenceFile, parse,
+};
 pub use rotation::{RotationError, rotation_matrices, rotation_matrix};
 pub use species::{
     AtomicGuess, Augmentation, Channel, Convention, CoreDensity, DatasetKind, DeltaIjl,
