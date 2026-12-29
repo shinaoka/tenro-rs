@@ -320,7 +320,7 @@ impl SubspacePlan {
             }
             max_row_sum = max_row_sum.max(sum);
         }
-        let sentinel = max_row_sum + 1.0;
+        let sentinel = 2.0 * max_row_sum + 1.0;
         for col in n_kept..m {
             for row in 0..m {
                 h_orth[row + m * col] = Complex64::new(0.0, 0.0);
