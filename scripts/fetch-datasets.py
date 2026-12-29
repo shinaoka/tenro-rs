@@ -8,7 +8,10 @@ The cache is chosen in this order:
 
 A cached file is accepted only when its SHA-256 matches the manifest. A
 downloaded file is written to a temporary name, verified, and then renamed
-into place. A hash mismatch is an error.
+into place. Each entry's URLs are tried in order (`url`, then `fallback_urls`):
+a network failure or timeout moves to the next URL after the retry/back-off
+attempts, while a SHA-256 mismatch is always an error. The URL that served each
+fetched file is printed and recorded in `<cache>/sources.json`.
 
 Usage:
   python3 scripts/fetch-datasets.py --check
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -33,6 +37,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST = REPO_ROOT / "datasets" / "manifest.toml"
 DEFAULT_CALCULATIONS = REPO_ROOT / "datasets" / "calculations.toml"
+SOURCES_FILE = "sources.json"
 
 FIRST_SET = ("Si", "O", "Al", "Fe", "Ti")
 STAGE4_ELEMENTS = ("Cu", "Sr", "V")
@@ -176,10 +181,30 @@ def validate(
                     errors.append(f"{label}: file:// URLs are only allowed with --allow-file-urls")
             elif not url.startswith(("http://", "https://")):
                 errors.append(f"{label}: url must use http or https")
+        fallback_urls = entry.get("fallback_urls")
+        if fallback_urls is not None:
+            if not isinstance(fallback_urls, list):
+                errors.append(f"{label}: fallback_urls must be a list of URLs")
+            elif not fallback_urls:
+                errors.append(f"{label}: fallback_urls must not be empty")
+            else:
+                for fallback_index, fallback_url in enumerate(fallback_urls):
+                    fallback_label = f"{label}: fallback_urls[{fallback_index}]"
+                    if not isinstance(fallback_url, str) or not fallback_url.strip():
+                        errors.append(f"{fallback_label}: must be a non-empty string")
+                    elif fallback_url.startswith("file://"):
+                        if not allow_file_urls:
+                            errors.append(
+                                f"{fallback_label}: file:// URLs are only allowed with --allow-file-urls"
+                            )
+                    elif not fallback_url.startswith(("http://", "https://")):
+                        errors.append(f"{fallback_label}: must use http or https")
         filename = entry.get("filename")
         if isinstance(filename, str):
             if not filename.strip() or Path(filename).name != filename or filename in (".", ".."):
                 errors.append(f"{label}: filename must be a plain file name")
+            elif filename == SOURCES_FILE:
+                errors.append(f"{label}: filename {filename} is reserved for the cache state file")
             elif filename in seen_filenames:
                 errors.append(f"{label}: duplicate filename {filename}")
             else:
@@ -300,7 +325,7 @@ def validate(
 
         required = dict(REQUIRED_CALCULATIONS)
         for dataset_id, entry in datasets.items():
-            if entry.get("functional") == "PBE":
+            if entry.get("functional") == "PBE" and entry.get("role") != "reader-test":
                 required[f"t0.2-{dataset_id}"] = ("PBE", (dataset_id,))
         for element in FIRST_SET + STAGE4_ELEMENTS:
             required[f"t0.2-isolated-{element.lower()}-paw"] = (
@@ -342,7 +367,11 @@ DOWNLOAD_TIMEOUT = 60
 RETRY_DELAYS = (5, 15)
 
 
-def fetch_one(entry: dict, cache: Path) -> str:
+def entry_urls(entry: dict) -> list[str]:
+    return [entry["url"], *entry.get("fallback_urls", [])]
+
+
+def fetch_one(entry: dict, cache: Path) -> tuple[str, str | None]:
     destination = cache / entry["filename"]
     expected = entry["sha256"]
     if destination.is_file():
@@ -351,7 +380,7 @@ def fetch_one(entry: dict, cache: Path) -> str:
             raise DatasetError(
                 f"{entry['id']}: cached {destination} has sha256 {actual}, expected {expected}"
             )
-        return "cached"
+        return "cached", None
 
     cache.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(
@@ -360,32 +389,70 @@ def fetch_one(entry: dict, cache: Path) -> str:
     os.close(fd)
     temporary = Path(temporary_name)
     try:
-        request = urllib.request.Request(
-            entry["url"], headers={"User-Agent": "tenro-rs dataset fetcher"}
-        )
-        for attempt in range(DOWNLOAD_ATTEMPTS):
-            try:
-                with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:
-                    with temporary.open("wb") as output:
-                        shutil.copyfileobj(response, output)
-                break
-            except (urllib.error.URLError, TimeoutError) as error:
-                if attempt == DOWNLOAD_ATTEMPTS - 1:
-                    raise DatasetError(
-                        f"{entry['id']}: download failed for {entry['url']}: {error}"
-                    ) from error
-                time.sleep(RETRY_DELAYS[attempt])
-        actual = sha256_file(temporary)
-        if actual != expected:
-            raise DatasetError(
-                f"{entry['id']}: sha256 mismatch for {entry['url']}: "
-                f"got {actual}, expected {expected}"
+        failures: list[str] = []
+        for url in entry_urls(entry):
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "tenro-rs dataset fetcher"}
             )
-        os.replace(temporary, destination)
+            for attempt in range(DOWNLOAD_ATTEMPTS):
+                try:
+                    with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:
+                        with temporary.open("wb") as output:
+                            shutil.copyfileobj(response, output)
+                    break
+                except (urllib.error.URLError, TimeoutError, OSError) as error:
+                    if attempt == DOWNLOAD_ATTEMPTS - 1:
+                        failures.append(f"{url}: {error}")
+                    else:
+                        time.sleep(RETRY_DELAYS[attempt])
+            else:
+                continue
+            actual = sha256_file(temporary)
+            if actual != expected:
+                raise DatasetError(
+                    f"{entry['id']}: sha256 mismatch for {url}: "
+                    f"got {actual}, expected {expected}"
+                )
+            os.replace(temporary, destination)
+            return "fetched", url
+        if len(failures) == 1:
+            raise DatasetError(f"{entry['id']}: download failed for {failures[0]}")
+        raise DatasetError(
+            f"{entry['id']}: download failed for all {len(failures)} URLs: "
+            + "; ".join(failures)
+        )
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
-    return "fetched"
+
+
+def load_sources(path: Path) -> dict[str, dict]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise DatasetError(f"{path}: {error}") from error
+    if not isinstance(data, dict):
+        raise DatasetError(f"{path}: sources state must be a JSON object")
+    return data
+
+
+def save_sources(path: Path, sources: dict[str, dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    os.close(fd)
+    temporary = Path(temporary_name)
+    try:
+        temporary.write_text(
+            json.dumps(sources, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, path)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -434,14 +501,25 @@ def main(argv: list[str] | None = None) -> int:
             raise DatasetError(
                 f"cache directory {cache} resolves inside the repository {REPO_ROOT}"
             )
+        sources_path = cache / SOURCES_FILE
+        sources = load_sources(sources_path)
         fetched = 0
         cached = 0
         for dataset_id in selected:
-            result = fetch_one(datasets[dataset_id], cache)
+            entry = datasets[dataset_id]
+            result, url = fetch_one(entry, cache)
             if result == "fetched":
                 fetched += 1
+                sources[dataset_id] = {"filename": entry["filename"], "url": url}
+                save_sources(sources_path, sources)
+                print(f"fetch-datasets: {dataset_id}: fetched from {url}")
             else:
                 cached += 1
+                previous = sources.get(dataset_id)
+                if isinstance(previous, dict) and isinstance(previous.get("url"), str):
+                    print(f"fetch-datasets: {dataset_id}: cached (source {previous['url']})")
+                else:
+                    print(f"fetch-datasets: {dataset_id}: cached")
         print(
             f"fetch-datasets: ok: {len(selected)} datasets "
             f"({fetched} fetched, {cached} cached) in {cache}"

@@ -32,6 +32,19 @@ Only the total is compared with finite differences of reconverged free energies:
 
 Each stored number records program, version or commit, input, dataset name and hash, and the command. Regeneration is a script in the repository.
 
+The scripts of step 0.5 are `scripts/build-sirius.py` (SIRIUS at commit `035af6f`, built out of tree with a build manifest),
+`scripts/install-qe.py` (the released conda-forge `qe` binary package; QE source is never downloaded or read) and
+`scripts/run-reference-sweep.py` (generates the inputs of every calculation in `datasets/calculations.toml` for both programs and
+starts each combination once with a time limit, writing the table of started/failed rows). The work directory, dataset cache,
+build trees and install prefixes are outside the repository.
+
+The scripts of step 0.6 are `scripts/reference/sirius_reference.cpp` (the SIRIUS component driver),
+`scripts/build-sirius-driver.py` (builds it out of tree against the SIRIUS install), `scripts/run-sirius-reference.py`
+(regenerates the stage-2 gate records and their per-quantity manifest outside the repository) and
+`tenro_atomdata::reference` (the reader for the `tenro-reference` v1 text format). The format and record
+conventions are in `docs/reference-format.md`; the repository manifest and stored path are in `reference/README.md`
+and `reference/stage2-gate-manifest.tsv`.
+
 ## Tolerances against QE at equal settings
 
 | Quantity | Target |
@@ -62,7 +75,9 @@ message when it is absent; in CI its absence is a failure. First set: Si, O, Al,
 norm-conserving files for the same elements, at least one of them without partial waves. For stage 4 also Cu, Sr and V.
 
 The manifest is `datasets/manifest.toml` (element, kind, functional, role, relativistic flag, core-correction flag, augmentation
-flags, URL, SHA-256, licence as stated by the source and source name). The table mapping calculations of T0.2 and the stages to
+flags, primary URL and optional `fallback_urls` list, SHA-256, licence as stated by the source and source name). URLs are tried
+in order on a network failure; the URL that served each file is printed and recorded in `<cache>/sources.json`, and the
+SHA-256 remains the gate for every file. The table mapping calculations of T0.2 and the stages to
 manifest entries is `datasets/calculations.toml`; each calculation names one functional shared by all of its datasets, and an LDA
 norm-conserving Si file without core correction is included for part 2a. `python3 scripts/fetch-datasets.py --check` validates both
 files, reports missing table entries and checks that the required calculations and T0.2 combinations are present.
@@ -70,7 +85,7 @@ files, reports missing table entries and checks that the required calculations a
 (default `$XDG_CACHE_HOME/tenro/datasets`, else `$HOME/.cache/tenro/datasets`), verifies each hash and treats a mismatch as an error.
 Tests locate a cached file with `tenro_atomdata::dataset::test_file`: outside CI it prints a skip message and returns `None` when the
 file is absent, while under CI (pull requests and nightly) the same absence is an error. Pull-request CI fetches only the datasets the
-tests and doctests use (`--only si-nc-lda,si-paw-pbe`), while nightly fetches all manifest files.
+tests and doctests use (the first-set files, `si-nc-lda` and the reader-test files `o-us-van-ak`, `fe-us-van-ak`, `pt-us-rel-pbe`), while nightly fetches all manifest files.
 
 ## Physical checks
 

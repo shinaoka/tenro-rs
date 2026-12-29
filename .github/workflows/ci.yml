@@ -25,6 +25,7 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
       - run: cargo fmt --manifest-path bench/fft/Cargo.toml --all --check
+      - run: cargo fmt --manifest-path bench/hpsi/Cargo.toml --all --check
 
   clippy:
     runs-on: ubuntu-latest
@@ -36,6 +37,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --profile ci --locked -- -D warnings
       - run: cargo clippy --manifest-path bench/fft/Cargo.toml --all-targets --profile ci --locked -- -D warnings
       - run: cargo clippy --manifest-path bench/fft/Cargo.toml --features fftw --all-targets --profile ci --locked -- -D warnings
+      - run: cargo clippy --manifest-path bench/hpsi/Cargo.toml --all-targets --profile ci --locked -- -D warnings
 
   test:
     name: test (${{ matrix.crate }})
@@ -58,7 +60,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch test datasets
         if: matrix.crate == 'tenro-atomdata'
-        run: python3 scripts/fetch-datasets.py --only si-nc-lda,si-paw-pbe
+        run: python3 scripts/fetch-datasets.py --only si-nc-lda,si-paw-pbe,si-us-pbe,si-nc-pbe,o-paw-pbe,o-us-pbe,o-nc-pbe,al-paw-pbe,al-us-pbe,al-nc-pbe,fe-paw-pbe,fe-us-pbe,fe-nc-pbe,ti-paw-pbe,ti-us-pbe,ti-nc-pbe,o-us-van-ak,fe-us-van-ak,pt-us-rel-pbe
       - run: cargo test -p ${{ matrix.crate }} --profile ci --locked
 
   bench-fft:
@@ -71,6 +73,13 @@ jobs:
       - run: cargo test --manifest-path bench/fft/Cargo.toml --profile ci --locked
       - run: cargo test --manifest-path bench/fft/Cargo.toml --features fftw --test fftw_variant_a --profile ci --locked
 
+  bench-hpsi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path bench/hpsi/Cargo.toml --profile ci --locked
+
   doc:
     runs-on: ubuntu-latest
     env:
@@ -80,6 +89,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo doc --workspace --no-deps --profile ci --locked
       - run: cargo doc --manifest-path bench/fft/Cargo.toml --no-deps --profile ci --locked
+      - run: cargo doc --manifest-path bench/hpsi/Cargo.toml --no-deps --profile ci --locked
 
   msrv:
     runs-on: ubuntu-latest
@@ -88,10 +98,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
-      - run: python3 scripts/fetch-datasets.py --only si-nc-lda,si-paw-pbe
+      - run: python3 scripts/fetch-datasets.py --only si-nc-lda,si-paw-pbe,si-us-pbe,si-nc-pbe,o-paw-pbe,o-us-pbe,o-nc-pbe,al-paw-pbe,al-us-pbe,al-nc-pbe,fe-paw-pbe,fe-us-pbe,fe-nc-pbe,ti-paw-pbe,ti-us-pbe,ti-nc-pbe,o-us-van-ak,fe-us-van-ak,pt-us-rel-pbe
       - run: cargo test --workspace --all-targets --profile ci --locked
       - run: cargo test --workspace --doc --profile ci --locked
       - run: cargo test --manifest-path bench/fft/Cargo.toml --all-targets --profile ci --locked
+      - run: cargo test --manifest-path bench/hpsi/Cargo.toml --all-targets --profile ci --locked
 
   deps:
     runs-on: ubuntu-latest
@@ -109,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: python3 scripts/fetch-datasets.py --only si-nc-lda,si-paw-pbe
+      - run: python3 scripts/fetch-datasets.py --only si-nc-lda,si-paw-pbe,si-us-pbe,si-nc-pbe,o-paw-pbe,o-us-pbe,o-nc-pbe,al-paw-pbe,al-us-pbe,al-nc-pbe,fe-paw-pbe,fe-us-pbe,fe-nc-pbe,ti-paw-pbe,ti-us-pbe,ti-nc-pbe,o-us-van-ak,fe-us-van-ak,pt-us-rel-pbe
       - run: cargo test --workspace --all-targets --no-default-features --profile ci --locked
 
   mpi:

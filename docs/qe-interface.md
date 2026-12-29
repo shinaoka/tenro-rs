@@ -25,8 +25,8 @@ documentation (`INPUT_PW`), not from its source.
 
 - A machine-readable result file (JSON): energies by term, forces, stress, eigenvalues, convergence, timings, dataset hashes, version, final cell and positions. A relaxation also writes them as input cards.
 - A short text log for people. It does not imitate the text of `pw.x`.
-- Settings of a Wannier run are read from a subset of the `.win` format, taken from the Wannier90 user guide: number of functions and bands, projections, energy windows, projectability limits, SCDM choice, k mesh, band path. One file per spin.
-- `.nnkp` read; `.mmn`, `.amn`, `.eig` read and written; `hr.dat` and interpolated bands written.
+- Wannier90 interface (decision 18): like `pw2wannier90.x`, `tenro-rs` reads `seedname.nnkp` and writes `seedname.mmn`, `seedname.amn` and `seedname.eig` (one set per spin in magnetic runs); an unmodified `wannier90.x` reads `.win` and those files and produces `hr.dat` and Wannier functions externally.
+- `.nnkp` read; `.mmn`, `.amn`, `.eig` and `hr.dat` read and written in `tenro-wannier` (the primary path writes `.mmn`/`.amn`/`.eig` and reads `wannier90.x`'s `hr.dat` for band comparison; the existing Rust solver remains a tested, independent option).
 - A restart file of our own (HDF5).
 - Open: the QE save directory (XML and HDF5), which would connect EPW and other post-processing programs.
 

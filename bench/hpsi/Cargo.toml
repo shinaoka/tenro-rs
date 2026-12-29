@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "tenro-bench-hpsi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shinaoka/tenro-rs"
+publish = false
+description = "Prototype of the block application of H and S with synthetic projectors (T0.4, step 0.11)."
+
+[lib]
+name = "tenro_bench_hpsi"
+path = "src/lib.rs"
+
+[dependencies]
+num-complex = "0.4"
+num-traits = "0.2"
+tenferro-cpu = { version = "0.19.0", default-features = false, features = ["dtype-c64", "dtype-c32"] }
+tenferro-fft = { version = "0.19.0", default-features = false, features = ["dtype-c64", "dtype-c32"] }
+tenferro-tensor = "0.19.0"
+tenro-bench-fft = { path = "../fft" }
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[profile.bench]
+debug = 0
+
+[profile.ci]
+inherits = "test"
+debug = 0
+incremental = false
+strip = "symbols"
