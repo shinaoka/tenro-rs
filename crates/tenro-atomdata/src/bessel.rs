@@ -144,7 +144,8 @@ pub enum BesselError {
         /// Supplied wave number.
         q: f64,
     },
-    /// The requested `q` mesh spacing is not finite and positive.
+    /// The requested `q` mesh spacing is not finite and positive, or is so
+    /// small that the mesh would exceed the maximum knot count.
     InvalidSpacing {
         /// Supplied spacing.
         spacing: f64,
@@ -172,7 +173,7 @@ impl fmt::Display for BesselError {
             Self::InvalidSpacing { spacing } => {
                 write!(
                     f,
-                    "transform table spacing = {spacing} must be finite and positive"
+                    "transform table spacing = {spacing} must be finite, positive and large enough to keep at most {MAX_Q_INTERVALS} intervals"
                 )
             }
             Self::Quadrature => f.write_str("failed to build the internal Gauss-Legendre rule"),
@@ -197,6 +198,9 @@ impl From<SplineError> for BesselError {
 
 const SMALL_PHASE: f64 = 0.25;
 const MAX_SEGMENT_PHASE: f64 = 2.0;
+
+/// Maximum number of `q` intervals in a tabulated Bessel transform.
+const MAX_Q_INTERVALS: usize = 1 << 20;
 
 /// A radial function represented at Gauss-Legendre nodes for Bessel transforms.
 #[derive(Clone, Debug)]
@@ -306,7 +310,7 @@ impl RadialQuadrature {
 
 fn q_intervals(q_max: f64, spacing: f64) -> Result<usize, BesselError> {
     let intervals = (q_max / spacing).ceil();
-    if !intervals.is_finite() || intervals > (usize::MAX - 1) as f64 {
+    if !intervals.is_finite() || intervals > MAX_Q_INTERVALS as f64 {
         return Err(BesselError::InvalidSpacing { spacing });
     }
     Ok((intervals as usize).max(3))
@@ -356,7 +360,8 @@ impl BesselTransformTable {
     ///
     /// Returns [`BesselError::InvalidQRange`] or
     /// [`BesselError::InvalidSpacing`] for non-positive or non-finite mesh
-    /// parameters, [`BesselError::Spline`] if the radial values cannot be
+    /// parameters or a spacing too small to keep the number of `q` intervals
+    /// at most `2^20`, [`BesselError::Spline`] if the radial values cannot be
     /// interpolated, and [`BesselError::Quadrature`] if the internal quadrature
     /// rule fails.
     pub fn new(
