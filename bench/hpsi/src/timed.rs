@@ -7,8 +7,9 @@
 //! amplitudes over G-sharing ranks inside the timed kernel. Timings are split
 //! into FFT, projection, back-projection and rest. It is double precision only:
 //! single precision is covered by the step 0.11 `HpsiPlan`. `TimedConfig::n_threads`
-//! sizes a per-rank tenferro pool used by both the FFT variant and the projector
-//! contractions; the small elementwise loops stay serial.
+//! sizes the per-rank FFT variant and the threaded back-projection contractions;
+//! the projector amplitudes `B† ψ`, the small per-atom `D P` / `q P` blocks, the
+//! rank sum and the elementwise loops stay on a serial engine.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -262,6 +263,7 @@ pub struct TimedHpsiPlan {
     x_h: Vec<Complex64>,
     x_s: Vec<Complex64>,
     engine: CpuEngine,
+    serial_engine: CpuEngine,
 }
 
 impl TimedHpsiPlan {
@@ -359,6 +361,9 @@ impl TimedHpsiPlan {
         }
         let scratch_len = max_proj * n_cols;
         let vpsi = WaveBlockG::zeros(&layout);
+        // Only the back-projection GEMMs use the threaded pool; keeping the
+        // many small projection contractions serial avoids pool dispatch
+        // overhead and per-call team allocations.
         let engine = if config.n_threads <= 1 {
             CpuEngine::serial()
         } else {
@@ -383,6 +388,7 @@ impl TimedHpsiPlan {
             x_h: vec![Complex64::new(0.0, 0.0); scratch_len],
             x_s: vec![Complex64::new(0.0, 0.0); scratch_len],
             engine,
+            serial_engine: CpuEngine::serial(),
         })
     }
 
@@ -494,7 +500,7 @@ impl TimedHpsiPlan {
                 &b[..n_g * n_proj_chunk],
             )?;
             dot_into(
-                &mut self.engine,
+                &mut self.serial_engine,
                 b_read.clone(),
                 psi_read.clone(),
                 &contract_cfg,
@@ -549,7 +555,7 @@ impl TimedHpsiPlan {
                     &self.p_buf[start..p_len],
                 )?;
                 dot_into(
-                    &mut self.engine,
+                    &mut self.serial_engine,
                     d_read,
                     p_read,
                     &atom_cfg,
@@ -576,7 +582,7 @@ impl TimedHpsiPlan {
                         &self.p_buf[start..p_len],
                     )?;
                     dot_into(
-                        &mut self.engine,
+                        &mut self.serial_engine,
                         q_read,
                         p_read,
                         &atom_cfg,

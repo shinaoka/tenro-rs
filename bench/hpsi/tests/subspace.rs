@@ -274,3 +274,98 @@ fn subspace_step_drops_lost_rank_columns() {
         .unwrap_err();
     assert!(matches!(err, HpsiError::SubspaceLostRank { n_cols: 2 }));
 }
+
+#[test]
+fn subspace_step_rejects_negative_overlap_eigenvalue() {
+    let n_g = 4;
+    let max_cols = 4;
+    let h = hermitian(n_g, 707, 0.0);
+    let mut s = vec![Complex64::new(0.0, 0.0); n_g * n_g];
+    for i in 0..3 {
+        s[i + n_g * i] = Complex64::new(1.0, 0.0);
+    }
+    s[3 + n_g * 3] = Complex64::new(-1.0, 0.0);
+    let mut x = vec![Complex64::new(0.0, 0.0); n_g * n_g];
+    for i in 0..n_g {
+        x[i + n_g * i] = Complex64::new(1.0, 0.0);
+    }
+    let hx = matmul(&h, &x, n_g, n_g, n_g);
+    let sx = matmul(&s, &x, n_g, n_g, n_g);
+    let mut out = vec![Complex64::new(0.0, 0.0); n_g * n_g];
+    let mut plan = SubspacePlan::new(n_g, max_cols, SubspaceConfig::default()).unwrap();
+    let err = plan.step(&x, &hx, &sx, &mut out, n_g).unwrap_err();
+    assert!(
+        matches!(err, HpsiError::SubspaceNegativeOverlap { .. }),
+        "expected negative-overlap error, got {err:?}"
+    );
+}
+
+#[test]
+fn subspace_step_near_rank_cutoff_keeps_column_with_eps_over_w_error() {
+    let n_g = 4;
+    let max_cols = 4;
+    let h = hermitian(n_g, 808, 0.0);
+    let s = vec![
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0, 0.0),
+    ];
+    let mut plan = SubspacePlan::new(n_g, max_cols, SubspaceConfig::default()).unwrap();
+
+    // Column 3 = e0 + delta e3: the overlap Gram has eigenvalues ~2, 1, 1 and
+    // delta^2 / 2, so the relative smallest eigenvalue is w ~ delta^2 / 4.
+    let delta = 2.0e-5;
+    let mut x = vec![Complex64::new(0.0, 0.0); n_g * n_g];
+    for i in 0..n_g {
+        x[i + n_g * i] = Complex64::new(1.0, 0.0);
+    }
+    x[n_g * 3] = Complex64::new(1.0, 0.0);
+    x[3 + n_g * 3] = Complex64::new(delta, 0.0);
+    let hx = matmul(&h, &x, n_g, n_g, n_g);
+    let sx = matmul(&s, &x, n_g, n_g, n_g);
+    let mut out = vec![Complex64::new(0.0, 0.0); n_g * n_g];
+    let step = plan.step(&x, &hx, &sx, &mut out, n_g).unwrap();
+    assert_eq!(step.n_kept, 4);
+    let gram = matmul(&adjoint(&out, n_g, 4), &out, 4, n_g, 4);
+    let mut orth_err = 0.0f64;
+    for col in 0..4 {
+        for row in 0..4 {
+            let want = if row == col { 1.0 } else { 0.0 };
+            orth_err = orth_err.max((gram[row + 4 * col] - Complex64::new(want, 0.0)).norm());
+        }
+    }
+    let w = delta * delta / 4.0;
+    let bound = 100.0 * f64::EPSILON / w;
+    assert!(
+        orth_err <= bound,
+        "near-cutoff orthonormality error {orth_err:.3e} exceeds O(eps/w) bound {bound:.3e} (w={w:.3e})"
+    );
+
+    // Just below the cutoff the nearly dependent column is dropped.
+    let delta = 1.0e-7;
+    let mut x_below = vec![Complex64::new(0.0, 0.0); n_g * n_g];
+    for i in 0..n_g {
+        x_below[i + n_g * i] = Complex64::new(1.0, 0.0);
+    }
+    x_below[n_g * 3] = Complex64::new(1.0, 0.0);
+    x_below[3 + n_g * 3] = Complex64::new(delta, 0.0);
+    let hx_below = matmul(&h, &x_below, n_g, n_g, n_g);
+    let sx_below = matmul(&s, &x_below, n_g, n_g, n_g);
+    let step_below = plan
+        .step(&x_below, &hx_below, &sx_below, &mut out, n_g)
+        .unwrap();
+    assert_eq!(step_below.n_kept, 3);
+}

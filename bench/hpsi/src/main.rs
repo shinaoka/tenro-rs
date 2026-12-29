@@ -297,7 +297,7 @@ fn print_usage() {
            --k KX,KY,KZ              Bloch wavevector (override)\n\
            --variant V               a|c (default: a)\n\
            --ranks P                 Simulated ranks (default: 1)\n\
-           --threads T               Threads per rank for FFT and projector GEMMs (default: 1)\n\
+           --threads T               Threads per rank for FFT and back-projection GEMMs (default: 1)\n\
            --batch M                 FFT batch size in lanes (default: 1)\n\
            --skip MODE               none|first|first-two (variant a, default: first-two)\n\
            --warmup W                Warmup iterations (default: 2)\n\

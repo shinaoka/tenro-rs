@@ -27,15 +27,20 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   buffers sized for `max_cols` and views them at the current column count;
   `SubspacePlan::new` visits every column count up to `max_cols` once to fill
   the engine's per-shape plan cache, so changing the subspace size or losing
-  rank does not allocate in the loop after construction. Orthonormalization
-  uses the spectral factorization of the overlap Gram; eigenvalues below
-  `rank_tol` (relative to the largest eigenvalue, default `1e-12`) are dropped,
-  so a lost rank reduces the retained column count instead of producing a
-  singular inverse. A single cutoff is used: a nearly dependent column whose
-  Gram eigenvalue is just above `rank_tol` is kept and orthonormalized to
-  `O(sqrt(w))` accuracy (no second pass). Losing all rank returns the typed
-  `SubspaceLostRank` error. All contractions and factorizations go through
-  `tenferro` / `tenferro-linalg` destination-taking entry points. The Gram is a
+  rank does not allocate in the loop after construction. That warm-up costs one
+  subspace step per column count (measured about 6.4 s for `n_g = 600`,
+  `max_cols = 256` on a loaded host). Orthonormalization uses the spectral
+  factorization of the overlap Gram; eigenvalues below `rank_tol` (relative to
+  the largest eigenvalue, default `1e-12`) are dropped, so a lost rank reduces
+  the retained column count instead of producing a singular inverse. A clearly
+  negative eigenvalue (below `-rank_tol` times the largest magnitude) returns
+  the typed `SubspaceNegativeOverlap` error instead of being treated as lost
+  rank. A single cutoff is used: a nearly dependent column whose Gram
+  eigenvalue is just above `rank_tol` is kept and orthonormalized to `O(eps/w)`
+  accuracy in the relative eigenvalue `w` (no second pass). Losing all rank
+  returns the typed `SubspaceLostRank` error. All contractions and
+  factorizations go through `tenferro` / `tenferro-linalg` destination-taking
+  entry points. The Gram is a
   plain `X† H X`: a real Γ half-sphere block is not detected and would omit the
   factor `2 Re` and the `G = 0` correction, so the loop must not be used with
   one (see *Still open*).
@@ -49,10 +54,11 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   double precision only (single precision is covered only by the step 0.11
   `HpsiPlan`) and covers scalar spinors in full and real Γ modes; spinor length
   2 stays covered by the step 0.11 dense tests. `TimedConfig::n_threads` sets
-  the per-rank thread count for both the FFT variant and the projector
-  contractions (which use a `tenferro` worker pool of that size); the small
-  elementwise loops (kinetic diagonal, scatter/gather, `G = 0` correction) stay
-  serial.
+  the per-rank thread count for the FFT variant and the back-projection
+  contractions (which use a `tenferro` worker pool of that size); `B† Ψ`, the
+  per-atom `D P`/`q P` blocks, the rank sum and the small elementwise loops
+  (kinetic diagonal, scatter/gather, `G = 0` correction) stay on a serial
+  engine, so changing `--threads` does not slow the projection part.
 - `src/main.rs` (`bench-hpsi`): timing driver with the three gate cases. The
   presets are provisional until T0.2 stores the gate-case sizes:
 
@@ -69,13 +75,16 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   load-imbalance wait is included in `fft` but is not printed separately. The
   driver is double precision only.
 - `tests/subspace.rs` checks the subspace step against the Rayleigh–Ritz
-  identities at changing sizes and with a lost rank.
+  identities at changing sizes, with a lost rank, near the rank cutoff, and
+  rejects a negative overlap eigenvalue.
 - `tests/subspace_alloc.rs` owns a counting global allocator, warms up only at
   the maximum column count, and asserts zero allocations in the subspace loop
   over a sequence of changing sizes and the lost-rank case.
 - `tests/timed.rs` compares the timed plan with the dense reference for both
   variants, full and real Γ modes, and 1–3 simulated ranks, and checks a
   two-thread plan.
+- `tests/timed_alloc.rs` owns a counting global allocator and asserts zero
+  allocations in `apply_hs` after warm-up with 1, 2 and 4 threads.
 
 ### Still open in step 0.12
 
@@ -85,10 +94,15 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   `X† H X`, so a real Γ half-sphere block would omit the `2 Re` factor and the
   `G = 0` correction and give a wrong result with no error; real Γ is not
   supported by the subspace loop. `--threads` covers the FFT variants and the
-  projector contractions; the subspace loop and the elementwise loops stay
-  serial.
+  back-projection contractions; the subspace loop, the projection contractions
+  (`B† Ψ`, per-atom `D P`/`q P`), and the elementwise loops stay serial.
+- The driver cannot represent a slab: the integer G sphere is isotropic and
+  limited by the shortest box edge, so the `slab` preset produces the same 895
+  G as `small`, and `--case slab --radius 11.99` is rejected with an aliasing
+  error. A non-isotropic slab sphere waits for a later geometry step.
 - Gamma projector timing uses complex GEMMs, not the planned real-GEMM packing
-  (and two-bands-per-complex-FFT packing) of the real Γ layout.
+  of the real Γ layout; variants (a) and (c) already do the two-bands-per-FFT
+  packing.
 - The reference-machine timing against SIRIUS for the small cell, the slab and
   the large Γ cell waits for T0.2 (the gate-case sizes and SIRIUS timing
   driver) and the reference-machine measurement; `bench-hpsi` prints the part

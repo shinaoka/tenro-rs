@@ -131,6 +131,16 @@ pub enum HpsiError {
     #[error("subspace overlap Gram has a non-finite eigenvalue")]
     SubspaceNonFiniteEigenvalue,
 
+    /// An overlap Gram eigenvalue is clearly negative, so `S` is not positive
+    /// semidefinite.
+    #[error("subspace overlap Gram has a negative eigenvalue {eigenvalue:e} below {threshold:e}")]
+    SubspaceNegativeOverlap {
+        /// Negative eigenvalue found.
+        eigenvalue: f64,
+        /// Allowed negative noise threshold.
+        threshold: f64,
+    },
+
     /// Rank index outside `0..nranks`.
     #[error("rank {rank} outside 0..{nranks}")]
     InvalidRankConfig {

@@ -8,14 +8,18 @@
 //! entry points; buffers are sized for `max_cols` and viewed at the current size.
 //! `SubspacePlan::new` visits every column count up to `max_cols` once to fill
 //! the engine's per-shape plan cache, so changing the subspace size or losing
-//! rank does not allocate after construction.
+//! rank does not allocate after construction. The warm-up costs one subspace
+//! step per column count (measured about 6.4 s for `n_g = 600`, `max_cols = 256`
+//! on a loaded host).
 //!
 //! The loop is double precision and full-sphere only. Its Gram is a plain
 //! `X† (H X)`: a real Γ half-sphere block is not detected and would omit the
 //! factor `2 Re` and the `G = 0` correction, giving a wrong result without an
 //! error. Rank selection uses a single spectral cutoff; a nearly dependent
 //! column whose overlap eigenvalue is just above `rank_tol` is kept and is
-//! orthonormalized only to `O(sqrt(w))` accuracy (there is no second pass).
+//! orthonormalized only to `O(eps/w)` accuracy, where `eps` is `f64` machine
+//! epsilon and `w` is the overlap eigenvalue relative to the largest eigenvalue
+//! (there is no second pass).
 
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
@@ -33,8 +37,8 @@ pub struct SubspaceConfig {
     /// Relative threshold on the overlap Gram eigenvalues below which a column
     /// is treated as linearly dependent. Default: `1e-12` of the largest
     /// eigenvalue. A column whose eigenvalue is just above the threshold is
-    /// kept, so its orthonormalization error can be `O(sqrt(w))` (a single
-    /// cutoff, no second pass).
+    /// kept, so its orthonormalization error can be `O(eps/w)` in the relative
+    /// eigenvalue `w` (a single cutoff, no second pass).
     pub rank_tol: f64,
 }
 
@@ -74,6 +78,11 @@ pub struct SubspacePlan {
 
 impl SubspacePlan {
     /// Allocate the plan for `n_g` plane waves and at most `max_cols` vectors.
+    ///
+    /// Construction warms up every column count up to `max_cols` (one subspace
+    /// step each) to fill the engine's per-shape plan cache. The cost is
+    /// `O(max_cols)` steps (measured about 6.4 s for `n_g = 600`, `max_cols =
+    /// 256` on a loaded host).
     pub fn new(n_g: usize, max_cols: usize, config: SubspaceConfig) -> Result<Self, HpsiError> {
         if n_g == 0 {
             return Err(HpsiError::InvalidWavefunctionLength {
@@ -252,12 +261,21 @@ impl SubspacePlan {
                 vectors: Dest::overwrite(write_c64(&[m, m], &[1, m as isize], &mut s_vecs[..mm])?),
             },
         )?;
-        let max_eig = s_vals[..m]
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        if !max_eig.is_finite() {
-            return Err(HpsiError::SubspaceNonFiniteEigenvalue);
+        let mut max_eig = f64::NEG_INFINITY;
+        let mut eig_scale = 0.0f64;
+        for &value in &s_vals[..m] {
+            if !value.is_finite() {
+                return Err(HpsiError::SubspaceNonFiniteEigenvalue);
+            }
+            max_eig = max_eig.max(value);
+            eig_scale = eig_scale.max(value.abs());
+        }
+        let negative_threshold = -eig_scale * *rank_tol;
+        if let Some(&eigenvalue) = s_vals[..m].iter().find(|&&v| v < negative_threshold) {
+            return Err(HpsiError::SubspaceNegativeOverlap {
+                eigenvalue,
+                threshold: negative_threshold,
+            });
         }
         let threshold = max_eig * *rank_tol;
         let mut n_kept = 0usize;
