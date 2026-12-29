@@ -531,7 +531,10 @@ impl VariantBPlan {
                 .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
             let active_workers = config.n_threads.min(n_lanes_total.max(1));
             let pool = if active_workers > 1 {
-                Some(agree_result(world, OverBandsPool::build(active_workers))?)
+                Some(agree_result(
+                    world,
+                    OverBandsPool::build(active_workers, nranks == 1),
+                )?)
             } else {
                 None
             };
@@ -562,7 +565,10 @@ impl VariantBPlan {
                     local_lane_start += n_lanes;
                 }
                 groups.push(group_start..batches.len());
-                engines.push(agree_result(world, build_cpu_engine(1, config.backend))?);
+                engines.push(agree_result(
+                    world,
+                    build_cpu_engine(1, config.backend, nranks == 1),
+                )?);
                 executors.push(FftExecutor::default());
                 lane_start = worker_lane_end;
             }

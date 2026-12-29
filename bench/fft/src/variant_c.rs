@@ -370,7 +370,7 @@ impl VariantCPlan {
                 }
                 let max_lanes = batches.iter().map(|b| b.n_lanes).max().unwrap_or(0);
                 let (max_send, max_recv) = max_exchange_lens(&batches);
-                let engine = build_cpu_engine(config.n_threads, config.backend)?;
+                let engine = build_cpu_engine(config.n_threads, config.backend, nranks == 1)?;
                 (
                     engine,
                     FftExecutor::default(),
@@ -384,7 +384,7 @@ impl VariantCPlan {
             } else {
                 let active_workers = config.n_threads.min(n_lanes_total.max(1));
                 let pool = if active_workers > 1 && n_lanes_total > 0 {
-                    Some(OverBandsPool::build(active_workers)?)
+                    Some(OverBandsPool::build(active_workers, nranks == 1)?)
                 } else {
                     None
                 };
@@ -434,7 +434,7 @@ impl VariantCPlan {
                     }
                     let (band_start, _) =
                         band_span(config.mode, worker_lane_start, worker_lanes, n_bands);
-                    let worker_engine = build_cpu_engine(1, config.backend)?;
+                    let worker_engine = build_cpu_engine(1, config.backend, nranks == 1)?;
                     workers.push(OverBandsWorker {
                         engine: worker_engine,
                         executor: FftExecutor::default(),
@@ -448,7 +448,7 @@ impl VariantCPlan {
                 let (max_send, max_recv) = max_exchange_lens(&all_batch_meta);
                 let shares = vec![1usize; active_workers];
                 (
-                    build_cpu_engine(1, config.backend)?,
+                    build_cpu_engine(1, config.backend, nranks == 1)?,
                     FftExecutor::default(),
                     Vec::new(),
                     Vec::new(),
@@ -533,6 +533,13 @@ impl VariantCPlan {
     /// Plan configuration.
     pub const fn config(&self) -> VariantCConfig {
         self.config
+    }
+
+    /// Engine owning the plan's thread team (serial when `n_threads <= 1`).
+    /// Callers can reuse it for other contractions so the rank has one team
+    /// instead of two.
+    pub fn shared_engine_mut(&mut self) -> &mut CpuEngine {
+        &mut self.engine
     }
 
     /// Exact 1D FFT line counts per axis (one direction, one lane).

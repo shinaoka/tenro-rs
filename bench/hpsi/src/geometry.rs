@@ -38,8 +38,12 @@ pub struct Geometry {
     kinetic: Vec<f64>,
 }
 
-fn is_positive_half(g: [i32; 3]) -> bool {
-    g[0] > 0 || (g[0] == 0 && (g[1] > 0 || (g[1] == 0 && g[2] > 0)))
+fn is_stored_real_gamma_half(g: [i32; 3]) -> bool {
+    // Same whole-stick convention as `tenro_bench_fft::GSphere::real_gamma_half`:
+    // keep sticks with g2 > 0, then g2 == 0 and g1 > 0, and on the origin stick
+    // g0 >= 0. This keeps every non-origin stick whole, which variant (c)
+    // requires for its stick-owned layout.
+    g[2] > 0 || (g[2] == 0 && (g[1] > 0 || (g[1] == 0 && g[0] >= 0)))
 }
 
 impl Geometry {
@@ -112,7 +116,7 @@ impl Geometry {
 
                 let mut stored_indices = Vec::new();
                 for (index, &g) in full_g.iter().enumerate() {
-                    if g == [0, 0, 0] || is_positive_half(g) {
+                    if is_stored_real_gamma_half(g) {
                         stored_indices.push(index);
                     }
                 }
