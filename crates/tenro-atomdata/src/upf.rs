@@ -28,7 +28,15 @@
 //! are zero the integral itself must be at most `1e-4`. `PP_Q` is the analytic
 //! normalization of the shape function while the tabulated `Q^0` is that shape
 //! on a coarser radial grid, so their grid integrals differ by a small common
-//! factor. The scale-invariant bound is unchanged when a projector is rescaled.
+//! factor. The condition is unchanged when a projector is rescaled.
+//!
+//! The check of `PP_Q` against the partial-wave difference and every
+//! `PP_QIJL` multipole check use the scale
+//! `S = integral of r^(l+2) (|phi_i phi_j| + |phi~_i phi~_j|)` over the same
+//! range as the residual (`l = 0` for `PP_Q`): the residual must be at most
+//! `1e-4 * S`, or at most `1e-4` when `S` is zero. Both sides scale by the
+//! product of the two channel normalizations, so the condition is unchanged
+//! when projectors or partial waves are rescaled.
 
 use std::borrow::Cow;
 use std::f64::consts::PI;
@@ -1295,6 +1303,27 @@ fn check_failed(element: &str, check: &'static str, value: f64, tolerance: f64) 
     }
 }
 
+fn partial_wave_scale(
+    species: &Species,
+    waves: &PartialWaves,
+    i: usize,
+    j: usize,
+    l: usize,
+    count: usize,
+) -> f64 {
+    let radii = species.grid.r();
+    let values: Vec<f64> = radii
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| {
+            radius.powi((l + 2) as i32)
+                * ((waves.all_electron[i][index] * waves.all_electron[j][index]).abs()
+                    + (waves.smooth[i][index] * waves.smooth[j][index]).abs())
+        })
+        .collect();
+    species.grid.integrate_prefix(&values, count)
+}
+
 fn run_checks(
     species: &Species,
     pp_q: Option<&[f64]>,
@@ -1443,12 +1472,14 @@ fn run_checks(
                 let integral = species.grid.integrate_prefix(&values, cutoff_count);
                 let expected = pp_q[i * channels + j];
                 let residual = (integral - expected).abs();
-                if residual > 1e-3 {
+                let scale = partial_wave_scale(species, waves, i, j, 0, cutoff_count);
+                let tolerance = if scale == 0.0 { 1e-4 } else { 1e-4 * scale };
+                if residual > tolerance {
                     return Err(check_failed(
                         element,
                         "PP_Q against partial-wave difference",
                         residual,
-                        1e-3,
+                        tolerance,
                     ));
                 }
             }
@@ -1474,12 +1505,15 @@ fn run_checks(
                 })
                 .collect();
             let integral = species.grid.integrate_prefix(&values, cutoff_count);
-            if integral.abs() > 1e-2 {
+            let residual = integral.abs();
+            let scale = partial_wave_scale(species, waves, i, j, function.l, cutoff_count);
+            let tolerance = if scale == 0.0 { 1e-4 } else { 1e-4 * scale };
+            if residual > tolerance {
                 return Err(check_failed(
                     element,
                     "PP_QIJL multipole against partial-wave difference",
-                    integral,
-                    1e-2,
+                    residual,
+                    tolerance,
                 ));
             }
         }

@@ -31,6 +31,26 @@ fn normalized_rhoatom(grid: &RadialGrid, z: f64) -> Vec<f64> {
     raw.into_iter().map(|value| z * value / integral).collect()
 }
 
+fn integrate_odd_prefix(grid: &RadialGrid, values: &[f64], count: usize) -> f64 {
+    assert!(
+        count % 2 == 1,
+        "only odd prefix counts are used by the fixtures"
+    );
+    let dr = grid.r()[1] - grid.r()[0];
+    let mut sum = 0.0;
+    for (index, &value) in values.iter().take(count).enumerate() {
+        let weight = if index == 0 || index == count - 1 {
+            1.0 / 3.0
+        } else if index % 2 == 1 {
+            4.0 / 3.0
+        } else {
+            2.0 / 3.0
+        };
+        sum += value * weight * dr;
+    }
+    sum
+}
+
 fn map_section_numbers(text: &str, tag: &str, map: impl Fn(usize, f64) -> f64) -> String {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -603,6 +623,14 @@ fn us_fixture(q_override: Option<f64>, legacy_polynomial: bool) -> String {
 }
 
 fn two_channel_us_fixture(channel_scales: [f64; 2], q0_12_factor: f64) -> String {
+    two_channel_us_fixture_with_amplitudes(channel_scales, [[1.0, 0.4], [0.4, 0.8]], q0_12_factor)
+}
+
+fn two_channel_us_fixture_with_amplitudes(
+    channel_scales: [f64; 2],
+    amplitudes: [[f64; 2]; 2],
+    q0_12_factor: f64,
+) -> String {
     let (r, rab, grid) = linear_grid(21, 0.25, 4.25);
     let local: Vec<f64> = r.iter().map(|&radius| -2.0 / radius).collect();
     let rhoatom = normalized_rhoatom(&grid, 1.0);
@@ -611,7 +639,6 @@ fn two_channel_us_fixture(channel_scales: [f64; 2], q0_12_factor: f64) -> String
         .map(|&radius| radius * radius * (-radius * radius).exp())
         .collect();
     let integral = grid.integrate(&shape).unwrap();
-    let amplitudes = [[1.0, 0.4], [0.4, 0.8]];
     let mut pp_q = Vec::with_capacity(4);
     for i in 0..2 {
         for j in 0..2 {
@@ -743,34 +770,59 @@ fn ultrasoft_q_check_fails_for_inconsistent_pp_q() {
 #[test]
 fn pp_q_check_is_invariant_under_projector_rescaling() {
     let species = from_str(&two_channel_us_fixture([1.0, 1.0], 1.0)).expect("unscaled fixture");
-    let scale = 1e4;
-    let scaled = from_str(&two_channel_us_fixture([1.0, scale], 1.0)).expect("rescaled projector");
     assert_eq!(species.projectors.len(), 2);
-    assert_eq!(scaled.projectors.len(), 2);
-    for (base, rescaled) in species.projectors[1]
-        .radial
-        .iter()
-        .zip(&scaled.projectors[1].radial)
-    {
-        assert!((rescaled - scale * base).abs() <= scale * base.abs() * 1e-12);
+    for scale in [1e-6, 1e4] {
+        let scaled =
+            from_str(&two_channel_us_fixture([1.0, scale], 1.0)).expect("rescaled projector");
+        assert_eq!(scaled.projectors.len(), 2);
+        for (base, rescaled) in species.projectors[1]
+            .radial
+            .iter()
+            .zip(&scaled.projectors[1].radial)
+        {
+            assert!((rescaled - scale * base).abs() <= scale * base.abs() * 1e-12);
+        }
     }
 }
 
 #[test]
 fn pp_q_check_refuses_a_wrong_factor_in_one_q0_pair() {
-    let text = two_channel_us_fixture([1.0, 1.0], 1.0);
-    let text = map_section_numbers(&text, "PP_QIJL.1.2.0", |_, value| 1.01 * value);
-    let error = from_str(&text).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            UpfError::CheckFailed {
-                check: "integral of Q^0 against PP_Q",
-                ..
-            }
-        ),
-        "{error:?}"
+    for scales in [[1.0, 1.0], [1.0, 1e-6], [1e4, 1.0]] {
+        let text = two_channel_us_fixture(scales, 1.0);
+        let text = map_section_numbers(&text, "PP_QIJL.1.2.0", |_, value| 1.01 * value);
+        let error = from_str(&text).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                UpfError::CheckFailed {
+                    check: "integral of Q^0 against PP_Q",
+                    ..
+                }
+            ),
+            "{scales:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn pp_q_check_pins_both_scale_terms() {
+    // |PP_Q_ij| dominates sqrt(|PP_Q_ii * PP_Q_jj|): the residual is above
+    // 1e-4 * sqrt(...) and below 1e-4 * |PP_Q_ij|.
+    let text = two_channel_us_fixture_with_amplitudes(
+        [1.0, 1.0],
+        [[1.0, 4.0], [4.0, 1.0]],
+        1.0 - 5e-5 - 7e-5,
     );
+    from_str(&text).expect("the off-diagonal PP_Q term sets the scale");
+
+    // sqrt(|PP_Q_ii * PP_Q_jj|) dominates |PP_Q_ij|: the residual is above
+    // 1e-4 * |PP_Q_ij| and below 1e-4 * sqrt(...).
+    let text = two_channel_us_fixture_with_amplitudes(
+        [1.0, 1.0],
+        [[1.0, 0.1], [0.1, 1.0]],
+        1.0 - 5e-5 + 5e-4,
+    );
+    from_str(&text).expect("the sqrt diagonal term sets the scale");
 }
 
 #[test]
@@ -806,11 +858,11 @@ fn pp_q_check_zero_case_bounds_the_integral_itself() {
 
 #[test]
 fn cached_augmented_files_still_pass_the_pp_q_check() {
-    let names = [
+    // Files fetched by pull-request CI: a missing file is a skip locally and
+    // a failure in CI through `test_file`.
+    let ci_files = [
         "Al.pbe-n-kjpaw_psl.1.0.0.UPF",
         "Al.pbe-n-rrkjus_psl.1.0.0.UPF",
-        "Cu.pbe-dn-kjpaw_psl.1.0.0.UPF",
-        "Cu.pbe-dn-rrkjus_psl.1.0.0.UPF",
         "Fe.pbe-sp-van_ak.UPF",
         "Fe.pbe-spn-kjpaw_psl.1.0.0.UPF",
         "Fe.pbe-spn-rrkjus_psl.1.0.0.UPF",
@@ -820,20 +872,69 @@ fn cached_augmented_files_still_pass_the_pp_q_check() {
         "Pt.rel-pbe-n-rrkjus_psl.1.0.0.UPF",
         "Si.pbe-n-kjpaw_psl.1.0.0.UPF",
         "Si.pbe-n-rrkjus_psl.1.0.0.UPF",
+        "Ti.pbe-spn-kjpaw_psl.1.0.0.UPF",
+        "Ti.pbe-spn-rrkjus_psl.1.0.0.UPF",
+    ];
+    // Fetched only by nightly: print a visible skip when absent, unless
+    // TENRO_REQUIRE_ALL_DATASETS is set.
+    let nightly_files = [
+        "Cu.pbe-dn-kjpaw_psl.1.0.0.UPF",
+        "Cu.pbe-dn-rrkjus_psl.1.0.0.UPF",
         "Si.pz-n-kjpaw_psl.0.1.UPF",
         "Si.pz-n-rrkjus_psl.0.1.UPF",
         "Sr.pbe-spn-kjpaw_psl.1.0.0.UPF",
         "Sr.pbe-spn-rrkjus_psl.1.0.0.UPF",
-        "Ti.pbe-spn-kjpaw_psl.1.0.0.UPF",
-        "Ti.pbe-spn-rrkjus_psl.1.0.0.UPF",
         "V.pbe-spnl-kjpaw_psl.1.0.0.UPF",
         "V.pbe-spnl-rrkjus_psl.1.0.0.UPF",
     ];
-    for name in names {
-        let Ok(path) = dataset::find(name) else {
+    let require_all =
+        std::env::var_os("TENRO_REQUIRE_ALL_DATASETS").is_some_and(|value| !value.is_empty());
+    let mut checked = 0;
+    for name in ci_files {
+        let Some(path) = dataset::test_file(name).expect("dataset lookup") else {
             continue;
         };
         from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        checked += 1;
+    }
+    for name in nightly_files {
+        match dataset::find(name) {
+            Ok(path) => {
+                from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+                checked += 1;
+            }
+            Err(error) if require_all => panic!("{name}: {error}"),
+            Err(error) => eprintln!("skipping: dataset {name} is not cached ({error})"),
+        }
+    }
+    assert!(
+        checked > 0,
+        "no cached augmented dataset files were checked"
+    );
+    eprintln!("checked {checked} cached augmented dataset files");
+}
+
+#[test]
+fn reads_jth_v2_files_when_directory_is_set() {
+    let Some(directory) = std::env::var_os("TENRO_JTH_UPF_DIR") else {
+        eprintln!("skipping: TENRO_JTH_UPF_DIR is not set");
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    for name in [
+        "O.GGA_PBE-JTH.UPF",
+        "V.GGA_PBE-JTH.UPF",
+        "Sr.GGA_PBE-JTH.UPF",
+    ] {
+        let path = directory.join(name);
+        let (species, warnings) =
+            from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(species.kind, DatasetKind::Paw, "{name}");
+        assert!(species.paw.is_some(), "{name}");
+        eprintln!(
+            "{name}: read with {} warnings: {warnings:?}",
+            warnings.len()
+        );
     }
 }
 
@@ -951,6 +1052,384 @@ fn paw_fixture(projector_scale: f64) -> String {
     )
 }
 
+fn two_channel_paw_fixture(
+    channel_scales: [f64; 2],
+    diagonal_multipole_factor: f64,
+    cross_pp_q: f64,
+    cross_multipole_residual: f64,
+) -> String {
+    let (r, rab, grid) = linear_grid(21, 0.25, 4.25);
+    let local: Vec<f64> = r.iter().map(|&radius| -2.0 / radius).collect();
+    let rhoatom = normalized_rhoatom(&grid, 1.0);
+    let cutoff_count = 19;
+    let beta_cutoff_count = 19;
+    let make_wave = |low: usize, high: usize, slope: f64, scale: f64| -> (Vec<f64>, Vec<f64>) {
+        let mut smooth = Vec::with_capacity(r.len());
+        let mut all_electron = Vec::with_capacity(r.len());
+        for (index, &radius) in r.iter().enumerate() {
+            if (low..=high).contains(&index) {
+                let ps = scale * radius * (-radius * radius).exp();
+                smooth.push(ps);
+                all_electron.push((1.0 + slope * radius) * ps);
+            } else {
+                smooth.push(0.0);
+                all_electron.push(0.0);
+            }
+        }
+        (all_electron, smooth)
+    };
+    let (ae0, ps0) = make_wave(1, 8, 0.3, channel_scales[0]);
+    let (ae1, ps1) = make_wave(10, 17, 0.2, channel_scales[1]);
+    let all_electron = [ae0, ae1];
+    let smooth = [ps0, ps1];
+    let beta_raw: [Vec<f64>; 2] = std::array::from_fn(|channel| {
+        let values: Vec<f64> = r
+            .iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                radius * radius * smooth[channel][index] * smooth[channel][index]
+            })
+            .collect();
+        let norm = integrate_odd_prefix(&grid, &values, beta_cutoff_count);
+        r.iter()
+            .enumerate()
+            .map(|(index, &radius)| radius * smooth[channel][index] / norm)
+            .collect()
+    });
+    let difference = |i: usize, j: usize, index: usize| -> f64 {
+        all_electron[i][index] * all_electron[j][index] - smooth[i][index] * smooth[j][index]
+    };
+    let pp_q_pair = |i: usize, j: usize| -> f64 {
+        let values: Vec<f64> = r
+            .iter()
+            .enumerate()
+            .map(|(index, &radius)| radius * radius * difference(i, j, index))
+            .collect();
+        integrate_odd_prefix(&grid, &values, cutoff_count)
+    };
+    let pp_q = [pp_q_pair(0, 0), cross_pp_q, cross_pp_q, pp_q_pair(1, 1)];
+    let qijl_l0 = |i: usize| -> Vec<f64> {
+        r.iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index < cutoff_count {
+                    radius * radius * difference(i, i, index)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+    let qijl_l2 = |i: usize| -> Vec<f64> {
+        qijl_l0(i)
+            .iter()
+            .map(|&value| diagonal_multipole_factor * value)
+            .collect()
+    };
+    let g: Vec<f64> = r.iter().map(|&radius| (-radius * radius).exp()).collect();
+    let cross_l0 = if cross_pp_q == 0.0 {
+        vec![0.0; r.len()]
+    } else {
+        let weighted: Vec<f64> = r
+            .iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index <= 15 {
+                    radius * radius * g[index]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let norm = grid.integrate(&weighted).unwrap();
+        let coeff = cross_pp_q / norm;
+        r.iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index <= 15 {
+                    radius * radius * coeff * g[index]
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+    let cross_l2 = if cross_multipole_residual == 0.0 {
+        vec![0.0; r.len()]
+    } else {
+        let weighted: Vec<f64> = r
+            .iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index <= 15 {
+                    radius.powi(4) * g[index]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let norm = integrate_odd_prefix(&grid, &weighted, cutoff_count);
+        let coeff = cross_multipole_residual / norm;
+        r.iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index <= 15 {
+                    radius * radius * coeff * g[index]
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+    let ae_raw = |channel: usize| -> Vec<f64> {
+        r.iter()
+            .enumerate()
+            .map(|(index, &radius)| radius * all_electron[channel][index])
+            .collect()
+    };
+    let ps_raw = |channel: usize| -> Vec<f64> {
+        r.iter()
+            .enumerate()
+            .map(|(index, &radius)| radius * smooth[channel][index])
+            .collect()
+    };
+    let chi_raw: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-1.5 * radius * radius).exp())
+        .collect();
+    let nlcc: Vec<f64> = r.iter().map(|&radius| (-2.0 * radius).exp()).collect();
+    let ae_nlcc: Vec<f64> = r.iter().map(|&radius| (-radius).exp()).collect();
+    format!(
+        r#"<UPF version="2.0.1">
+  <PP_HEADER element="H" pseudo_type="PAW" relativistic="scalar"
+    is_ultrasoft="true" is_paw="true" is_coulomb="false" has_so="false"
+    has_wfc="true" has_gipaw="false" core_correction="true" functional="PBE"
+    z_valence="1.0" l_max="1" l_max_rho="0" l_local="0" mesh_size="21"
+    number_of_wfc="1" number_of_proj="2"/>
+  <PP_MESH mesh="21">
+    <PP_R>{}</PP_R>
+    <PP_RAB>{}</PP_RAB>
+  </PP_MESH>
+  <PP_NLCC>{}</PP_NLCC>
+  <PP_LOCAL>{}</PP_LOCAL>
+  <PP_NONLOCAL>
+    <PP_BETA.1 index="1" label="P" angular_momentum="1" cutoff_radius_index="{}">{}</PP_BETA.1>
+    <PP_BETA.2 index="2" label="P" angular_momentum="1" cutoff_radius_index="{}">{}</PP_BETA.2>
+    <PP_DIJ>0.5 0.0 0.0 0.6</PP_DIJ>
+    <PP_AUGMENTATION q_with_l="true" nqf="0" nqlc="3" cutoff_r_index="{}">
+      <PP_Q>{}</PP_Q>
+      <PP_QIJL.1.1.0 first_index="1" second_index="1" composite_index="1" angular_momentum="0">{}</PP_QIJL.1.1.0>
+      <PP_QIJL.1.1.2 first_index="1" second_index="1" composite_index="2" angular_momentum="2">{}</PP_QIJL.1.1.2>
+      <PP_QIJL.1.2.0 first_index="1" second_index="2" composite_index="3" angular_momentum="0">{}</PP_QIJL.1.2.0>
+      <PP_QIJL.1.2.2 first_index="1" second_index="2" composite_index="4" angular_momentum="2">{}</PP_QIJL.1.2.2>
+      <PP_QIJL.2.2.0 first_index="2" second_index="2" composite_index="5" angular_momentum="0">{}</PP_QIJL.2.2.0>
+      <PP_QIJL.2.2.2 first_index="2" second_index="2" composite_index="6" angular_momentum="2">{}</PP_QIJL.2.2.2>
+    </PP_AUGMENTATION>
+  </PP_NONLOCAL>
+  <PP_PSWFC>
+    <PP_CHI.1 index="1" label="S" l="0" occupation="0.75">{}</PP_CHI.1>
+  </PP_PSWFC>
+  <PP_FULL_WFC number_of_wfc="2">
+    <PP_AEWFC.1 index="1" label="P" l="1">{}</PP_AEWFC.1>
+    <PP_PSWFC.1 index="1" label="P" l="1">{}</PP_PSWFC.1>
+    <PP_AEWFC.2 index="2" label="P" l="1">{}</PP_AEWFC.2>
+    <PP_PSWFC.2 index="2" label="P" l="1">{}</PP_PSWFC.2>
+  </PP_FULL_WFC>
+  <PP_RHOATOM>{}</PP_RHOATOM>
+  <PP_PAW paw_data_format="2" core_energy="-10.0">
+    <PP_OCCUPATIONS>2.0 0.0</PP_OCCUPATIONS>
+    <PP_AE_NLCC>{}</PP_AE_NLCC>
+  </PP_PAW>
+</UPF>"#,
+        format_values(&r),
+        format_values(&rab),
+        format_values(&nlcc),
+        format_values(&local),
+        beta_cutoff_count,
+        format_values(&beta_raw[0]),
+        beta_cutoff_count,
+        format_values(&beta_raw[1]),
+        cutoff_count,
+        format_values(&pp_q),
+        format_values(&qijl_l0(0)),
+        format_values(&qijl_l2(0)),
+        format_values(&cross_l0),
+        format_values(&cross_l2),
+        format_values(&qijl_l0(1)),
+        format_values(&qijl_l2(1)),
+        format_values(&chi_raw),
+        format_values(&ae_raw(0)),
+        format_values(&ps_raw(0)),
+        format_values(&ae_raw(1)),
+        format_values(&ps_raw(1)),
+        format_values(&rhoatom),
+        format_values(&ae_nlcc),
+    )
+}
+
+fn paw_zero_scale_fixture(pp_q_value: f64, multipole_l2_residual: f64) -> String {
+    let (r, rab, grid) = linear_grid(21, 0.25, 4.25);
+    let local: Vec<f64> = r.iter().map(|&radius| -2.0 / radius).collect();
+    let rhoatom = normalized_rhoatom(&grid, 1.0);
+    let cutoff_count = 11;
+    let beta_cutoff_count = 17;
+    let smooth: Vec<f64> = r
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| {
+            if (11..=16).contains(&index) {
+                radius * (-radius * radius).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let all_electron: Vec<f64> = r
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| {
+            if (11..=16).contains(&index) {
+                (1.0 + 0.3 * radius) * smooth[index]
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let normalization_values: Vec<f64> = r
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| radius * radius * smooth[index] * smooth[index])
+        .collect();
+    let normalization = integrate_odd_prefix(&grid, &normalization_values, beta_cutoff_count);
+    let beta_raw: Vec<f64> = r
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| radius * smooth[index] / normalization)
+        .collect();
+    let g: Vec<f64> = r.iter().map(|&radius| (-radius * radius).exp()).collect();
+    let raw_l0 = if pp_q_value == 0.0 {
+        vec![0.0; r.len()]
+    } else {
+        let weighted: Vec<f64> = r
+            .iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index <= 8 {
+                    radius * radius * g[index]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let norm = grid.integrate(&weighted).unwrap();
+        let coeff = pp_q_value / norm;
+        r.iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index <= 8 {
+                    radius * radius * coeff * g[index]
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+    let raw_l2 = if multipole_l2_residual == 0.0 {
+        vec![0.0; r.len()]
+    } else {
+        let weighted: Vec<f64> = r
+            .iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index <= 8 {
+                    radius.powi(4) * g[index]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let norm = integrate_odd_prefix(&grid, &weighted, cutoff_count);
+        let coeff = multipole_l2_residual / norm;
+        r.iter()
+            .enumerate()
+            .map(|(index, &radius)| {
+                if index <= 8 {
+                    radius * radius * coeff * g[index]
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+    let ae_raw: Vec<f64> = r
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| radius * all_electron[index])
+        .collect();
+    let ps_raw: Vec<f64> = r
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| radius * smooth[index])
+        .collect();
+    let chi_raw: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * (-1.5 * radius * radius).exp())
+        .collect();
+    let nlcc: Vec<f64> = r.iter().map(|&radius| (-2.0 * radius).exp()).collect();
+    let ae_nlcc: Vec<f64> = r.iter().map(|&radius| (-radius).exp()).collect();
+    format!(
+        r#"<UPF version="2.0.1">
+  <PP_HEADER element="H" pseudo_type="PAW" relativistic="scalar"
+    is_ultrasoft="true" is_paw="true" is_coulomb="false" has_so="false"
+    has_wfc="true" has_gipaw="false" core_correction="true" functional="PBE"
+    z_valence="1.0" l_max="1" l_max_rho="0" l_local="0" mesh_size="21"
+    number_of_wfc="1" number_of_proj="1"/>
+  <PP_MESH mesh="21">
+    <PP_R>{}</PP_R>
+    <PP_RAB>{}</PP_RAB>
+  </PP_MESH>
+  <PP_NLCC>{}</PP_NLCC>
+  <PP_LOCAL>{}</PP_LOCAL>
+  <PP_NONLOCAL>
+    <PP_BETA.1 index="1" label="P" angular_momentum="1" cutoff_radius_index="{}">{}</PP_BETA.1>
+    <PP_DIJ>0.5</PP_DIJ>
+    <PP_AUGMENTATION q_with_l="true" nqf="0" nqlc="3" cutoff_r_index="{}">
+      <PP_Q>{}</PP_Q>
+      <PP_QIJL.1.1.0 first_index="1" second_index="1" composite_index="1" angular_momentum="0">{}</PP_QIJL.1.1.0>
+      <PP_QIJL.1.1.2 first_index="1" second_index="1" composite_index="2" angular_momentum="2">{}</PP_QIJL.1.1.2>
+    </PP_AUGMENTATION>
+  </PP_NONLOCAL>
+  <PP_PSWFC>
+    <PP_CHI.1 index="1" label="S" l="0" occupation="0.75">{}</PP_CHI.1>
+  </PP_PSWFC>
+  <PP_FULL_WFC number_of_wfc="1">
+    <PP_AEWFC.1 index="1" label="P" l="1">{}</PP_AEWFC.1>
+    <PP_PSWFC.1 index="1" label="P" l="1">{}</PP_PSWFC.1>
+  </PP_FULL_WFC>
+  <PP_RHOATOM>{}</PP_RHOATOM>
+  <PP_PAW paw_data_format="2" core_energy="-10.0">
+    <PP_OCCUPATIONS>2.0</PP_OCCUPATIONS>
+    <PP_AE_NLCC>{}</PP_AE_NLCC>
+  </PP_PAW>
+</UPF>"#,
+        format_values(&r),
+        format_values(&rab),
+        format_values(&nlcc),
+        format_values(&local),
+        beta_cutoff_count,
+        format_values(&beta_raw),
+        cutoff_count,
+        format_values(&[pp_q_value]),
+        format_values(&raw_l0),
+        format_values(&raw_l2),
+        format_values(&chi_raw),
+        format_values(&ae_raw),
+        format_values(&ps_raw),
+        format_values(&rhoatom),
+        format_values(&ae_nlcc),
+    )
+}
+
 #[test]
 fn reads_paw_with_dual_projectors_occupations_and_checks() {
     let species = from_str(&paw_fixture(1.0)).expect("PAW fixture");
@@ -981,6 +1460,113 @@ fn paw_duality_failure_is_reported() {
             ..
         }
     ));
+}
+
+#[test]
+fn paw_multipole_check_is_invariant_under_channel_rescaling() {
+    // Factor 1.0002 puts the multipole residual at about 6.2e-5 * S (passes);
+    // 1.0005 puts it at about 1.5e-4 * S (fails).
+    for (factor, should_pass) in [(1.0002, true), (1.0005, false)] {
+        for scales in [[1.0, 1.0], [1e4, 1.0], [1e-6, 1.0]] {
+            let text = two_channel_paw_fixture(scales, factor, 0.0, 0.0);
+            let result = from_str(&text);
+            if should_pass {
+                result
+                    .unwrap_or_else(|error| panic!("scales {scales:?}, factor {factor}: {error}"));
+            } else {
+                let error = result.expect_err("multipole residual above tolerance");
+                assert!(
+                    matches!(
+                        error,
+                        UpfError::CheckFailed {
+                            check: "PP_QIJL multipole against partial-wave difference",
+                            ..
+                        }
+                    ),
+                    "scales {scales:?}, factor {factor}: {error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn paw_multipole_check_refuses_a_wrong_factor_in_one_multipole() {
+    let text = two_channel_paw_fixture([1.0, 1.0], 1.01, 0.0, 0.0);
+    let error = from_str(&text).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "PP_QIJL multipole against partial-wave difference",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn paw_partial_wave_checks_use_one_over_1e4_when_the_scale_is_zero() {
+    // The partial waves vanish on the augmentation range: S = 0, so the
+    // residuals themselves must be at most 1e-4.
+    from_str(&paw_zero_scale_fixture(5e-5, 5e-5)).expect("residuals at 5e-5 pass");
+
+    let error = from_str(&paw_zero_scale_fixture(2e-4, 0.0)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "PP_Q against partial-wave difference",
+                value,
+                tolerance,
+                ..
+            } if value > 1e-4 && (tolerance - 1e-4).abs() < 1e-15
+        ),
+        "{error:?}"
+    );
+
+    let error = from_str(&paw_zero_scale_fixture(0.0, 2e-4)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "PP_QIJL multipole against partial-wave difference",
+                value,
+                tolerance,
+                ..
+            } if value > 1e-4 && (tolerance - 1e-4).abs() < 1e-15
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn paw_pp_q_and_multipole_checks_pin_the_partial_wave_scale() {
+    // Cross pair with S = 0: PP_Q is nonzero, so the PP_Q check must reject it.
+    let error = from_str(&two_channel_paw_fixture([1.0, 1.0], 1.0, 2e-4, 0.0)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "PP_Q against partial-wave difference",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    // A nonzero cross multipole is rejected against the same S = 0 rule.
+    let error = from_str(&two_channel_paw_fixture([1.0, 1.0], 1.0, 0.0, 2e-4)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "PP_QIJL multipole against partial-wave difference",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
