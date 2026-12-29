@@ -50,23 +50,26 @@ impl FftBackendKind {
     }
 }
 
-/// How threads are deployed inside a rank for variant (a).
+/// How threads are deployed inside a rank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadingMode {
     /// Parallelize over bands (or packed band pairs at Γ): each worker thread
-    /// runs serial 3D FFTs on its own subset of local lanes.
+    /// runs serial local transforms on its own bands or band batches. For
+    /// variant (b) the distributed exchanges stay on the calling thread while
+    /// the local axis transforms run over lane batches.
     OverBands,
-    /// Parallelize inside each FFT: one multi-threaded `CpuEngine` processes
-    /// local bands sequentially in batches, using the engine's thread team for
-    /// both the 1D FFTs and the surrounding zero-fill, scatter, potential
-    /// multiply, gather, and pack/unpack loops.
+    /// Parallelize inside each FFT: one multi-threaded engine processes local
+    /// bands sequentially in batches. Variant (a) also threads the surrounding
+    /// zero-fill, scatter, potential multiply, gather, and pack/unpack loops;
+    /// variant (b) uses the `pencil_fft` plan engine threads; variant (c) uses
+    /// the engine threads inside its local axis transforms.
     InsideFft,
-    /// Follow `docs/performance.md`, resolved uniformly across all ranks from
-    /// the maximum local lane count (`mode.n_lanes(ceil(n_bands / nranks)) >=
-    /// n_threads`): choose `OverBands` when the busiest rank has at least as
-    /// many lanes as threads, otherwise `InsideFft`. At Γ one lane holds two
-    /// bands. Resolving once from the global band partition guarantees every
-    /// rank runs the same mode.
+    /// Follow `docs/performance.md`: choose `OverBands` when there are at least
+    /// as many lanes as threads, otherwise `InsideFft`. Variant (a) counts the
+    /// maximum local band lanes per rank (`mode.n_lanes(ceil(n_bands /
+    /// nranks))`), resolved uniformly across ranks; variants (b) and (c) keep
+    /// all bands in every rank's G layout and count the total lanes. At Γ one
+    /// lane holds two bands.
     Auto,
 }
 
@@ -229,13 +232,13 @@ impl CachedNDimOpts {
 /// Reserves a persistent `threadteam::Team` so worker `i` stays mapped to the
 /// same pinned thread between first-touch initialization and timed iterations,
 /// falling back to a plain `Pool` if reservation is refused.
-enum OverBandsPool {
+pub(crate) enum OverBandsPool {
     Team(Box<Team>),
     Pool(Pool),
 }
 
 impl OverBandsPool {
-    fn build(n_threads: usize) -> Result<Self, FftBenchError> {
+    pub(crate) fn build(n_threads: usize) -> Result<Self, FftBenchError> {
         let pool = Pool::builder()
             .threads(n_threads)
             .build()
@@ -246,14 +249,14 @@ impl OverBandsPool {
         }
     }
 
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         match self {
             Self::Team(team) => team.size().get(),
             Self::Pool(pool) => pool.width().get(),
         }
     }
 
-    fn with_exec<R>(
+    pub(crate) fn with_exec<R>(
         &mut self,
         width: usize,
         f: impl FnOnce(Exec<'_>) -> R,

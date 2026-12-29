@@ -273,6 +273,14 @@ fn print_usage() {
     );
 }
 
+fn proc_status_field(field: &str) -> Option<String> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    text.lines().find_map(|line| {
+        line.strip_prefix(field)
+            .map(|value| value.trim().to_string())
+    })
+}
+
 struct PreparedCase {
     full: GSphere,
     stored: GSphere,
@@ -291,6 +299,17 @@ fn prepare_case(cfg: &CliArgs, comm: &dyn Comm) -> Result<PreparedCase, FftBench
         WavefunctionMode::Full => full.clone(),
         WavefunctionMode::RealGamma => full.real_gamma_half()?,
     };
+
+    let cpus_allowed = proc_status_field("Cpus_allowed_list:").unwrap_or_else(|| "unknown".into());
+    let os_threads = proc_status_field("Threads:").unwrap_or_else(|| "unknown".into());
+    println!(
+        "rank={}/{} cpus_allowed={} threads={} os_threads={}",
+        comm.rank(),
+        comm.size(),
+        cpus_allowed,
+        cfg.n_threads,
+        os_threads,
+    );
 
     if comm.rank() == 0 {
         let [n0, n1, n2] = full.box_dims();
@@ -423,6 +442,7 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
         }
         VariantKind::C => {
             let plan_cfg = VariantCConfig {
+                threading: cfg.threading,
                 n_threads: cfg.n_threads,
                 batch_size: cfg.batch_size,
                 backend: cfg.backend,
@@ -456,6 +476,7 @@ fn run_variant_b_cli<C: mpi::traits::Communicator>(
     }
     print_timing_header(&comm);
     let plan_cfg = VariantBConfig {
+        threading: cfg.threading,
         n_threads: cfg.n_threads,
         batch_size: cfg.batch_size,
         backend: cfg.backend,

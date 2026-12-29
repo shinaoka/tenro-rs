@@ -209,3 +209,77 @@ fn cli_variant_b_and_c_use_effective_skip_and_reject_incompatible_skip() {
         );
     }
 }
+
+#[test]
+fn cli_accepts_threading_for_b_and_c_and_prints_affinity_header() {
+    let bin = env!("CARGO_BIN_EXE_bench-fft");
+
+    for (requested, expected) in [
+        ("over-bands", "over-bands"),
+        ("inside-fft", "inside-fft"),
+        ("auto", "over-bands"),
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "--variant",
+                "c",
+                "--threading",
+                requested,
+                "--threads",
+                "2",
+                "--box",
+                "8",
+                "--bands",
+                "3",
+                "--warmup",
+                "1",
+                "--iters",
+                "1",
+            ])
+            .output()
+            .expect("run bench-fft variant c with threading");
+        assert!(
+            out.status.success(),
+            "variant c --threading {requested} failed, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("cpus_allowed="),
+            "missing affinity header for --threading {requested}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("threads=2"),
+            "missing thread count in header for --threading {requested}:\n{stdout}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains(&format!(" {expected} "))),
+            "missing effective threading {expected} in report row for --threading {requested}:\n{stdout}"
+        );
+    }
+
+    // Variant b accepts --threading at the CLI; without the MPI feature it
+    // still reports that it needs the feature instead of rejecting the flag.
+    let b = Command::new(bin)
+        .args([
+            "--variant",
+            "b",
+            "--threading",
+            "inside-fft",
+            "--box",
+            "8",
+            "--bands",
+            "2",
+            "--line-counts-only",
+        ])
+        .output()
+        .expect("run bench-fft variant b with threading");
+    assert!(!b.status.success());
+    let stderr = String::from_utf8_lossy(&b.stderr);
+    assert!(
+        stderr.contains("variant b requires building with --features mpi"),
+        "unexpected stderr:\n{stderr}"
+    );
+}

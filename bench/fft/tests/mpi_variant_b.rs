@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use num_complex::Complex64;
 use tenro_bench_fft::{
-    Comm, FftBackendKind, GDistributedLayout, GSphere, MpiComm, SkipMode, VariantBConfig,
-    VariantBPlan, WaveBlockG, WavefunctionMode, reference::apply_v_loc_dense, synthetic_coeff,
-    synthetic_potential,
+    Comm, FftBackendKind, GDistributedLayout, GSphere, MpiComm, SkipMode, ThreadingMode,
+    VariantBConfig, VariantBPlan, WaveBlockG, WavefunctionMode, reference::apply_v_loc_dense,
+    synthetic_coeff, synthetic_potential,
 };
 
 fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex64> {
@@ -77,36 +77,55 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
         let mut out = WaveBlockG::zeros(&layout);
         for batch_size in [1usize, 2, usize::MAX] {
             for n_threads in [1usize, 2] {
-                let cfg = VariantBConfig {
-                    n_threads,
-                    batch_size,
-                    backend: FftBackendKind::RustFft,
-                    mode: WavefunctionMode::Full,
-                };
-                let mut plan =
-                    VariantBPlan::new(&world, full.clone(), layout.clone(), &v_real, cfg).unwrap();
-                let (_, audit) = plan
-                    .apply_timed_with_line_audit(&comm, &psi, &mut out)
-                    .unwrap();
-                let expected = [
-                    per_axis_full[0] * n_bands,
-                    per_axis_full[1] * n_bands,
-                    per_axis_full[2] * n_bands,
-                ];
-                let sum = total_audit(&world, audit);
-                assert_eq!(
-                    sum[0], expected,
-                    "variant b full n_bands={n_bands} batch={batch_size}: fwd audit sum"
-                );
-                assert_eq!(sum[1], expected, "variant b full bwd audit sum");
-                check_local_output(
-                    &layout,
-                    &out,
-                    &ref_global,
-                    full.n_g(),
-                    &format!(
-                        "variant b full n_bands={n_bands} batch={batch_size} threads={n_threads}"
-                    ),
+                let mut outputs = Vec::new();
+                for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
+                    let cfg = VariantBConfig {
+                        threading,
+                        n_threads,
+                        batch_size,
+                        backend: FftBackendKind::RustFft,
+                        mode: WavefunctionMode::Full,
+                    };
+                    let mut plan =
+                        VariantBPlan::new(&world, full.clone(), layout.clone(), &v_real, cfg)
+                            .unwrap();
+                    assert_eq!(plan.effective_threading(), threading);
+                    let (_, audit) = plan
+                        .apply_timed_with_line_audit(&comm, &psi, &mut out)
+                        .unwrap();
+                    let expected = [
+                        per_axis_full[0] * n_bands,
+                        per_axis_full[1] * n_bands,
+                        per_axis_full[2] * n_bands,
+                    ];
+                    let sum = total_audit(&world, audit);
+                    assert_eq!(
+                        sum[0], expected,
+                        "variant b full n_bands={n_bands} batch={batch_size} threading={threading:?}: fwd audit sum"
+                    );
+                    assert_eq!(
+                        sum[1], expected,
+                        "variant b full n_bands={n_bands} batch={batch_size} threading={threading:?}: bwd audit sum"
+                    );
+                    check_local_output(
+                        &layout,
+                        &out,
+                        &ref_global,
+                        full.n_g(),
+                        &format!(
+                            "variant b full n_bands={n_bands} batch={batch_size} threads={n_threads} threading={threading:?}"
+                        ),
+                    );
+                    outputs.push(out.as_slice().to_vec());
+                }
+                let max_diff = outputs[0]
+                    .iter()
+                    .zip(outputs[1].iter())
+                    .map(|(a, b)| (*a - *b).norm())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_diff < 1e-12,
+                    "variant b full over-bands vs inside-fft mismatch n_bands={n_bands} batch={batch_size} threads={n_threads}: {max_diff:.3e}"
                 );
             }
         }
@@ -143,40 +162,79 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
         let ref_global = apply_v_loc_dense(&full, &v_real, &psi_full, n_bands).unwrap();
 
         for batch_size in [1usize, 2, usize::MAX] {
-            let cfg = VariantBConfig {
-                n_threads: 2,
-                batch_size,
-                backend: FftBackendKind::RustFft,
-                mode: WavefunctionMode::RealGamma,
-            };
-            let mut plan =
-                VariantBPlan::new(&world, half.clone(), layout.clone(), &v_real, cfg).unwrap();
-            let (_, audit) = plan
-                .apply_timed_with_line_audit(&comm, &psi, &mut out)
-                .unwrap();
-            let expected = [
-                per_axis_full[0] * lanes,
-                per_axis_full[1] * lanes,
-                per_axis_full[2] * lanes,
-            ];
-            let sum = total_audit(&world, audit);
-            assert_eq!(
-                sum[0], expected,
-                "variant b gamma n_bands={n_bands} batch={batch_size}: fwd audit sum"
-            );
-            assert_eq!(sum[1], expected, "variant b gamma bwd audit sum");
+            let mut outputs = Vec::new();
+            for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
+                let cfg = VariantBConfig {
+                    threading,
+                    n_threads: 2,
+                    batch_size,
+                    backend: FftBackendKind::RustFft,
+                    mode: WavefunctionMode::RealGamma,
+                };
+                let mut plan =
+                    VariantBPlan::new(&world, half.clone(), layout.clone(), &v_real, cfg).unwrap();
+                assert_eq!(plan.effective_threading(), threading);
+                let (_, audit) = plan
+                    .apply_timed_with_line_audit(&comm, &psi, &mut out)
+                    .unwrap();
+                let expected = [
+                    per_axis_full[0] * lanes,
+                    per_axis_full[1] * lanes,
+                    per_axis_full[2] * lanes,
+                ];
+                let sum = total_audit(&world, audit);
+                assert_eq!(
+                    sum[0], expected,
+                    "variant b gamma n_bands={n_bands} batch={batch_size} threading={threading:?}: fwd audit sum"
+                );
+                assert_eq!(
+                    sum[1], expected,
+                    "variant b gamma n_bands={n_bands} batch={batch_size} threading={threading:?}: bwd audit sum"
+                );
 
-            for band in 0..n_bands {
-                for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
-                    let g = half.g_vecs()[g_idx];
-                    let got = out.band_slice(band)[lg];
-                    let want = ref_global[band * n_g_full + full_index[&g]];
-                    assert!(
-                        (got - want).norm() < 1e-12,
-                        "variant b gamma n_bands={n_bands} batch={batch_size} band={band} g={g:?}: got {got:?} want {want:?}"
-                    );
+                for band in 0..n_bands {
+                    for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
+                        let g = half.g_vecs()[g_idx];
+                        let got = out.band_slice(band)[lg];
+                        let want = ref_global[band * n_g_full + full_index[&g]];
+                        assert!(
+                            (got - want).norm() < 1e-12,
+                            "variant b gamma n_bands={n_bands} batch={batch_size} threading={threading:?} band={band} g={g:?}: got {got:?} want {want:?}"
+                        );
+                    }
                 }
+                outputs.push(out.as_slice().to_vec());
             }
+            let max_diff = outputs[0]
+                .iter()
+                .zip(outputs[1].iter())
+                .map(|(a, b)| (*a - *b).norm())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff < 1e-12,
+                "variant b gamma over-bands vs inside-fft mismatch n_bands={n_bands} batch={batch_size}: {max_diff:.3e}"
+            );
         }
+    }
+
+    // Auto resolves from lanes >= threads across all ranks.
+    for (n_bands, lanes, n_threads, expected) in [
+        (3usize, 3usize, 2usize, ThreadingMode::OverBands),
+        (1usize, 1usize, 2usize, ThreadingMode::InsideFft),
+    ] {
+        let layout = GDistributedLayout::new(&full, n_bands, nranks, rank).unwrap();
+        let cfg = VariantBConfig {
+            threading: ThreadingMode::Auto,
+            n_threads,
+            batch_size: usize::MAX,
+            backend: FftBackendKind::RustFft,
+            mode: WavefunctionMode::Full,
+        };
+        let plan = VariantBPlan::new(&world, full.clone(), layout, &v_real, cfg).unwrap();
+        assert_eq!(
+            plan.effective_threading(),
+            expected,
+            "auto n_bands={n_bands} lanes={lanes} threads={n_threads}"
+        );
     }
 }
