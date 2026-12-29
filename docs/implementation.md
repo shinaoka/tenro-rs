@@ -27,7 +27,7 @@ parallel, and what must be shown before the next stage starts. If the two differ
 | 1 | four libraries without MPI, usable alone | after T0.1, in parallel with stage 0 |
 | 2 | silicon SCF with norm-conserving data on one rank; then all kernels with augmentation, MPI and on-site terms | T0.5 approved; T1.1–T1.4 merged |
 | 3 | QE-comparable energies, forces, stress and relaxation for NC, ultrasoft and PAW | gate of stage 2 |
-| 4 | `seedname.mmn`, `seedname.amn`, `seedname.eig` written from `seedname.nnkp` for unmodified `wannier90.x` (external Wannierisation and disentanglement; existing Rust solver stays a tested option) | T3.3, T3.6; T1.5 merged |
+| 4 | complete run from an input file through SCF, `nscf`, `seedname.mmn`/`.amn`/`.eig` (from `seedname.nnkp`) and unmodified `wannier90.x` to interpolated bands from its `hr.dat` (existing Rust solver stays a tested, independent option) | T3.3, T3.6; T1.5 merged |
 | 5 | the same SCF on one GPU | the prototype T5.0 after T0.4; T5.1 after stage 2; the rest after T3.4 |
 
 ## Stage 0: foundation
@@ -80,7 +80,7 @@ Four lanes, one per crate. They start when T0.1 is closed (steps 0.1 and 0.2).
 
 Order: A1 → A3; A2 → A3; A1 → A4 → A5 → A6; A3 → A6. B1 → B2; B1 → B3 → B4. C1 and C2 are independent. D1 → D2 → D3 → D5; D2 → D4. D1 starts with plain lists of points; the k meshes of B1 are connected later.
 
-Per decision 18 (2026-12-29), the main deliverable of the Wannier path is reading `seedname.nnkp` and writing `seedname.mmn`, `seedname.amn`, `seedname.eig` for unmodified `wannier90.x`. The Rust solver implemented in D2–D5 stays in `tenro-wannier` as a tested option, not the deliverable, and gets no new features.
+Per decision 18 (2026-12-29), the main deliverable of the Wannier path is reading `seedname.nnkp` and writing `seedname.mmn`, `seedname.amn` and `seedname.eig` for an unmodified `wannier90.x`. The Rust solver implemented in D2–D4 stays in `tenro-wannier` as a tested, independent option (not needed for the complete run), with no new features until there is a question of its own to study, such as another algorithm or speed.
 
 **Gate.** Each crate passes its tests alone and without MPI. `atomdata` reads every file of the test set, and its transforms agree with the
 stored values of SIRIUS where these exist.
@@ -159,21 +159,21 @@ The nightly set of difficult metals and magnets starts with 3.5.
 
 ## Stage 4: Wannier functions
 
-Per decision 18 (2026-12-29), the main path is the Wannier90 file interface: `tenro-rs` reads `seedname.nnkp` and writes `seedname.mmn`, `seedname.amn`, and `seedname.eig`, and an unmodified `wannier90.x` performs Wannierisation, disentanglement and interpolation externally. The Rust Wannier solver already in `tenro-wannier` stays as a tested option, not the deliverable, and gets no new features.
+Per decision 18 (2026-12-29), the first way to Wannier functions is the Wannier90 file interface: `tenro-rs` reads `seedname.nnkp` and writes `seedname.mmn`, `seedname.amn` and `seedname.eig`, and an unmodified `wannier90.x` does the rest. The Rust solver already in `tenro-wannier` stays as a tested, independent option (not needed for the complete run), with no new features until there is a question of its own to study, such as another algorithm or speed. Wannier90's library mode is a later option, not the first step (an LGPL version, dynamically linked, as an optional feature).
 
 | Step | Task | Content |
 |---|---|---|
 | 4.1 | T4.1 | `nscf` and `bands` |
-| 4.2 | T4.2 | read `seedname.nnkp`; compute M for NC, ultrasoft and PAW (links across the zone boundary) and write `seedname.mmn` and `seedname.eig` |
+| 4.2 | T4.2 | M for NC, ultrasoft and PAW; links across the zone boundary; read `seedname.nnkp` and write `seedname.mmn` and `seedname.eig` |
 | 4.3 | T4.2 | black-box runs that settle Q(b) of QE |
-| 4.4 | T4.2 | compute A from atomic projections and write `seedname.amn` |
-| 4.5 | T4.2 | SCDM starts written to `seedname.amn` |
-| 4.6 | T4.3 | end-to-end file generation (`seedname.nnkp` → `.mmn`, `.amn`, `.eig`) and external `wannier90.x` run: Si, Cu |
-| 4.7 | T4.3 | end-to-end file generation and external `wannier90.x` run: SrVO₃, and Fe with two spins |
+| 4.4 | T4.2 | A from atomic functions; projectabilities; sets of bands; write `seedname.amn` |
+| 4.5 | T4.2 | SCDM starts; write `seedname.amn` |
+| 4.6 | T4.3 | complete run (input → SCF → `nscf` → `.mmn`, `.amn`, `.eig` from `seedname.nnkp` → unmodified `wannier90.x` → interpolated bands from its `hr.dat`, compared with direct bands): Si, Cu |
+| 4.7 | T4.3 | complete run (same chain, with separate files for the two spins): SrVO₃, and Fe with two spins |
 
 Order: 4.1 → 4.2 → 4.3; 4.1 → 4.4; 4.1 → 4.5; 4.2 and 4.4 → 4.6 → 4.7; 4.3 and 4.5 → 4.7.
 
-**Gate.** For each case the k mesh, the k points off the mesh, the `wannier90.x` `.win` settings (including the energy window) and the largest allowed difference between `wannier90.x`-interpolated and direct bands are fixed in the task issue before the first run; they are proposed there and approved by the maintainer. Unmodified `wannier90.x` runs on the `seedname.mmn`, `seedname.amn`, and `seedname.eig` files written by `tenro-rs` and matches the direct bands within those limits. The existing Rust solver in `tenro-wannier` stays covered by its tests as an option, with no new features.
+**Gate.** For each case the k mesh, the k points off the mesh, the `wannier90.x` `.win` settings (including the energy window, and two window choices for the same states) and the largest allowed difference between interpolated bands from `wannier90.x`'s `hr.dat` and direct bands are fixed in the task issue before the first run; they are proposed there and approved by the maintainer. The complete chain (input → SCF → `nscf` → `seedname.mmn`, `seedname.amn`, `seedname.eig` from `seedname.nnkp` → unmodified `wannier90.x` → interpolated bands from its `hr.dat`) runs and matches the direct bands within those limits. The existing Rust solver in `tenro-wannier` stays covered by its T1.5 tests (where the 1e-6 Å² total-spread check against Wannier90 lives) as an independent option, with no new features until there is a question of its own to study (decision 18).
 
 ## Stage 5: one GPU
 
