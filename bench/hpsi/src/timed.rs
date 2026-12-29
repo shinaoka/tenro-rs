@@ -428,10 +428,14 @@ impl TimedHpsiPlan {
         // Kinetic diagonal and S = psi (rest).
         for col in 0..n_cols {
             let start = col * n_g;
-            for lg in 0..n_g {
-                let kinetic = self.kinetic_local[lg];
-                h.as_mut_slice()[start + lg] =
-                    psi.as_slice()[start + lg] * Complex64::new(kinetic, 0.0);
+            let h_col = &mut h.as_mut_slice()[start..start + n_g];
+            let psi_col = &psi.as_slice()[start..start + n_g];
+            for ((dst, src), &kinetic) in h_col
+                .iter_mut()
+                .zip(psi_col)
+                .zip(self.kinetic_local.iter().take(n_g))
+            {
+                *dst = *src * Complex64::new(kinetic, 0.0);
             }
         }
         if let Some(s_block) = s.as_deref_mut() {
