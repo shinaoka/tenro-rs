@@ -450,7 +450,7 @@ impl VariantCPlan {
                 &mut self.stick_buf[..stick_len],
             )?;
             if n_local_sticks > 0 {
-                axis0_transform(
+                line_counts[0][0] += axis0_transform(
                     &mut self.executor,
                     &mut self.engine,
                     &mut self.stick_buf[..stick_len],
@@ -494,7 +494,7 @@ impl VariantCPlan {
             transpose_forward += t_fwd.elapsed();
 
             let t_local2 = Instant::now();
-            axis1_transform(
+            line_counts[0][1] += axis1_transform(
                 &mut self.executor,
                 &mut self.engine,
                 &mut self.box_buf[..box_len],
@@ -505,7 +505,7 @@ impl VariantCPlan {
                 full.active_i2(),
                 &self.ifft1,
             )?;
-            axis2_transform(
+            line_counts[0][2] += axis2_transform(
                 &mut self.executor,
                 &mut self.engine,
                 &mut self.box_buf[..box_len],
@@ -521,7 +521,7 @@ impl VariantCPlan {
                 spatial_len,
                 &self.v_scaled_local,
             )?;
-            axis2_transform(
+            line_counts[1][2] += axis2_transform(
                 &mut self.executor,
                 &mut self.engine,
                 &mut self.box_buf[..box_len],
@@ -531,7 +531,7 @@ impl VariantCPlan {
                 n_lanes,
                 &self.fft2,
             )?;
-            axis1_transform(
+            line_counts[1][1] += axis1_transform(
                 &mut self.executor,
                 &mut self.engine,
                 &mut self.box_buf[..box_len],
@@ -582,7 +582,7 @@ impl VariantCPlan {
 
             let t_local3 = Instant::now();
             if n_local_sticks > 0 {
-                axis0_transform(
+                line_counts[1][0] += axis0_transform(
                     &mut self.executor,
                     &mut self.engine,
                     &mut self.stick_buf[..stick_len],
@@ -607,17 +607,6 @@ impl VariantCPlan {
                 &mut out.as_mut_slice()[out_start..out_end],
             )?;
             local_fft += t_local3.elapsed();
-
-            let per_dir = [
-                n_local_sticks * n_lanes,
-                n0_local * full.active_i2().len() * n_lanes,
-                n0_local * n1 * n_lanes,
-            ];
-            for dir_counts in &mut line_counts {
-                for (total, &count) in dir_counts.iter_mut().zip(per_dir.iter()) {
-                    *total += count;
-                }
-            }
         }
 
         let total = total_start.elapsed();
@@ -932,9 +921,9 @@ fn axis0_transform(
     n0: usize,
     columns: usize,
     opts: &FftOptions,
-) -> Result<(), FftBenchError> {
+) -> Result<usize, FftBenchError> {
     if stick_buf.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let view = TypedTensorViewMut::from_slice([n0, columns], [1, n0 as isize], 0, stick_buf)?;
     if opts.norm == FftNorm::Forward {
@@ -950,7 +939,7 @@ fn axis0_transform(
             engine,
         )?;
     }
-    Ok(())
+    Ok(columns)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -964,8 +953,9 @@ fn axis1_transform(
     n_lanes: usize,
     active_i2: &[usize],
     opts: &FftOptions,
-) -> Result<(), FftBenchError> {
+) -> Result<usize, FftBenchError> {
     let slab_len = n0_local * n1;
+    let mut lines = 0usize;
     for lane in 0..n_lanes {
         for &i2 in active_i2 {
             let offset = slab_len * (i2 + n2 * lane);
@@ -988,9 +978,10 @@ fn axis1_transform(
                     engine,
                 )?;
             }
+            lines += n0_local;
         }
     }
-    Ok(())
+    Ok(lines)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1003,7 +994,7 @@ fn axis2_transform(
     n2: usize,
     n_lanes: usize,
     opts: &FftOptions,
-) -> Result<(), FftBenchError> {
+) -> Result<usize, FftBenchError> {
     let view = TypedTensorViewMut::from_slice(
         [n0_local, n1, n2, n_lanes],
         [
@@ -1028,7 +1019,7 @@ fn axis2_transform(
             engine,
         )?;
     }
-    Ok(())
+    Ok(n0_local * n1 * n_lanes)
 }
 
 fn multiply_potential(
