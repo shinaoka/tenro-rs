@@ -251,3 +251,35 @@ fn timed_threaded_plan_matches_dense() {
         2,
     );
 }
+
+#[test]
+fn timed_real_gamma_threaded_plan_matches_dense() {
+    let geometry =
+        Geometry::new([8, 8, 8], 1.7, SphereMode::RealGamma, 1, 4, [0.0, 0.0, 0.0]).unwrap();
+    check_case(
+        geometry,
+        2,
+        2,
+        1,
+        19,
+        &[FftVariant::A, FftVariant::C],
+        &[1],
+        2,
+    );
+}
+
+#[test]
+fn timed_simulated_ranks_with_threads_match_dense() {
+    let geometry =
+        Geometry::new([8, 8, 8], 1.7, SphereMode::Full, 1, 3, [0.13, -0.21, 0.07]).unwrap();
+    check_case(
+        geometry,
+        3,
+        2,
+        2,
+        11,
+        &[FftVariant::A, FftVariant::C],
+        &[2, 3],
+        2,
+    );
+}

@@ -60,9 +60,12 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   owns the FFT variant's reserved team. The projection contractions (`B† Ψ` and
   the per-atom `D P`/`q P` blocks), the rank sum and the small elementwise loops
   (kinetic diagonal, scatter/gather, `G = 0` correction) stay on a serial
-  engine. A second pinned thread pool for the GEMMs shared CPUs with the FFT
-  team and stalled both (the `small` and `slab` cases were 5–9x slower with
-  2–4 threads), so there is only one team. The projection stays serial because
+  engine. The FFT variant and the back-projection share one thread team per
+  rank; it is pinned when `nranks == 1` and left unpinned when `nranks > 1`,
+  so simulated ranks in one process do not pin their teams onto the same CPUs.
+  A second pinned thread pool for the GEMMs shared CPUs with the FFT team and
+  stalled both (the `small` and `slab` cases were 5–9x slower with 2–4
+  threads), so there is one team per rank. The projection stays serial because
   running it on the shared team alternates contraction partition shapes and
   reallocates the workspace's team barriers per call, which breaks the
   zero-allocation steady state (`tests/timed_alloc.rs`); threading `B† Ψ` is
@@ -89,10 +92,11 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   the maximum column count, and asserts zero allocations in the subspace loop
   over a sequence of changing sizes and the lost-rank case.
 - `tests/timed.rs` compares the timed plan with the dense reference for both
-  variants, full and real Γ modes, and 1–3 simulated ranks, and checks a
-  two-thread plan.
+  variants, full and real Γ modes, and 1–3 simulated ranks, and checks
+  two-thread plans including real Γ and simulated ranks with threads.
 - `tests/timed_alloc.rs` owns a counting global allocator and asserts zero
-  allocations in `apply_hs` after warm-up with 1, 2 and 4 threads.
+  allocations in `apply_hs` after warm-up with 1, 2 and 4 threads for both
+  variants.
 
 ### Still open in step 0.12
 

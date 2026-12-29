@@ -13,9 +13,11 @@
 //! the rank sum and the small elementwise loops stay on a serial engine: running
 //! the projection on the shared team alternates contraction partition shapes
 //! and reallocates the workspace's team barriers every call, breaking the
-//! zero-allocation steady state. Sharing one team between the FFT and the
-//! back-projection avoids two pinned pools on the same CPUs (which made the
-//! small and slab cases 5-9x slower with 2-4 threads).
+//! zero-allocation steady state. Sharing one team per rank between the FFT and
+//! the back-projection avoids building a second pool on the same CPUs (which
+//! made the small and slab cases 5-9x slower with 2-4 threads). The team is
+//! pinned when `nranks == 1` and left unpinned when `nranks > 1`, so simulated
+//! ranks in one process do not pin their teams onto the same CPUs.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -253,8 +255,8 @@ impl LocalFftPlan {
     }
 
     /// Engine owning the FFT thread team, when the variant has one. The timed
-    /// plan runs its projector GEMMs on this engine so only one pinned team
-    /// exists.
+    /// plan runs its projector GEMMs on this engine so the rank has one team
+    /// instead of a second pool.
     fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
         match self {
             Self::A(plan) => plan.shared_engine_mut(),
@@ -327,7 +329,7 @@ impl TimedHpsiPlan {
             .collect();
 
         let v_real = &potential.fields[0];
-        let local_plan = match config.variant {
+        let mut local_plan = match config.variant {
             FftVariant::A => {
                 let cfg = VariantAConfig {
                     skip_mode: config.skip_mode,
@@ -374,14 +376,17 @@ impl TimedHpsiPlan {
             }
             local_b.push(b);
         }
+        if config.n_threads > 1 && local_plan.shared_engine_mut().is_none() {
+            eprintln!("note: FFT thread team could not be reserved; back-projection runs serial");
+        }
         let scratch_len = max_proj * n_cols;
         let vpsi = WaveBlockG::zeros(&layout);
         // The back-projection GEMMs reuse the FFT variant's engine when it owns
-        // a reserved team, so the whole application has one pinned team and no
-        // two teams ever share CPUs. A second pinned pool stalled both (small
-        // and slab were 5-9x slower with 2-4 threads); `serial_engine` runs the
-        // projection contractions and is the fallback when the FFT variant has
-        // no reserved team.
+        // a reserved team, so the rank has one team instead of a second pool.
+        // The team is pinned for one rank and unpinned for multiple ranks. A
+        // second pinned pool stalled both (small and slab were 5-9x slower with
+        // 2-4 threads); `serial_engine` runs the projection contractions and is
+        // the fallback when the FFT variant has no reserved team.
         Ok(Self {
             layout,
             n_cols,

@@ -70,41 +70,43 @@ fn timed_apply_hs_has_no_allocation_after_warmup() {
         geometry.stored_g_vecs().to_vec(),
     )
     .unwrap();
-    for n_threads in [1usize, 2, 4] {
-        let cfg = TimedConfig {
-            variant: FftVariant::A,
-            n_threads,
-            batch_size: 1,
-            skip_mode: SkipMode::FirstTwoAxes,
-            backend: tenro_bench_fft::FftBackendKind::RustFft,
-            nranks: 1,
-            rank: 0,
-        };
-        let mut plan =
-            TimedHpsiPlan::new(geometry.clone(), potential.clone(), projectors.clone(), cfg)
-                .unwrap();
-        let layout = plan.layout().clone();
-        let psi = WaveBlockG::synthetic_real_gamma(&stored, &layout, 17);
-        let mut h = WaveBlockG::zeros(&layout);
-        let mut s = WaveBlockG::zeros(&layout);
-        for _ in 0..2 {
-            plan.apply_hs(&SerialComm, &psi, &mut h, Some(&mut s))
-                .unwrap();
+    for variant in [FftVariant::A, FftVariant::C] {
+        for n_threads in [1usize, 2, 4] {
+            let cfg = TimedConfig {
+                variant,
+                n_threads,
+                batch_size: 1,
+                skip_mode: SkipMode::FirstTwoAxes,
+                backend: tenro_bench_fft::FftBackendKind::RustFft,
+                nranks: 1,
+                rank: 0,
+            };
+            let mut plan =
+                TimedHpsiPlan::new(geometry.clone(), potential.clone(), projectors.clone(), cfg)
+                    .unwrap();
+            let layout = plan.layout().clone();
+            let psi = WaveBlockG::synthetic_real_gamma(&stored, &layout, 17);
+            let mut h = WaveBlockG::zeros(&layout);
+            let mut s = WaveBlockG::zeros(&layout);
+            for _ in 0..2 {
+                plan.apply_hs(&SerialComm, &psi, &mut h, Some(&mut s))
+                    .unwrap();
+            }
+            let with_s = measure(|| {
+                plan.apply_hs(&SerialComm, &psi, &mut h, Some(&mut s))
+                    .unwrap();
+            });
+            let h_only = measure(|| {
+                plan.apply_hs(&SerialComm, &psi, &mut h, None).unwrap();
+            });
+            assert_eq!(
+                with_s, 0,
+                "apply_hs with S allocated for variant {variant:?} with {n_threads} threads"
+            );
+            assert_eq!(
+                h_only, 0,
+                "apply_hs H-only allocated for variant {variant:?} with {n_threads} threads"
+            );
         }
-        let with_s = measure(|| {
-            plan.apply_hs(&SerialComm, &psi, &mut h, Some(&mut s))
-                .unwrap();
-        });
-        let h_only = measure(|| {
-            plan.apply_hs(&SerialComm, &psi, &mut h, None).unwrap();
-        });
-        assert_eq!(
-            with_s, 0,
-            "apply_hs with S allocated with {n_threads} threads"
-        );
-        assert_eq!(
-            h_only, 0,
-            "apply_hs H-only allocated with {n_threads} threads"
-        );
     }
 }
