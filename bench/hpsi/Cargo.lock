@@ -1289,6 +1289,7 @@ dependencies = [
 name = "tenro-bench-fft"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "num-complex",
  "tenferro-cpu",
  "tenferro-fft",
