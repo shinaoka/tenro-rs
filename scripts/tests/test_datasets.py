@@ -391,19 +391,11 @@ datasets = ["si-paw-pbe"]
         attempts: list[str] = []
         sleeps: list[float] = []
 
-        class FakeResponse(io.BytesIO):
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.close()
-                return False
-
         def fake_urlopen(request, timeout):
             attempts.append(request.full_url)
             if request.full_url == "https://example.invalid/primary.UPF":
                 raise urllib.error.URLError("connection refused")
-            return FakeResponse(payload)
+            return io.BytesIO(payload)
 
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -504,17 +496,9 @@ datasets = ["si-paw-pbe"]
         cache = self.root / "cache"
         attempts: list[str] = []
 
-        class FakeResponse(io.BytesIO):
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.close()
-                return False
-
         def fake_urlopen(request, timeout):
             attempts.append(request.full_url)
-            return FakeResponse(b"wrong payload\n")
+            return io.BytesIO(b"wrong payload\n")
 
         with (
             mock.patch.object(module.urllib.request, "urlopen", side_effect=fake_urlopen),
@@ -527,6 +511,97 @@ datasets = ["si-paw-pbe"]
         self.assertEqual(attempts, ["https://example.invalid/primary.UPF"])
         self.assertFalse((cache / "Si.pw-mt_fhi.UPF").exists())
         self.assertEqual(list(cache.glob("*.tmp")), [])
+
+    def test_sources_state_saved_before_a_later_failure_and_kept_on_rerun(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        module = self.load_script_module()
+        payload = b"fixture dataset\n"
+        digest = hashlib.sha256(payload).hexdigest()
+        self.replace_in_dataset(
+            "si-nc-lda",
+            'url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pw-mt_fhi.UPF"',
+            'url = "https://example.invalid/good.UPF"',
+        )
+        self.replace_in_dataset(
+            "si-nc-lda",
+            'sha256 = "6af85a098ae3dbc4b76c3995bda941d2b67950df43d4a4c3dc7db41bae27e35c"',
+            f'sha256 = "{digest}"',
+        )
+        self.replace_in_dataset(
+            "si-paw-pbe",
+            'url = "https://pseudopotentials.quantum-espresso.org/upf_files/Si.pbe-n-kjpaw_psl.1.0.0.UPF"',
+            'url = "https://example.invalid/bad.UPF"',
+        )
+        cache = self.root / "cache"
+
+        def fake_urlopen(request, timeout):
+            if request.full_url == "https://example.invalid/good.UPF":
+                return io.BytesIO(payload)
+            raise urllib.error.URLError("connection refused")
+
+        args = [
+            "--manifest",
+            str(self.manifest),
+            "--calculations",
+            str(self.calculations),
+            "--cache",
+            str(cache),
+        ]
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(module.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.object(module.time, "sleep", side_effect=lambda _delay: None),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            result = module.main([*args, "--only", "si-nc-lda,si-paw-pbe"])
+        self.assertEqual(result, 1)
+        self.assertIn("si-paw-pbe: download failed for", stderr.getvalue())
+        state = json.loads((cache / "sources.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            state["si-nc-lda"],
+            {"filename": "Si.pw-mt_fhi.UPF", "url": "https://example.invalid/good.UPF"},
+        )
+        self.assertNotIn("si-paw-pbe", state)
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(
+                module.urllib.request,
+                "urlopen",
+                side_effect=AssertionError("cached file must not be downloaded"),
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(io.StringIO()),
+        ):
+            result = module.main([*args, "--only", "si-nc-lda"])
+        self.assertEqual(result, 0)
+        self.assertIn(
+            "fetch-datasets: si-nc-lda: cached (source https://example.invalid/good.UPF)",
+            stdout.getvalue(),
+        )
+        state = json.loads((cache / "sources.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            state["si-nc-lda"],
+            {"filename": "Si.pw-mt_fhi.UPF", "url": "https://example.invalid/good.UPF"},
+        )
+
+    def test_state_file_name_is_reserved(self) -> None:
+        self.replace_in_dataset(
+            "si-nc-lda",
+            'filename = "Si.pw-mt_fhi.UPF"',
+            'filename = "sources.json"',
+        )
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "fetch-datasets: dataset si-nc-lda: filename sources.json is reserved for the cache state file",
+            result.stderr,
+        )
 
     def test_fallback_urls_are_validated(self) -> None:
         self.replace_in_dataset(

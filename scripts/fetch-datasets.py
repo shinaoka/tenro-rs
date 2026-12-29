@@ -37,6 +37,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST = REPO_ROOT / "datasets" / "manifest.toml"
 DEFAULT_CALCULATIONS = REPO_ROOT / "datasets" / "calculations.toml"
+SOURCES_FILE = "sources.json"
 
 FIRST_SET = ("Si", "O", "Al", "Fe", "Ti")
 STAGE4_ELEMENTS = ("Cu", "Sr", "V")
@@ -202,6 +203,8 @@ def validate(
         if isinstance(filename, str):
             if not filename.strip() or Path(filename).name != filename or filename in (".", ".."):
                 errors.append(f"{label}: filename must be a plain file name")
+            elif filename == SOURCES_FILE:
+                errors.append(f"{label}: filename {filename} is reserved for the cache state file")
             elif filename in seen_filenames:
                 errors.append(f"{label}: duplicate filename {filename}")
             else:
@@ -362,7 +365,6 @@ def sha256_file(path: Path) -> str:
 DOWNLOAD_ATTEMPTS = 3
 DOWNLOAD_TIMEOUT = 60
 RETRY_DELAYS = (5, 15)
-SOURCES_FILE = "sources.json"
 
 
 def entry_urls(entry: dict) -> list[str]:
@@ -438,7 +440,19 @@ def load_sources(path: Path) -> dict[str, dict]:
 
 def save_sources(path: Path, sources: dict[str, dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(sources, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    os.close(fd)
+    temporary = Path(temporary_name)
+    try:
+        temporary.write_text(
+            json.dumps(sources, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, path)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -497,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
             if result == "fetched":
                 fetched += 1
                 sources[dataset_id] = {"filename": entry["filename"], "url": url}
+                save_sources(sources_path, sources)
                 print(f"fetch-datasets: {dataset_id}: fetched from {url}")
             else:
                 cached += 1
@@ -505,7 +520,6 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"fetch-datasets: {dataset_id}: cached (source {previous['url']})")
                 else:
                     print(f"fetch-datasets: {dataset_id}: cached")
-        save_sources(sources_path, sources)
         print(
             f"fetch-datasets: ok: {len(selected)} datasets "
             f"({fetched} fetched, {cached} cached) in {cache}"
