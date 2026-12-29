@@ -19,6 +19,16 @@
 //! UPF lengths are in bohr and energies in Ry. The reader converts energies to
 //! Hartree and stores true radial functions (not multiplied by `r` or by
 //! `4 pi r^2`).
+//!
+//! # Checks
+//!
+//! For every pair with equal `(l, j)` the integral of `Q^0_ij` must agree with
+//! `PP_Q_ij` within
+//! `1e-4 * max(|PP_Q_ij|, sqrt(|PP_Q_ii * PP_Q_jj|))`; when all three entries
+//! are zero the integral itself must be at most `1e-4`. `PP_Q` is the analytic
+//! normalization of the shape function while the tabulated `Q^0` is that shape
+//! on a coarser radial grid, so their grid integrals differ by a small common
+//! factor. The scale-invariant bound is unchanged when a projector is rescaled.
 
 use std::borrow::Cow;
 use std::f64::consts::PI;
@@ -1336,13 +1346,21 @@ fn run_checks(
                             source: error,
                         })?;
                 let expected = pp_q[i * channels + j];
+                let diagonal_i = pp_q[i * channels + i];
+                let diagonal_j = pp_q[j * channels + j];
                 let residual = (integral - expected).abs();
-                if residual > 1e-4 {
+                let scale = expected.abs().max((diagonal_i * diagonal_j).abs().sqrt());
+                let tolerance = if expected == 0.0 && diagonal_i == 0.0 && diagonal_j == 0.0 {
+                    1e-4
+                } else {
+                    1e-4 * scale
+                };
+                if residual > tolerance {
                     return Err(check_failed(
                         element,
                         "integral of Q^0 against PP_Q",
                         residual,
-                        1e-4,
+                        tolerance,
                     ));
                 }
             }

@@ -602,6 +602,72 @@ fn us_fixture(q_override: Option<f64>, legacy_polynomial: bool) -> String {
     )
 }
 
+fn two_channel_us_fixture(channel_scales: [f64; 2], q0_12_factor: f64) -> String {
+    let (r, rab, grid) = linear_grid(21, 0.25, 4.25);
+    let local: Vec<f64> = r.iter().map(|&radius| -2.0 / radius).collect();
+    let rhoatom = normalized_rhoatom(&grid, 1.0);
+    let shape: Vec<f64> = r
+        .iter()
+        .map(|&radius| radius * radius * (-radius * radius).exp())
+        .collect();
+    let integral = grid.integrate(&shape).unwrap();
+    let amplitudes = [[1.0, 0.4], [0.4, 0.8]];
+    let mut pp_q = Vec::with_capacity(4);
+    for i in 0..2 {
+        for j in 0..2 {
+            pp_q.push(
+                amplitudes[i][j] * channel_scales[i] * channel_scales[j] * integral * (1.0 - 5e-5),
+            );
+        }
+    }
+    let scaled_beta = |channel: usize| -> Vec<f64> {
+        let scale = channel_scales[channel];
+        r.iter()
+            .map(|&radius| scale * radius * (-radius * radius).exp())
+            .collect()
+    };
+    let q0_values = |i: usize, j: usize, factor: f64| -> Vec<f64> {
+        let scale = channel_scales[i] * channel_scales[j] * amplitudes[i][j] * factor;
+        shape.iter().map(|&value| scale * value).collect()
+    };
+    format!(
+        r#"<UPF version="2.0.1">
+  <PP_HEADER element="H" pseudo_type="USPP" relativistic="scalar"
+    is_ultrasoft="true" is_paw="false" is_coulomb="false" has_so="false"
+    has_wfc="false" has_gipaw="false" core_correction="false" functional="PBE"
+    z_valence="1.0" l_max="0" l_max_rho="0" l_local="0" mesh_size="21"
+    number_of_wfc="0" number_of_proj="2"/>
+  <PP_MESH mesh="21">
+    <PP_R>{}</PP_R>
+    <PP_RAB>{}</PP_RAB>
+  </PP_MESH>
+  <PP_LOCAL>{}</PP_LOCAL>
+  <PP_NONLOCAL>
+    <PP_BETA.1 index="1" label="S" angular_momentum="0" cutoff_radius_index="15">{}</PP_BETA.1>
+    <PP_BETA.2 index="2" label="S" angular_momentum="0" cutoff_radius_index="15">{}</PP_BETA.2>
+    <PP_DIJ>0.5 0.0 0.0 0.6</PP_DIJ>
+    <PP_AUGMENTATION q_with_l="true" nqf="0" nqlc="1" cutoff_r_index="19">
+      <PP_Q>{}</PP_Q>
+      <PP_QIJL.1.1.0 first_index="1" second_index="1" composite_index="1" angular_momentum="0">{}</PP_QIJL.1.1.0>
+      <PP_QIJL.1.2.0 first_index="1" second_index="2" composite_index="2" angular_momentum="0">{}</PP_QIJL.1.2.0>
+      <PP_QIJL.2.2.0 first_index="2" second_index="2" composite_index="3" angular_momentum="0">{}</PP_QIJL.2.2.0>
+    </PP_AUGMENTATION>
+  </PP_NONLOCAL>
+  <PP_RHOATOM>{}</PP_RHOATOM>
+</UPF>"#,
+        format_values(&r),
+        format_values(&rab),
+        format_values(&local),
+        format_values(&scaled_beta(0)),
+        format_values(&scaled_beta(1)),
+        format_values(&pp_q),
+        format_values(&q0_values(0, 0, 1.0)),
+        format_values(&q0_values(0, 1, q0_12_factor)),
+        format_values(&q0_values(1, 1, 1.0)),
+        format_values(&rhoatom),
+    )
+}
+
 #[test]
 fn reads_ultrasoft_and_legacy_qij_with_polynomial_coefficients() {
     let species = from_str(&us_fixture(None, false)).expect("US QIJL file");
@@ -672,6 +738,103 @@ fn ultrasoft_q_check_fails_for_inconsistent_pp_q() {
             ..
         }
     ));
+}
+
+#[test]
+fn pp_q_check_is_invariant_under_projector_rescaling() {
+    let species = from_str(&two_channel_us_fixture([1.0, 1.0], 1.0)).expect("unscaled fixture");
+    let scale = 1e4;
+    let scaled = from_str(&two_channel_us_fixture([1.0, scale], 1.0)).expect("rescaled projector");
+    assert_eq!(species.projectors.len(), 2);
+    assert_eq!(scaled.projectors.len(), 2);
+    for (base, rescaled) in species.projectors[1]
+        .radial
+        .iter()
+        .zip(&scaled.projectors[1].radial)
+    {
+        assert!((rescaled - scale * base).abs() <= scale * base.abs() * 1e-12);
+    }
+}
+
+#[test]
+fn pp_q_check_refuses_a_wrong_factor_in_one_q0_pair() {
+    let text = two_channel_us_fixture([1.0, 1.0], 1.0);
+    let text = map_section_numbers(&text, "PP_QIJL.1.2.0", |_, value| 1.01 * value);
+    let error = from_str(&text).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "integral of Q^0 against PP_Q",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn pp_q_check_zero_case_bounds_the_integral_itself() {
+    let base = two_channel_us_fixture([1.0, 1.0], 1.0);
+    let zero = map_section_numbers(&base, "PP_Q", |_, _| 0.0);
+    let zero = map_section_numbers(&zero, "PP_QIJL.1.1.0", |_, _| 0.0);
+    let zero = map_section_numbers(&zero, "PP_QIJL.1.2.0", |_, _| 0.0);
+    let zero = map_section_numbers(&zero, "PP_QIJL.2.2.0", |_, _| 0.0);
+    from_str(&zero).expect("zero Q^0 and zero PP_Q");
+
+    let nonzero = map_section_numbers(
+        &zero,
+        "PP_QIJL.1.1.0",
+        |index, value| {
+            if index == 5 { 1.0 } else { value }
+        },
+    );
+    let error = from_str(&nonzero).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UpfError::CheckFailed {
+                check: "integral of Q^0 against PP_Q",
+                value,
+                tolerance,
+                ..
+            } if value > 1e-4 && (tolerance - 1e-4).abs() < 1e-15
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn cached_augmented_files_still_pass_the_pp_q_check() {
+    let names = [
+        "Al.pbe-n-kjpaw_psl.1.0.0.UPF",
+        "Al.pbe-n-rrkjus_psl.1.0.0.UPF",
+        "Cu.pbe-dn-kjpaw_psl.1.0.0.UPF",
+        "Cu.pbe-dn-rrkjus_psl.1.0.0.UPF",
+        "Fe.pbe-sp-van_ak.UPF",
+        "Fe.pbe-spn-kjpaw_psl.1.0.0.UPF",
+        "Fe.pbe-spn-rrkjus_psl.1.0.0.UPF",
+        "O.pbe-n-kjpaw_psl.1.0.0.UPF",
+        "O.pbe-n-rrkjus_psl.1.0.0.UPF",
+        "O.pbe-van_ak.UPF",
+        "Pt.rel-pbe-n-rrkjus_psl.1.0.0.UPF",
+        "Si.pbe-n-kjpaw_psl.1.0.0.UPF",
+        "Si.pbe-n-rrkjus_psl.1.0.0.UPF",
+        "Si.pz-n-kjpaw_psl.0.1.UPF",
+        "Si.pz-n-rrkjus_psl.0.1.UPF",
+        "Sr.pbe-spn-kjpaw_psl.1.0.0.UPF",
+        "Sr.pbe-spn-rrkjus_psl.1.0.0.UPF",
+        "Ti.pbe-spn-kjpaw_psl.1.0.0.UPF",
+        "Ti.pbe-spn-rrkjus_psl.1.0.0.UPF",
+        "V.pbe-spnl-kjpaw_psl.1.0.0.UPF",
+        "V.pbe-spnl-rrkjus_psl.1.0.0.UPF",
+    ];
+    for name in names {
+        let Ok(path) = dataset::find(name) else {
+            continue;
+        };
+        from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
 }
 
 fn paw_fixture(projector_scale: f64) -> String {
