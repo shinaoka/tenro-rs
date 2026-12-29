@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TENRO_DATASET_CACHE: ${{ github.workspace }}/../tenro-datasets
+      TENRO_REQUIRE_ALL_DATASETS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

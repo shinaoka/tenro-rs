@@ -906,10 +906,6 @@ fn cached_augmented_files_still_pass_the_pp_q_check() {
             Err(error) => eprintln!("skipping: dataset {name} is not cached ({error})"),
         }
     }
-    assert!(
-        checked > 0,
-        "no cached augmented dataset files were checked"
-    );
     eprintln!("checked {checked} cached augmented dataset files");
 }
 
@@ -930,6 +926,10 @@ fn reads_jth_v2_files_when_directory_is_set() {
             from_file_with_warnings(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(species.kind, DatasetKind::Paw, "{name}");
         assert!(species.paw.is_some(), "{name}");
+        assert!(
+            warnings.is_empty(),
+            "{name}: unexpected warnings: {warnings:?}"
+        );
         eprintln!(
             "{name}: read with {} warnings: {warnings:?}",
             warnings.len()
@@ -1056,6 +1056,7 @@ fn two_channel_paw_fixture(
     diagonal_multipole_factor: f64,
     cross_pp_q: f64,
     cross_multipole_residual: f64,
+    diagonal_pp_q_factor: f64,
 ) -> String {
     let (r, rab, grid) = linear_grid(21, 0.25, 4.25);
     let local: Vec<f64> = r.iter().map(|&radius| -2.0 / radius).collect();
@@ -1106,8 +1107,13 @@ fn two_channel_paw_fixture(
             .collect();
         integrate_odd_prefix(&grid, &values, cutoff_count)
     };
-    let pp_q = [pp_q_pair(0, 0), cross_pp_q, cross_pp_q, pp_q_pair(1, 1)];
-    let qijl_l0 = |i: usize| -> Vec<f64> {
+    let pp_q = [
+        diagonal_pp_q_factor * pp_q_pair(0, 0),
+        cross_pp_q,
+        cross_pp_q,
+        pp_q_pair(1, 1),
+    ];
+    let base_qijl_l0 = |i: usize| -> Vec<f64> {
         r.iter()
             .enumerate()
             .map(|(index, &radius)| {
@@ -1119,8 +1125,15 @@ fn two_channel_paw_fixture(
             })
             .collect()
     };
+    let qijl_l0 = |i: usize| -> Vec<f64> {
+        let factor = if i == 0 { diagonal_pp_q_factor } else { 1.0 };
+        base_qijl_l0(i)
+            .iter()
+            .map(|&value| factor * value)
+            .collect()
+    };
     let qijl_l2 = |i: usize| -> Vec<f64> {
-        qijl_l0(i)
+        base_qijl_l0(i)
             .iter()
             .map(|&value| diagonal_multipole_factor * value)
             .collect()
@@ -1467,7 +1480,7 @@ fn paw_multipole_check_is_invariant_under_channel_rescaling() {
     // 1.0005 puts it at about 1.5e-4 * S (fails).
     for (factor, should_pass) in [(1.0002, true), (1.0005, false)] {
         for scales in [[1.0, 1.0], [1e4, 1.0], [1e-6, 1.0]] {
-            let text = two_channel_paw_fixture(scales, factor, 0.0, 0.0);
+            let text = two_channel_paw_fixture(scales, factor, 0.0, 0.0, 1.0);
             let result = from_str(&text);
             if should_pass {
                 result
@@ -1490,8 +1503,36 @@ fn paw_multipole_check_is_invariant_under_channel_rescaling() {
 }
 
 #[test]
+fn paw_pp_q_check_is_invariant_under_channel_rescaling_with_nonzero_scale() {
+    // Factor 1.0002 puts the PP_Q residual at about 5.4e-5 * S (passes);
+    // 1.0005 puts it at about 1.35e-4 * S (fails).
+    for (factor, should_pass) in [(1.0002, true), (1.0005, false)] {
+        for scales in [[1.0, 1.0], [1e4, 1.0], [1e-6, 1.0]] {
+            let text = two_channel_paw_fixture(scales, 1.0, 0.0, 0.0, factor);
+            let result = from_str(&text);
+            if should_pass {
+                result
+                    .unwrap_or_else(|error| panic!("scales {scales:?}, factor {factor}: {error}"));
+            } else {
+                let error = result.expect_err("PP_Q residual above tolerance");
+                assert!(
+                    matches!(
+                        error,
+                        UpfError::CheckFailed {
+                            check: "PP_Q against partial-wave difference",
+                            ..
+                        }
+                    ),
+                    "scales {scales:?}, factor {factor}: {error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn paw_multipole_check_refuses_a_wrong_factor_in_one_multipole() {
-    let text = two_channel_paw_fixture([1.0, 1.0], 1.01, 0.0, 0.0);
+    let text = two_channel_paw_fixture([1.0, 1.0], 1.01, 0.0, 0.0, 1.0);
     let error = from_str(&text).unwrap_err();
     assert!(
         matches!(
@@ -1541,9 +1582,9 @@ fn paw_partial_wave_checks_use_one_over_1e4_when_the_scale_is_zero() {
 }
 
 #[test]
-fn paw_pp_q_and_multipole_checks_pin_the_partial_wave_scale() {
+fn paw_cross_pair_checks_use_one_over_1e4_when_the_scale_is_zero() {
     // Cross pair with S = 0: PP_Q is nonzero, so the PP_Q check must reject it.
-    let error = from_str(&two_channel_paw_fixture([1.0, 1.0], 1.0, 2e-4, 0.0)).unwrap_err();
+    let error = from_str(&two_channel_paw_fixture([1.0, 1.0], 1.0, 2e-4, 0.0, 1.0)).unwrap_err();
     assert!(
         matches!(
             error,
@@ -1555,7 +1596,7 @@ fn paw_pp_q_and_multipole_checks_pin_the_partial_wave_scale() {
         "{error:?}"
     );
     // A nonzero cross multipole is rejected against the same S = 0 rule.
-    let error = from_str(&two_channel_paw_fixture([1.0, 1.0], 1.0, 0.0, 2e-4)).unwrap_err();
+    let error = from_str(&two_channel_paw_fixture([1.0, 1.0], 1.0, 0.0, 2e-4, 1.0)).unwrap_err();
     assert!(
         matches!(
             error,
