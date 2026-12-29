@@ -364,13 +364,13 @@ struct OverBandsState {
 
 enum PlanBatches {
     InsideFft {
-        engine: PencilEngine,
+        engine: Box<PencilEngine>,
         full_batch: Box<PencilBatch>,
         rem_batch: Option<Box<PencilBatch>>,
     },
     OverBands {
         batches: Vec<OverBandsBatch>,
-        state: OverBandsState,
+        state: Box<OverBandsState>,
     },
 }
 
@@ -503,8 +503,7 @@ impl VariantBPlan {
                     &mut engine,
                 ),
             )?);
-            let g_decomp =
-                compute_g_decomp(&full_batch.plan.output_pencil(), nranks, [n0, n1, n2])?;
+            let g_decomp = compute_g_decomp(full_batch.plan.output_pencil(), nranks, [n0, n1, n2])?;
             full_batch.build_exchange(&map, &g_layout, &g_decomp)?;
             let rem_lanes = n_lanes_total % full_batch_size;
             let rem_batch = if rem_lanes > 0 {
@@ -518,7 +517,7 @@ impl VariantBPlan {
                 None
             };
             PlanBatches::InsideFft {
-                engine,
+                engine: Box::new(engine),
                 full_batch,
                 rem_batch,
             }
@@ -573,7 +572,7 @@ impl VariantBPlan {
             over_band_pencils = Some((r_pencil.clone(), g_pencil.clone()));
             PlanBatches::OverBands {
                 batches,
-                state: OverBandsState {
+                state: Box::new(OverBandsState {
                     pool,
                     engines,
                     executors,
@@ -581,7 +580,7 @@ impl VariantBPlan {
                     groups,
                     g_dims: g_pencil.local_shape_logical(),
                     r_dims: r_pencil.local_shape_logical(),
-                },
+                }),
             }
         };
 
