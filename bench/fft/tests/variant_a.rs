@@ -4,7 +4,8 @@ use num_complex::Complex64;
 use tenro_bench_fft::{
     Comm, DurationSummary, FftBackendKind, FftBenchError, GDistributedLayout, GSphere,
     RoundTripTiming, SerialComm, SimulatedComm, SkipMode, ThreadingMode, VariantAConfig,
-    VariantAPlan, WaveBlockG, reference::apply_v_loc_dense, synthetic_coeff, synthetic_potential,
+    VariantAPlan, WaveBlockG, WavefunctionMode, reference::apply_v_loc_dense, synthetic_coeff,
+    synthetic_potential,
 };
 
 fn build_global_psi(sphere: &GSphere, n_bands: usize, seed: u64) -> Vec<Complex64> {
@@ -116,6 +117,7 @@ fn all_skip_modes_match_dense_reference_and_exact_line_audit() {
                     n_threads: 1,
                     batch_size,
                     backend: FftBackendKind::RustFft,
+                    mode: WavefunctionMode::Full,
                 };
                 let mut plan =
                     VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();
@@ -234,6 +236,7 @@ fn threading_modes_and_auto_rule_match_dense_reference() {
                         n_threads: 4,
                         batch_size,
                         backend: FftBackendKind::RustFft,
+                        mode: WavefunctionMode::Full,
                     };
                     let mut plan =
                         VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, cfg).unwrap();
@@ -286,6 +289,7 @@ fn multi_rank_simulated_comm_matches_dense_including_more_ranks_than_bands() {
                                         n_threads: 2,
                                         batch_size: 2,
                                         backend: FftBackendKind::RustFft,
+                                        mode: WavefunctionMode::Full,
                                     };
                                     let mut plan = VariantAPlan::new(
                                         sphere.clone(),
@@ -358,6 +362,7 @@ fn bitwise_reproducibility_and_plan_cache_reuse_and_benchmark_timings() {
                         n_threads: 2,
                         batch_size: 2,
                         backend: FftBackendKind::RustFft,
+                        mode: WavefunctionMode::Full,
                     };
                     let mut plan =
                         VariantAPlan::new(sphere.clone(), layout.clone(), v_real, cfg).unwrap();
@@ -422,6 +427,7 @@ fn load_imbalance_wait_is_reported_separately_from_transpose_when_nranks_exceeds
                         n_threads: 1,
                         batch_size: 1,
                         backend: FftBackendKind::RustFft,
+                        mode: WavefunctionMode::Full,
                     };
                     let mut plan = VariantAPlan::new(sphere.clone(), layout, v_real, cfg).unwrap();
                     let n_bands_local = plan.band_distribution().n_bands_local();
@@ -552,6 +558,7 @@ fn auto_threading_resolves_uniformly_across_ranks_with_uneven_bands() {
                                 n_threads,
                                 batch_size: 2,
                                 backend: FftBackendKind::RustFft,
+                                mode: WavefunctionMode::Full,
                             };
                             let mut plan =
                                 VariantAPlan::new(sphere.clone(), layout.clone(), v_real, cfg)
@@ -613,4 +620,211 @@ fn simulated_comm_count_mismatch_returns_error_without_hanging() {
         "rank 1 should report count mismatch error, got {:?}",
         results[1]
     );
+}
+
+#[test]
+fn real_gamma_half_sphere_matches_full_sphere_dense_reference() {
+    let box_dims = [8, 8, 8];
+    let full = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let half = full.real_gamma_half().unwrap();
+    let v_real = synthetic_potential(box_dims, 211);
+
+    // Map full-sphere G vector -> index.
+    let mut full_index = std::collections::BTreeMap::new();
+    for (idx, &g) in full.g_vecs().iter().enumerate() {
+        full_index.insert(g, idx);
+    }
+
+    for n_bands in [1usize, 2, 3, 5] {
+        let layout = GDistributedLayout::new(&half, n_bands, 1, 0).unwrap();
+        let psi = WaveBlockG::synthetic_real_gamma(&half, &layout, 211);
+        let mut out = WaveBlockG::zeros(&layout);
+        let comm = SerialComm;
+
+        // Build the full-sphere coefficients (Hermitian partners) and the dense reference.
+        let n_g_full = full.n_g();
+        let mut psi_full = vec![Complex64::new(0.0, 0.0); n_g_full * n_bands];
+        for band in 0..n_bands {
+            for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
+                let g = half.g_vecs()[g_idx];
+                let c = psi.band_slice(band)[lg];
+                let ip = full_index[&g];
+                psi_full[band * n_g_full + ip] = c;
+                if g != [0, 0, 0] {
+                    let im = full_index[&[-g[0], -g[1], -g[2]]];
+                    psi_full[band * n_g_full + im] = c.conj();
+                }
+            }
+        }
+        let ref_full = apply_v_loc_dense(&full, &v_real, &psi_full, n_bands).unwrap();
+
+        for skip_mode in SkipMode::ALL {
+            let per_axis = full.line_counts(skip_mode).active_per_axis;
+            for batch_size in [1usize, 2, 4] {
+                for threading in [ThreadingMode::OverBands, ThreadingMode::InsideFft] {
+                    let expected_lanes = n_bands.div_ceil(2);
+                    let expected = [
+                        per_axis[0] * expected_lanes,
+                        per_axis[1] * expected_lanes,
+                        per_axis[2] * expected_lanes,
+                    ];
+                    let cfg = VariantAConfig {
+                        skip_mode,
+                        threading,
+                        n_threads: 2,
+                        batch_size,
+                        backend: FftBackendKind::RustFft,
+                        mode: WavefunctionMode::RealGamma,
+                    };
+                    let mut plan =
+                        VariantAPlan::new(half.clone(), layout.clone(), &v_real, cfg).unwrap();
+                    let (_, audit) = plan
+                        .apply_timed_with_line_audit(&comm, &psi, &mut out)
+                        .unwrap();
+                    assert_eq!(
+                        audit[0], expected,
+                        "gamma n_bands={n_bands} skip={skip_mode:?} batch={batch_size}: fwd audit"
+                    );
+                    assert_eq!(audit[1], expected, "gamma bwd audit");
+                    for band in 0..n_bands {
+                        for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
+                            let g = half.g_vecs()[g_idx];
+                            let want = ref_full[band * n_g_full + full_index[&g]];
+                            let got = out.band_slice(band)[lg];
+                            assert!(
+                                (got - want).norm() < 1e-12,
+                                "gamma n_bands={n_bands} skip={skip_mode:?} batch={batch_size} threading={threading:?} band={band} g={g:?}: got {got:?} want {want:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_rank_real_gamma_matches_dense_reference() {
+    let box_dims = [8, 8, 8];
+    let full = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let half = full.real_gamma_half().unwrap();
+    let v_real = synthetic_potential(box_dims, 223);
+    let mut full_index = std::collections::BTreeMap::new();
+    for (idx, &g) in full.g_vecs().iter().enumerate() {
+        full_index.insert(g, idx);
+    }
+    let n_g_full = full.n_g();
+
+    for n_bands in [3usize, 5] {
+        let mut psi_full = vec![Complex64::new(0.0, 0.0); n_g_full * n_bands];
+        for band in 0..n_bands {
+            for &g in half.g_vecs() {
+                let mut c = synthetic_coeff(g, band, 223);
+                if g == [0, 0, 0] {
+                    c.im = 0.0;
+                }
+                let ip = full_index[&g];
+                psi_full[band * n_g_full + ip] = c;
+                if g != [0, 0, 0] {
+                    let im = full_index[&[-g[0], -g[1], -g[2]]];
+                    psi_full[band * n_g_full + im] = c.conj();
+                }
+            }
+        }
+        let ref_full = apply_v_loc_dense(&full, &v_real, &psi_full, n_bands).unwrap();
+
+        for nranks in [2usize, 3] {
+            let comms = SimulatedComm::group(nranks).unwrap();
+            let results: Vec<(GDistributedLayout, WaveBlockG)> = std::thread::scope(|s| {
+                let handles: Vec<_> = comms
+                    .into_iter()
+                    .map(|comm| {
+                        let half = half.clone();
+                        let v_real = &v_real;
+                        s.spawn(move || {
+                            let rank = comm.rank();
+                            let layout =
+                                GDistributedLayout::new(&half, n_bands, nranks, rank).unwrap();
+                            let psi = WaveBlockG::synthetic_real_gamma(&half, &layout, 223);
+                            let mut out = WaveBlockG::zeros(&layout);
+                            let cfg = VariantAConfig {
+                                skip_mode: SkipMode::FirstTwoAxes,
+                                threading: ThreadingMode::OverBands,
+                                n_threads: 2,
+                                batch_size: 2,
+                                backend: FftBackendKind::RustFft,
+                                mode: WavefunctionMode::RealGamma,
+                            };
+                            let mut plan =
+                                VariantAPlan::new(half.clone(), layout.clone(), v_real, cfg)
+                                    .unwrap();
+                            plan.apply_timed(&comm, &psi, &mut out).unwrap();
+                            (layout, out)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for (layout, out) in &results {
+                for band in 0..n_bands {
+                    for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
+                        let g = half.g_vecs()[g_idx];
+                        let got = out.band_slice(band)[lg];
+                        let want = ref_full[band * n_g_full + full_index[&g]];
+                        assert!(
+                            (got - want).norm() < 1e-12,
+                            "variant a gamma nranks={nranks} n_bands={n_bands} rank={} band={band}: got {got:?} want {want:?}",
+                            layout.rank()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_threading_at_gamma_uses_packed_lane_count() {
+    let box_dims = [8, 8, 8];
+    let full = GSphere::new(box_dims, GSphere::standard_radius(box_dims)).unwrap();
+    let half = full.real_gamma_half().unwrap();
+    let v_real = synthetic_potential(box_dims, 157);
+    let nranks = 2;
+    let n_threads = 4;
+
+    // 7 bands -> max 4 local bands -> 2 packed lanes < 4 threads: InsideFft.
+    // 13 bands -> max 7 local bands -> 4 packed lanes >= 4 threads: OverBands.
+    for (n_bands, expected_mode) in [
+        (7usize, ThreadingMode::InsideFft),
+        (13usize, ThreadingMode::OverBands),
+    ] {
+        let comms = SimulatedComm::group(nranks).unwrap();
+        let effective: Vec<ThreadingMode> = std::thread::scope(|s| {
+            let handles: Vec<_> = comms
+                .into_iter()
+                .map(|comm| {
+                    let half = half.clone();
+                    let v_real = &v_real;
+                    s.spawn(move || {
+                        let rank = comm.rank();
+                        let layout = GDistributedLayout::new(&half, n_bands, nranks, rank).unwrap();
+                        let cfg = VariantAConfig {
+                            skip_mode: SkipMode::FirstTwoAxes,
+                            threading: ThreadingMode::Auto,
+                            n_threads,
+                            batch_size: 2,
+                            backend: FftBackendKind::RustFft,
+                            mode: WavefunctionMode::RealGamma,
+                        };
+                        let plan = VariantAPlan::new(half.clone(), layout, v_real, cfg).unwrap();
+                        plan.effective_threading()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for mode in effective {
+            assert_eq!(mode, expected_mode, "n_bands={n_bands}");
+        }
+    }
 }

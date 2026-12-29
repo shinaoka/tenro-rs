@@ -348,6 +348,33 @@ impl GSphere {
         self.g_max
     }
 
+    /// Build the stored half sphere for real Γ wavefunctions: one of each
+    /// pair `±G` is kept (whole sticks except the origin stick, where only
+    /// `g0 >= 0` is kept) plus the origin `G = 0`.
+    pub fn real_gamma_half(&self) -> Result<Self, FftBenchError> {
+        let mut half = Vec::with_capacity(self.g_vecs.len() / 2 + 1);
+        for &g in &self.g_vecs {
+            let keep = g[2] > 0 || (g[2] == 0 && g[1] > 0) || (g[2] == 0 && g[1] == 0 && g[0] >= 0);
+            if keep {
+                half.push(g);
+            }
+        }
+        Self::from_g_vecs(self.box_dims, self.radius, half)
+    }
+
+    /// Expand a stored real-Γ half sphere back to the full integer sphere by
+    /// adding every partner `-G` (the origin is kept once).
+    pub fn expand_real_gamma(&self) -> Result<Self, FftBenchError> {
+        let mut full = Vec::with_capacity(self.g_vecs.len() * 2);
+        for &g in &self.g_vecs {
+            full.push(g);
+            if g != [0, 0, 0] {
+                full.push([-g[0], -g[1], -g[2]]);
+            }
+        }
+        Self::from_g_vecs(self.box_dims, self.radius, full)
+    }
+
     /// Exact 1D FFT line counts per axis for the given [`SkipMode`].
     pub fn line_counts(&self, skip_mode: SkipMode) -> LineCounts {
         let [n0, n1, n2] = self.box_dims;

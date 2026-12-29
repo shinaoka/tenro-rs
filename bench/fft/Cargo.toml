@@ -24,14 +24,27 @@ name = "mpi_variant_a"
 path = "tests/mpi_variant_a.rs"
 required-features = ["mpi"]
 
+[[test]]
+name = "mpi_variant_b"
+path = "tests/mpi_variant_b.rs"
+required-features = ["mpi"]
+
+[[test]]
+name = "fftw_variant_a"
+path = "tests/fftw_variant_a.rs"
+required-features = ["fftw"]
+
 [features]
 default = []
-mpi = ["dep:mpi"]
-fftw = ["tenferro-fft/fftw"]
+mpi = ["dep:mpi", "dep:pencil-array", "dep:pencil-fft"]
+fftw = ["tenferro-fft/fftw", "pencil-fft?/fftw"]
 
 [dependencies]
 mpi = { package = "rsmpi-rt", version = "0.9.0", default-features = false, features = ["mpi-sys-backend", "complex"], optional = true }
-num-complex = "0.4"
+pencil-array = { git = "https://github.com/tensor4all/pencil-rs", rev = "be9dd36df29a22c35e19bc916a1289044abe0457", default-features = false, features = ["system"], optional = true }
+pencil-fft = { git = "https://github.com/tensor4all/pencil-rs", rev = "be9dd36df29a22c35e19bc916a1289044abe0457", default-features = false, features = ["system"], optional = true }
+num-complex = { version = "0.4", features = ["bytemuck"] }
+bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 tenferro-cpu = { version = "0.19.0", default-features = false, features = ["dtype-c64"] }
 tenferro-fft = { version = "0.19.0", default-features = false, features = ["dtype-c64"] }
 tenferro-tensor = "0.19.0"

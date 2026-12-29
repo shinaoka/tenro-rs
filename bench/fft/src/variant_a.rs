@@ -18,6 +18,7 @@ use crate::comm::Comm;
 use crate::error::FftBenchError;
 use crate::layout::{BandDistribution, GDistributedLayout, WaveBlockG};
 use crate::sphere::{GSphere, LineCounts, SkipMode};
+use crate::sphere_map::{SphereMap, WavefunctionMode};
 
 /// Maximum number of concurrent slice chunks dispatched on the stack without
 /// heap allocation in the hot loop.
@@ -52,8 +53,8 @@ impl FftBackendKind {
 /// How threads are deployed inside a rank for variant (a).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadingMode {
-    /// Parallelize over bands: each worker thread runs serial 3D FFTs on its own
-    /// subset of local bands.
+    /// Parallelize over bands (or packed band pairs at Γ): each worker thread
+    /// runs serial 3D FFTs on its own subset of local lanes.
     OverBands,
     /// Parallelize inside each FFT: one multi-threaded `CpuEngine` processes
     /// local bands sequentially in batches, using the engine's thread team for
@@ -61,10 +62,11 @@ pub enum ThreadingMode {
     /// multiply, gather, and pack/unpack loops.
     InsideFft,
     /// Follow `docs/performance.md`, resolved uniformly across all ranks from
-    /// the maximum local band count (`ceil(n_bands / nranks) >= n_threads`):
-    /// choose `OverBands` when the busiest rank has at least as many bands as
-    /// threads, otherwise `InsideFft`. Resolving once from the global band
-    /// partition guarantees every rank runs the same mode.
+    /// the maximum local lane count (`mode.n_lanes(ceil(n_bands / nranks)) >=
+    /// n_threads`): choose `OverBands` when the busiest rank has at least as
+    /// many lanes as threads, otherwise `InsideFft`. At Γ one lane holds two
+    /// bands. Resolving once from the global band partition guarantees every
+    /// rank runs the same mode.
     Auto,
 }
 
@@ -92,6 +94,8 @@ pub struct VariantAConfig {
     pub batch_size: usize,
     /// `tenferro-fft` backend (RustFFT or optional FFTW).
     pub backend: FftBackendKind,
+    /// Full sphere or real-Γ half sphere with two bands packed per FFT.
+    pub mode: WavefunctionMode,
 }
 
 impl Default for VariantAConfig {
@@ -102,6 +106,7 @@ impl Default for VariantAConfig {
             n_threads: 1,
             batch_size: 1,
             backend: FftBackendKind::RustFft,
+            mode: WavefunctionMode::Full,
         }
     }
 }
@@ -115,6 +120,9 @@ pub struct RoundTripTiming {
     pub transpose_forward: Duration,
     /// Local scatter, 3D IFFT, multiply by `V(r)`, 3D FFT, gather across local bands.
     pub local_fft: Duration,
+    /// Transpose/exchange time inside the distributed FFT backend (pencil-rs);
+    /// zero for locally executed variants.
+    pub internal_transpose: Duration,
     /// Barrier wait between local FFTs and the backward transpose, capturing
     /// cross-rank load imbalance (e.g., uneven band counts or `nranks > n_bands`)
     /// so it is not attributed to `transpose_backward`.
@@ -180,6 +188,8 @@ pub struct BenchmarkReport {
     pub transpose: DurationSummary,
     /// Local FFT + potential time summary (max across ranks per iter).
     pub local_fft: DurationSummary,
+    /// Internal distributed-FFT transpose time summary (max across ranks per iter).
+    pub internal_transpose: DurationSummary,
     /// Cross-rank load-imbalance barrier wait between local FFTs and backward
     /// transpose (max across ranks per iter).
     pub load_imbalance: DurationSummary,
@@ -303,48 +313,52 @@ impl WorkerState {
     /// calling thread (used on each `OverBands` worker thread).
     fn allocate_and_first_touch(
         &mut self,
-        sphere: &GSphere,
+        map: &SphereMap,
         batch_size: usize,
         skip_mode: SkipMode,
     ) {
         if self.band_range.is_empty() {
             return;
         }
-        let effective_batch = batch_size.min(self.band_range.len());
-        self.box_buf = alloc_first_touch_complex(sphere.box_len() * effective_batch);
+        let full = map.full();
+        let effective_lanes = batch_size.min(map.mode().n_lanes(self.band_range.len()));
+        self.box_buf = alloc_first_touch_complex(full.box_len() * effective_lanes);
         self.sticks_buf = match skip_mode {
             SkipMode::None => Vec::new(),
             SkipMode::FirstAxis | SkipMode::FirstTwoAxes => alloc_first_touch_complex(
-                sphere.box_dims()[0] * sphere.sticks().len() * effective_batch,
+                full.box_dims()[0] * full.sticks().len() * effective_lanes,
             ),
         };
-        self.out_bands = alloc_first_touch_complex(sphere.n_g() * self.band_range.len());
+        self.out_bands = alloc_first_touch_complex(map.stored().n_g() * self.band_range.len());
     }
 
     /// Allocate and parallel-touch this worker's shared buffers across the
     /// threads of `self.engine` (used in `InsideFft` mode).
     fn allocate_and_parallel_touch(
         &mut self,
-        sphere: &GSphere,
+        map: &SphereMap,
         batch_size: usize,
         skip_mode: SkipMode,
     ) -> Result<(), FftBenchError> {
         if self.band_range.is_empty() {
             return Ok(());
         }
-        let effective_batch = batch_size.min(self.band_range.len());
-        let box_len = sphere.box_len() * effective_batch;
+        let full = map.full();
+        let effective_lanes = batch_size.min(map.mode().n_lanes(self.band_range.len()));
+        let box_len = full.box_len() * effective_lanes;
         let sticks_len = match skip_mode {
             SkipMode::None => 0,
             SkipMode::FirstAxis | SkipMode::FirstTwoAxes => {
-                sphere.box_dims()[0] * sphere.sticks().len() * effective_batch
+                full.box_dims()[0] * full.sticks().len() * effective_lanes
             }
         };
-        let out_len = sphere.n_g() * self.band_range.len();
+        let out_len = map.stored().n_g() * self.band_range.len();
 
-        self.box_buf = vec![Complex64::new(0.0, 0.0); box_len];
-        self.sticks_buf = vec![Complex64::new(0.0, 0.0); sticks_len];
-        self.out_bands = vec![Complex64::new(0.0, 0.0); out_len];
+        // Zeroed allocations leave the anonymous pages unfaulted; the
+        // parallel fills below first-touch them on the engine's worker threads.
+        self.box_buf = bytemuck::allocation::zeroed_vec(box_len);
+        self.sticks_buf = bytemuck::allocation::zeroed_vec(sticks_len);
+        self.out_bands = bytemuck::allocation::zeroed_vec(out_len);
 
         for_chunks_mut_on_engine(
             &mut self.engine,
@@ -379,7 +393,7 @@ impl WorkerState {
 
 /// Preallocated plan for variant (a) on one rank.
 pub struct VariantAPlan {
-    sphere: GSphere,
+    map: SphereMap,
     g_layout: GDistributedLayout,
     band_dist: BandDistribution,
     config: VariantAConfig,
@@ -389,8 +403,15 @@ pub struct VariantAPlan {
     /// real-space potential multiplication so all 1D FFT stages run unscaled.
     v_scaled: Vec<f64>,
     /// Starting index in rank-grouped G order (`psi_band` / `out_bands`) for
-    /// each canonical stick `0..sphere.sticks().len()`.
+    /// each canonical stick `0..full_sphere.sticks().len()`.
     stick_perm_offsets: Vec<usize>,
+    /// Per rank-grouped stored-G position: `+G` and `-G` box/stick targets.
+    perm_plus_box: Vec<usize>,
+    perm_plus_stick: Vec<usize>,
+    perm_plus_i0: Vec<usize>,
+    perm_minus_box: Vec<Option<usize>>,
+    perm_minus_stick: Vec<Option<usize>>,
+    perm_minus_i0: Vec<Option<usize>>,
     /// Maps each local band index `0..n_bands_local` to `(worker_idx, local_band_in_worker)`.
     band_to_worker: Vec<(usize, usize)>,
     /// Forward all-to-all counts/displacements (`G -> band`).
@@ -432,10 +453,18 @@ impl VariantAPlan {
         if config.n_threads == 0 {
             return Err(FftBenchError::InvalidThreadCount(config.n_threads));
         }
-        if v_real.len() != sphere.box_len() {
+        let map = SphereMap::new(sphere, config.mode)?;
+        let full = map.full();
+        if v_real.len() != full.box_len() {
             return Err(FftBenchError::PotentialLenMismatch {
-                expected: sphere.box_len(),
+                expected: full.box_len(),
                 actual: v_real.len(),
+            });
+        }
+        if g_layout.n_g_global() != map.stored().n_g() {
+            return Err(FftBenchError::WavefunctionLenMismatch {
+                expected: map.stored().n_g(),
+                actual: g_layout.n_g_global(),
             });
         }
 
@@ -452,7 +481,11 @@ impl VariantAPlan {
             ThreadingMode::OverBands => ThreadingMode::OverBands,
             ThreadingMode::InsideFft => ThreadingMode::InsideFft,
             ThreadingMode::Auto => {
-                if band_dist.max_bands_local() >= config.n_threads {
+                let max_lanes_local = match config.mode {
+                    WavefunctionMode::Full => band_dist.max_bands_local(),
+                    WavefunctionMode::RealGamma => band_dist.max_bands_local().div_ceil(2),
+                };
+                if max_lanes_local >= config.n_threads {
                     ThreadingMode::OverBands
                 } else {
                     ThreadingMode::InsideFft
@@ -462,25 +495,43 @@ impl VariantAPlan {
 
         // Precompute the starting offset of every canonical stick inside the
         // rank-grouped G layout (each stick is owned whole by one rank).
-        let mut global_to_perm = vec![0usize; n_g_global];
-        for (perm_idx, &global_idx) in g_layout.perm_to_global().iter().enumerate() {
-            global_to_perm[global_idx] = perm_idx;
+        let stick_perm_offsets: Vec<usize> =
+            if map.is_real_gamma() {
+                Vec::new()
+            } else {
+                let mut global_to_perm = vec![0usize; n_g_global];
+                for (perm_idx, &global_idx) in g_layout.perm_to_global().iter().enumerate() {
+                    global_to_perm[global_idx] = perm_idx;
+                }
+                map.full()
+                    .sticks()
+                    .iter()
+                    .map(|stick| {
+                        let perm_start = global_to_perm[stick.g_range.start];
+                        debug_assert!(
+                            stick.g_range.clone().enumerate().all(|(k, g_idx)| g_layout
+                                .perm_to_global()[perm_start + k]
+                                == g_idx)
+                        );
+                        perm_start
+                    })
+                    .collect()
+            };
+
+        let mut perm_plus_box = Vec::with_capacity(n_g_global);
+        let mut perm_plus_stick = Vec::with_capacity(n_g_global);
+        let mut perm_plus_i0 = Vec::with_capacity(n_g_global);
+        let mut perm_minus_box = Vec::with_capacity(n_g_global);
+        let mut perm_minus_stick = Vec::with_capacity(n_g_global);
+        let mut perm_minus_i0 = Vec::with_capacity(n_g_global);
+        for &global_idx in g_layout.perm_to_global() {
+            perm_plus_box.push(map.plus_box(global_idx));
+            perm_plus_stick.push(map.plus_stick(global_idx));
+            perm_plus_i0.push(map.plus_i0(global_idx));
+            perm_minus_box.push(map.minus_box(global_idx));
+            perm_minus_stick.push(map.minus_stick(global_idx));
+            perm_minus_i0.push(map.minus_i0(global_idx));
         }
-        let stick_perm_offsets: Vec<usize> = sphere
-            .sticks()
-            .iter()
-            .map(|stick| {
-                let perm_start = global_to_perm[stick.g_range.start];
-                debug_assert!(
-                    stick
-                        .g_range
-                        .clone()
-                        .enumerate()
-                        .all(|(k, g_idx)| g_layout.perm_to_global()[perm_start + k] == g_idx)
-                );
-                perm_start
-            })
-            .collect();
 
         // Precompute Alltoallv metadata for forward (G -> band) and backward (band -> G).
         let mut fwd_send_counts = Vec::with_capacity(nranks);
@@ -507,21 +558,29 @@ impl VariantAPlan {
 
         let (mut over_bands_pool, mut workers) = match effective_threading {
             ThreadingMode::OverBands => {
-                let active_workers = config.n_threads.min(n_bands_local.max(1));
+                let n_local_lanes = config.mode.n_lanes(n_bands_local);
+                let active_workers = config.n_threads.min(n_local_lanes.max(1));
                 let pool = if config.n_threads > 1 && n_bands_local > 0 {
                     Some(OverBandsPool::build(config.n_threads)?)
                 } else {
                     None
                 };
-                let base = n_bands_local / active_workers;
-                let rem = n_bands_local % active_workers;
+                let base = n_local_lanes / active_workers;
+                let rem = n_local_lanes % active_workers;
                 let mut workers = Vec::with_capacity(active_workers);
-                let mut start = 0usize;
+                let mut lane_start = 0usize;
                 for w in 0..active_workers {
-                    let count = base + usize::from(w < rem);
+                    let lane_count = base + usize::from(w < rem);
+                    let (band_start, band_end) = match config.mode {
+                        WavefunctionMode::Full => (lane_start, lane_start + lane_count),
+                        WavefunctionMode::RealGamma => (
+                            2 * lane_start,
+                            (2 * (lane_start + lane_count)).min(n_bands_local),
+                        ),
+                    };
                     let engine = build_cpu_engine(1, config.backend)?;
-                    workers.push(WorkerState::new_unallocated(start..start + count, engine));
-                    start += count;
+                    workers.push(WorkerState::new_unallocated(band_start..band_end, engine));
+                    lane_start += lane_count;
                 }
                 (pool, workers)
             }
@@ -548,26 +607,22 @@ impl VariantAPlan {
                     && active_workers > 1
                 {
                     let shares = &worker_shares[..active_workers];
-                    let sphere_ref = &sphere;
+                    let map_ref = &map;
                     let batch_size = config.batch_size;
                     let skip_mode = config.skip_mode;
                     pool.with_exec(active_workers, |exec| {
                         exec.fork_sized_slots(shares, &mut workers[..active_workers], |_, w, _| {
-                            w.allocate_and_first_touch(sphere_ref, batch_size, skip_mode);
+                            w.allocate_and_first_touch(map_ref, batch_size, skip_mode);
                         })
                         .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
                     })??;
                 } else {
-                    workers[0].allocate_and_first_touch(
-                        &sphere,
-                        config.batch_size,
-                        config.skip_mode,
-                    );
+                    workers[0].allocate_and_first_touch(&map, config.batch_size, config.skip_mode);
                 }
             }
             ThreadingMode::InsideFft => {
                 workers[0].allocate_and_parallel_touch(
-                    &sphere,
+                    &map,
                     config.batch_size,
                     config.skip_mode,
                 )?;
@@ -584,8 +639,8 @@ impl VariantAPlan {
 
         // First-touch `v_scaled` (`vec![0.0_f64; box_len]` uses `alloc_zeroed`,
         // leaving anonymous pages unfaulted until written on the worker threads).
-        let inv_n = 1.0 / (sphere.box_len() as f64);
-        let mut v_scaled = vec![0.0_f64; sphere.box_len()];
+        let inv_n = 1.0 / (full.box_len() as f64);
+        let mut v_scaled = vec![0.0_f64; full.box_len()];
         let fill_v = |offset: usize, chunk: &mut [f64]| {
             let src = &v_real[offset..offset + chunk.len()];
             for (dst, &val) in chunk.iter_mut().zip(src.iter()) {
@@ -609,9 +664,9 @@ impl VariantAPlan {
 
         // Preallocate and parallel-touch exchange / band buffers.
         let total_band_elems = n_g_global * n_bands_local;
-        let mut recv_buf = vec![Complex64::new(0.0, 0.0); total_band_elems];
-        let mut psi_band = vec![Complex64::new(0.0, 0.0); total_band_elems];
-        let mut send_buf = vec![Complex64::new(0.0, 0.0); total_band_elems];
+        let mut recv_buf = bytemuck::allocation::zeroed_vec(total_band_elems);
+        let mut psi_band = bytemuck::allocation::zeroed_vec(total_band_elems);
+        let mut send_buf = bytemuck::allocation::zeroed_vec(total_band_elems);
         if total_band_elems > 0 {
             let touch_zero = |_: usize, chunk: &mut [Complex64]| {
                 chunk.fill(Complex64::new(0.0, 0.0));
@@ -637,7 +692,7 @@ impl VariantAPlan {
         }
 
         Ok(Self {
-            sphere,
+            map,
             g_layout,
             band_dist,
             config,
@@ -645,6 +700,12 @@ impl VariantAPlan {
             ndim_opts: CachedNDimOpts::new(),
             v_scaled,
             stick_perm_offsets,
+            perm_plus_box,
+            perm_plus_stick,
+            perm_plus_i0,
+            perm_minus_box,
+            perm_minus_stick,
+            perm_minus_i0,
             band_to_worker,
             fwd_send_counts,
             fwd_send_displs,
@@ -663,9 +724,14 @@ impl VariantAPlan {
         })
     }
 
-    /// Underlying integer sphere.
+    /// Underlying stored integer sphere (half sphere in real-Γ mode).
     pub fn sphere(&self) -> &GSphere {
-        &self.sphere
+        self.map.stored()
+    }
+
+    /// Full sphere geometry used for the FFT box and active sticks.
+    pub fn full_sphere(&self) -> &GSphere {
+        self.map.full()
     }
 
     /// Common start and end G-distributed layout.
@@ -691,7 +757,7 @@ impl VariantAPlan {
 
     /// Exact integer 1D FFT line counts per axis for this plan's skip mode.
     pub fn line_counts(&self) -> LineCounts {
-        self.sphere.line_counts(self.config.skip_mode)
+        self.map.line_counts(self.config.skip_mode)
     }
 
     /// Total number of cached `tenferro-fft` plan entries across all workers.
@@ -772,6 +838,7 @@ impl VariantAPlan {
             RoundTripTiming {
                 transpose_forward,
                 local_fft,
+                internal_transpose: Duration::ZERO,
                 load_imbalance,
                 transpose_backward,
                 total,
@@ -801,6 +868,7 @@ impl VariantAPlan {
         let mut total_secs = Vec::with_capacity(iters);
         let mut transpose_secs = Vec::with_capacity(iters);
         let mut local_fft_secs = Vec::with_capacity(iters);
+        let mut internal_transpose_secs = Vec::with_capacity(iters);
         let mut imbalance_secs = Vec::with_capacity(iters);
 
         for _ in 0..iters {
@@ -808,6 +876,7 @@ impl VariantAPlan {
             let timing = self.apply_timed(comm, psi, out)?;
             let fwd_s = comm.all_reduce_max_f64(timing.transpose_forward.as_secs_f64())?;
             let fft_s = comm.all_reduce_max_f64(timing.local_fft.as_secs_f64())?;
+            let itr_s = comm.all_reduce_max_f64(timing.internal_transpose.as_secs_f64())?;
             let imb_s = comm.all_reduce_max_f64(timing.load_imbalance.as_secs_f64())?;
             let bwd_s = comm.all_reduce_max_f64(timing.transpose_backward.as_secs_f64())?;
             let tr_s = comm.all_reduce_max_f64(timing.transpose_total().as_secs_f64())?;
@@ -816,6 +885,7 @@ impl VariantAPlan {
             samples.push(RoundTripTiming {
                 transpose_forward: Duration::from_secs_f64(fwd_s),
                 local_fft: Duration::from_secs_f64(fft_s),
+                internal_transpose: Duration::from_secs_f64(itr_s),
                 load_imbalance: Duration::from_secs_f64(imb_s),
                 transpose_backward: Duration::from_secs_f64(bwd_s),
                 total: Duration::from_secs_f64(tot_s),
@@ -823,6 +893,7 @@ impl VariantAPlan {
             total_secs.push(tot_s);
             transpose_secs.push(tr_s);
             local_fft_secs.push(fft_s);
+            internal_transpose_secs.push(itr_s);
             imbalance_secs.push(imb_s);
         }
 
@@ -832,6 +903,7 @@ impl VariantAPlan {
             total: DurationSummary::from_secs(&total_secs),
             transpose: DurationSummary::from_secs(&transpose_secs),
             local_fft: DurationSummary::from_secs(&local_fft_secs),
+            internal_transpose: DurationSummary::from_secs(&internal_transpose_secs),
             load_imbalance: DurationSummary::from_secs(&imbalance_secs),
             samples,
         })
@@ -963,10 +1035,16 @@ impl VariantAPlan {
             return Ok([[0; 3]; 2]);
         }
 
-        let sphere = &self.sphere;
+        let map = &self.map;
         let perm_box = self.g_layout.perm_box_indices();
         let perm_stick = self.g_layout.perm_stick_i0_indices();
         let stick_perm_offsets = &self.stick_perm_offsets;
+        let perm_plus_box = &self.perm_plus_box;
+        let perm_plus_stick = &self.perm_plus_stick;
+        let perm_plus_i0 = &self.perm_plus_i0;
+        let perm_minus_box = &self.perm_minus_box;
+        let perm_minus_stick = &self.perm_minus_stick;
+        let perm_minus_i0 = &self.perm_minus_i0;
         let psi_band = &self.psi_band;
         let v_scaled = &self.v_scaled;
         let ndim_opts = &self.ndim_opts;
@@ -985,10 +1063,16 @@ impl VariantAPlan {
                 exec.fork_sized_slots(shares, workers, |_, worker, _| {
                     match execute_worker_bands(
                         worker,
-                        sphere,
+                        map,
                         perm_box,
                         perm_stick,
                         stick_perm_offsets,
+                        perm_plus_box,
+                        perm_plus_stick,
+                        perm_plus_i0,
+                        perm_minus_box,
+                        perm_minus_stick,
+                        perm_minus_i0,
                         psi_band,
                         v_scaled,
                         ndim_opts,
@@ -1012,19 +1096,27 @@ impl VariantAPlan {
                 if let Some(err) = worker.last_error.take() {
                     return Err(err);
                 }
-                for dir in 0..2 {
-                    for axis in 0..3 {
-                        total_counts[dir][axis] += worker.last_line_counts[dir][axis];
+                for (dir_counts, worker_counts) in
+                    total_counts.iter_mut().zip(worker.last_line_counts.iter())
+                {
+                    for (total, &count) in dir_counts.iter_mut().zip(worker_counts.iter()) {
+                        *total += count;
                     }
                 }
             }
         } else {
             total_counts = execute_worker_bands(
                 &mut self.workers[0],
-                sphere,
+                map,
                 perm_box,
                 perm_stick,
                 stick_perm_offsets,
+                perm_plus_box,
+                perm_plus_stick,
+                perm_plus_i0,
+                perm_minus_box,
+                perm_minus_stick,
+                perm_minus_i0,
                 psi_band,
                 v_scaled,
                 ndim_opts,
@@ -1108,7 +1200,7 @@ fn for_chunks_mut_on_exec<T: Send>(
 
 /// Dispatch a disjoint-chunk parallel loop on a `CpuEngine`'s thread team
 /// (inline with zero overhead when `engine.num_threads() <= 1`).
-fn for_chunks_mut_on_engine<T: Send>(
+pub(crate) fn for_chunks_mut_on_engine<T: Send>(
     engine: &mut CpuEngine,
     slice: &mut [T],
     unit: usize,
@@ -1419,8 +1511,188 @@ fn parallel_gather_to_sphere(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn parallel_scatter_gamma_to_box(
+    engine: &mut CpuEngine,
+    box_len: usize,
+    n_g: usize,
+    perm_plus_box: &[usize],
+    perm_minus_box: &[Option<usize>],
+    in_bands: &[Complex64],
+    active_box: &mut [Complex64],
+) -> Result<(), FftBenchError> {
+    let band_count = in_bands.len() / n_g;
+    for_chunks_mut_on_engine(engine, active_box, box_len, 1, |lane_start, chunk| {
+        let lanes = chunk.len() / box_len;
+        for local_lane in 0..lanes {
+            let lane = lane_start + local_lane;
+            let lane_chunk = &mut chunk[local_lane * box_len..(local_lane + 1) * box_len];
+            lane_chunk.fill(Complex64::new(0.0, 0.0));
+            let b0 = &in_bands[(2 * lane) * n_g..(2 * lane + 1) * n_g];
+            let b1 = (2 * lane + 1 < band_count)
+                .then(|| &in_bands[(2 * lane + 1) * n_g..(2 * lane + 2) * n_g]);
+            for gpos in 0..n_g {
+                let c0 = b0[gpos];
+                let c1 = b1.map_or(Complex64::new(0.0, 0.0), |b| b[gpos]);
+                let p = perm_plus_box[gpos];
+                match perm_minus_box[gpos] {
+                    None => {
+                        lane_chunk[p] = Complex64::new(c0.re, c1.re);
+                    }
+                    Some(m) => {
+                        lane_chunk[p] = c0 + Complex64::new(0.0, 1.0) * c1;
+                        lane_chunk[m] = c0.conj() + Complex64::new(0.0, 1.0) * c1.conj();
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_scatter_gamma_to_sticks(
+    engine: &mut CpuEngine,
+    n0: usize,
+    n_sticks: usize,
+    n_g: usize,
+    perm_plus_stick: &[usize],
+    perm_plus_i0: &[usize],
+    perm_minus_stick: &[Option<usize>],
+    perm_minus_i0: &[Option<usize>],
+    in_bands: &[Complex64],
+    active_sticks: &mut [Complex64],
+) -> Result<(), FftBenchError> {
+    let stick_band_len = n0 * n_sticks;
+    let band_count = in_bands.len() / n_g;
+    for_chunks_mut_on_engine(
+        engine,
+        active_sticks,
+        stick_band_len,
+        1,
+        |lane_start, chunk| {
+            let lanes = chunk.len() / stick_band_len;
+            for local_lane in 0..lanes {
+                let lane = lane_start + local_lane;
+                let lane_chunk =
+                    &mut chunk[local_lane * stick_band_len..(local_lane + 1) * stick_band_len];
+                lane_chunk.fill(Complex64::new(0.0, 0.0));
+                let b0 = &in_bands[(2 * lane) * n_g..(2 * lane + 1) * n_g];
+                let b1 = (2 * lane + 1 < band_count)
+                    .then(|| &in_bands[(2 * lane + 1) * n_g..(2 * lane + 2) * n_g]);
+                for gpos in 0..n_g {
+                    let c0 = b0[gpos];
+                    let c1 = b1.map_or(Complex64::new(0.0, 0.0), |b| b[gpos]);
+                    let p = perm_plus_stick[gpos] * n0 + perm_plus_i0[gpos];
+                    match (perm_minus_stick[gpos], perm_minus_i0[gpos]) {
+                        (Some(ms), Some(mi)) => {
+                            lane_chunk[p] = c0 + Complex64::new(0.0, 1.0) * c1;
+                            lane_chunk[ms * n0 + mi] =
+                                c0.conj() + Complex64::new(0.0, 1.0) * c1.conj();
+                        }
+                        _ => {
+                            lane_chunk[p] = Complex64::new(c0.re, c1.re);
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_gather_gamma_from_box(
+    engine: &mut CpuEngine,
+    box_len: usize,
+    n_g: usize,
+    perm_plus_box: &[usize],
+    perm_minus_box: &[Option<usize>],
+    active_box: &[Complex64],
+    out_bands: &mut [Complex64],
+) -> Result<(), FftBenchError> {
+    for_chunks_mut_on_engine(engine, out_bands, n_g, 1, |band_start, chunk| {
+        let bands = chunk.len() / n_g;
+        for local_band in 0..bands {
+            let band = band_start + local_band;
+            let lane = band / 2;
+            let second = band % 2 == 1;
+            let box_lane = &active_box[lane * box_len..(lane + 1) * box_len];
+            let band_chunk = &mut chunk[local_band * n_g..(local_band + 1) * n_g];
+            for gpos in 0..n_g {
+                let z_plus = box_lane[perm_plus_box[gpos]];
+                band_chunk[gpos] = match perm_minus_box[gpos] {
+                    None => {
+                        if second {
+                            Complex64::new(z_plus.im, 0.0)
+                        } else {
+                            Complex64::new(z_plus.re, 0.0)
+                        }
+                    }
+                    Some(m) => {
+                        let z_minus = box_lane[m];
+                        if second {
+                            (z_plus - z_minus.conj()) * Complex64::new(0.0, -0.5)
+                        } else {
+                            (z_plus + z_minus.conj()) * 0.5
+                        }
+                    }
+                };
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_gather_gamma_from_sticks(
+    engine: &mut CpuEngine,
+    n0: usize,
+    n_sticks: usize,
+    n_g: usize,
+    perm_plus_stick: &[usize],
+    perm_plus_i0: &[usize],
+    perm_minus_stick: &[Option<usize>],
+    perm_minus_i0: &[Option<usize>],
+    active_sticks: &[Complex64],
+    out_bands: &mut [Complex64],
+) -> Result<(), FftBenchError> {
+    let stick_band_len = n0 * n_sticks;
+    for_chunks_mut_on_engine(engine, out_bands, n_g, 1, |band_start, chunk| {
+        let bands = chunk.len() / n_g;
+        for local_band in 0..bands {
+            let band = band_start + local_band;
+            let lane = band / 2;
+            let second = band % 2 == 1;
+            let src = &active_sticks[lane * stick_band_len..(lane + 1) * stick_band_len];
+            let band_chunk = &mut chunk[local_band * n_g..(local_band + 1) * n_g];
+            for gpos in 0..n_g {
+                let p = perm_plus_stick[gpos] * n0 + perm_plus_i0[gpos];
+                let z_plus = src[p];
+                band_chunk[gpos] = match (perm_minus_stick[gpos], perm_minus_i0[gpos]) {
+                    (Some(ms), Some(mi)) => {
+                        let z_minus = src[ms * n0 + mi];
+                        if second {
+                            (z_plus - z_minus.conj()) * Complex64::new(0.0, -0.5)
+                        } else {
+                            (z_plus + z_minus.conj()) * 0.5
+                        }
+                    }
+                    _ => {
+                        if second {
+                            Complex64::new(z_plus.im, 0.0)
+                        } else {
+                            Complex64::new(z_plus.re, 0.0)
+                        }
+                    }
+                };
+            }
+        }
+    })
+}
+
 /// Build a `CpuEngine` configured with `n_threads` and the selected FFT backend.
-fn build_cpu_engine(n_threads: usize, backend: FftBackendKind) -> Result<CpuEngine, FftBenchError> {
+pub(crate) fn build_cpu_engine(
+    n_threads: usize,
+    backend: FftBackendKind,
+) -> Result<CpuEngine, FftBenchError> {
     #[allow(unused_mut)]
     let mut engine = if n_threads <= 1 {
         CpuEngine::serial()
@@ -1451,69 +1723,135 @@ fn build_cpu_engine(n_threads: usize, backend: FftBackendKind) -> Result<CpuEngi
 #[allow(clippy::too_many_arguments)]
 fn execute_worker_bands(
     worker: &mut WorkerState,
-    sphere: &GSphere,
+    map: &SphereMap,
     perm_box: &[usize],
     perm_stick: &[usize],
     stick_perm_offsets: &[usize],
+    perm_plus_box: &[usize],
+    perm_plus_stick: &[usize],
+    perm_plus_i0: &[usize],
+    perm_minus_box: &[Option<usize>],
+    perm_minus_stick: &[Option<usize>],
+    perm_minus_i0: &[Option<usize>],
     psi_band: &[Complex64],
     v_scaled: &[f64],
     ndim_opts: &CachedNDimOpts,
     skip_mode: SkipMode,
     batch_size: usize,
 ) -> Result<[[usize; 3]; 2], FftBenchError> {
-    let n_g = sphere.n_g();
+    let full = map.full();
+    let mode = map.mode();
+    let n_g = map.stored().n_g();
     let total_bands = worker.band_range.len();
     let global_band_start = worker.band_range.start;
     let mut line_counts = [[0usize; 3]; 2];
 
-    let mut local_start = 0usize;
-    while local_start < total_bands {
-        let b_count = batch_size.min(total_bands - local_start);
-        let in_slice = &psi_band[(global_band_start + local_start) * n_g
-            ..(global_band_start + local_start + b_count) * n_g];
-        let out_slice = &mut worker.out_bands[local_start * n_g..(local_start + b_count) * n_g];
+    let total_lanes = mode.n_lanes(total_bands);
+    let mut local_lane_start = 0usize;
+    while local_lane_start < total_lanes {
+        let b_lanes = batch_size.min(total_lanes - local_lane_start);
+        let (band_start, band_count) = match mode {
+            WavefunctionMode::Full => (local_lane_start, b_lanes),
+            WavefunctionMode::RealGamma => {
+                let bs = 2 * local_lane_start;
+                let bc = (2 * b_lanes).min(total_bands - bs);
+                (bs, bc)
+            }
+        };
+        let in_slice = &psi_band[(global_band_start + band_start) * n_g
+            ..(global_band_start + band_start + band_count) * n_g];
+        let out_slice = &mut worker.out_bands[band_start * n_g..(band_start + band_count) * n_g];
 
-        let batch_counts = match skip_mode {
-            SkipMode::None => run_batch_full_box(
+        let batch_counts = match (mode, skip_mode) {
+            (WavefunctionMode::Full, SkipMode::None) => run_batch_full_box(
                 &mut worker.executor,
                 &mut worker.engine,
                 &mut worker.box_buf,
-                sphere,
+                full,
                 perm_box,
                 stick_perm_offsets,
                 v_scaled,
                 ndim_opts,
                 in_slice,
                 out_slice,
-                b_count,
+                b_lanes,
             )?,
-            SkipMode::FirstAxis => run_batch_skip_first(
+            (WavefunctionMode::Full, SkipMode::FirstAxis) => run_batch_skip_first(
                 &mut worker.executor,
                 &mut worker.engine,
                 &mut worker.box_buf,
                 &mut worker.sticks_buf,
-                sphere,
+                full,
                 perm_stick,
                 stick_perm_offsets,
                 v_scaled,
                 ndim_opts,
                 in_slice,
                 out_slice,
-                b_count,
+                b_lanes,
             )?,
-            SkipMode::FirstTwoAxes => run_batch_skip_first_two(
+            (WavefunctionMode::Full, SkipMode::FirstTwoAxes) => run_batch_skip_first_two(
                 &mut worker.executor,
                 &mut worker.engine,
                 &mut worker.box_buf,
                 &mut worker.sticks_buf,
-                sphere,
+                full,
                 perm_stick,
                 stick_perm_offsets,
                 v_scaled,
                 in_slice,
                 out_slice,
-                b_count,
+                b_lanes,
             )?,
+            (WavefunctionMode::RealGamma, SkipMode::None) => run_batch_full_box_gamma(
+                &mut worker.executor,
+                &mut worker.engine,
+                &mut worker.box_buf,
+                full,
+                n_g,
+                perm_plus_box,
+                perm_minus_box,
+                v_scaled,
+                ndim_opts,
+                in_slice,
+                out_slice,
+                b_lanes,
+            )?,
+            (WavefunctionMode::RealGamma, SkipMode::FirstAxis) => run_batch_skip_first_gamma(
+                &mut worker.executor,
+                &mut worker.engine,
+                &mut worker.box_buf,
+                &mut worker.sticks_buf,
+                full,
+                n_g,
+                perm_plus_stick,
+                perm_plus_i0,
+                perm_minus_stick,
+                perm_minus_i0,
+                v_scaled,
+                ndim_opts,
+                in_slice,
+                out_slice,
+                b_lanes,
+            )?,
+            (WavefunctionMode::RealGamma, SkipMode::FirstTwoAxes) => {
+                run_batch_skip_first_two_gamma(
+                    &mut worker.executor,
+                    &mut worker.engine,
+                    &mut worker.box_buf,
+                    &mut worker.sticks_buf,
+                    full,
+                    n_g,
+                    perm_plus_stick,
+                    perm_plus_i0,
+                    perm_minus_stick,
+                    perm_minus_i0,
+                    v_scaled,
+                    in_slice,
+                    out_slice,
+                    b_lanes,
+                )?
+            }
         };
 
         for dir in 0..2 {
@@ -1521,7 +1859,7 @@ fn execute_worker_bands(
                 line_counts[dir][axis] += batch_counts[dir][axis];
             }
         }
-        local_start += b_count;
+        local_lane_start += b_lanes;
     }
 
     Ok(line_counts)
@@ -1825,5 +2163,348 @@ fn run_batch_skip_first_two(
     Ok([
         [n_sticks * b_count, fwd_axis1_lines, n0 * n1 * b_count],
         [n_sticks * b_count, bwd_axis1_lines, n0 * n1 * b_count],
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_full_box_gamma(
+    executor: &mut FftExecutor,
+    engine: &mut CpuEngine,
+    box_buf: &mut [Complex64],
+    sphere: &GSphere,
+    n_g: usize,
+    perm_plus_box: &[usize],
+    perm_minus_box: &[Option<usize>],
+    v_scaled: &[f64],
+    ndim_opts: &CachedNDimOpts,
+    in_bands: &[Complex64],
+    out_bands: &mut [Complex64],
+    b_lanes: usize,
+) -> Result<[[usize; 3]; 2], FftBenchError> {
+    let [n0, n1, n2] = sphere.box_dims();
+    let box_len = sphere.box_len();
+    let active_box = &mut box_buf[..box_len * b_lanes];
+
+    parallel_scatter_gamma_to_box(
+        engine,
+        box_len,
+        n_g,
+        perm_plus_box,
+        perm_minus_box,
+        in_bands,
+        active_box,
+    )?;
+
+    let box_strides = [1_isize, n0 as isize, (n0 * n1) as isize, box_len as isize];
+    {
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_lanes], box_strides, 0, active_box)?;
+        executor.ifftn_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &ndim_opts.ifft_012,
+            engine,
+        )?;
+    }
+
+    parallel_mul_potential(engine, active_box, v_scaled)?;
+
+    {
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_lanes], box_strides, 0, active_box)?;
+        executor.fftn_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &ndim_opts.fft_210,
+            engine,
+        )?;
+    }
+
+    parallel_gather_gamma_from_box(
+        engine,
+        box_len,
+        n_g,
+        perm_plus_box,
+        perm_minus_box,
+        active_box,
+        out_bands,
+    )?;
+
+    let per_dir = [n1 * n2 * b_lanes, n0 * n2 * b_lanes, n0 * n1 * b_lanes];
+    Ok([per_dir, per_dir])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_skip_first_gamma(
+    executor: &mut FftExecutor,
+    engine: &mut CpuEngine,
+    box_buf: &mut [Complex64],
+    sticks_buf: &mut [Complex64],
+    sphere: &GSphere,
+    n_g: usize,
+    perm_plus_stick: &[usize],
+    perm_plus_i0: &[usize],
+    perm_minus_stick: &[Option<usize>],
+    perm_minus_i0: &[Option<usize>],
+    v_scaled: &[f64],
+    ndim_opts: &CachedNDimOpts,
+    in_bands: &[Complex64],
+    out_bands: &mut [Complex64],
+    b_lanes: usize,
+) -> Result<[[usize; 3]; 2], FftBenchError> {
+    let [n0, n1, n2] = sphere.box_dims();
+    let box_len = sphere.box_len();
+    let n_sticks = sphere.sticks().len();
+    let stick_band_len = n0 * n_sticks;
+    let active_sticks = &mut sticks_buf[..stick_band_len * b_lanes];
+    let active_box = &mut box_buf[..box_len * b_lanes];
+
+    parallel_scatter_gamma_to_sticks(
+        engine,
+        n0,
+        n_sticks,
+        n_g,
+        perm_plus_stick,
+        perm_plus_i0,
+        perm_minus_stick,
+        perm_minus_i0,
+        in_bands,
+        active_sticks,
+    )?;
+
+    let stick_strides = [1_isize, n0 as isize];
+    let box_strides = [1_isize, n0 as isize, (n0 * n1) as isize, box_len as isize];
+
+    let ifft0 = FftOptions::default().axis(0).norm(FftNorm::Forward);
+    {
+        let view = TypedTensorViewMut::from_slice(
+            [n0, n_sticks * b_lanes],
+            stick_strides,
+            0,
+            active_sticks,
+        )?;
+        executor.ifft_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &ifft0,
+            engine,
+        )?;
+    }
+
+    parallel_scatter_sticks_to_box(engine, sphere, active_sticks, active_box)?;
+
+    {
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_lanes], box_strides, 0, active_box)?;
+        executor.ifftn_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &ndim_opts.ifft_12,
+            engine,
+        )?;
+    }
+
+    parallel_mul_potential(engine, active_box, v_scaled)?;
+
+    {
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_lanes], box_strides, 0, active_box)?;
+        executor.fftn_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &ndim_opts.fft_21,
+            engine,
+        )?;
+    }
+
+    parallel_gather_sticks_from_box(engine, sphere, active_box, active_sticks)?;
+
+    let fft0 = FftOptions::default().axis(0).norm(FftNorm::Backward);
+    {
+        let view = TypedTensorViewMut::from_slice(
+            [n0, n_sticks * b_lanes],
+            stick_strides,
+            0,
+            active_sticks,
+        )?;
+        executor.fft_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &fft0,
+            engine,
+        )?;
+    }
+
+    parallel_gather_gamma_from_sticks(
+        engine,
+        n0,
+        n_sticks,
+        n_g,
+        perm_plus_stick,
+        perm_plus_i0,
+        perm_minus_stick,
+        perm_minus_i0,
+        active_sticks,
+        out_bands,
+    )?;
+
+    let per_dir = [n_sticks * b_lanes, n0 * n2 * b_lanes, n0 * n1 * b_lanes];
+    Ok([per_dir, per_dir])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_skip_first_two_gamma(
+    executor: &mut FftExecutor,
+    engine: &mut CpuEngine,
+    box_buf: &mut [Complex64],
+    sticks_buf: &mut [Complex64],
+    sphere: &GSphere,
+    n_g: usize,
+    perm_plus_stick: &[usize],
+    perm_plus_i0: &[usize],
+    perm_minus_stick: &[Option<usize>],
+    perm_minus_i0: &[Option<usize>],
+    v_scaled: &[f64],
+    in_bands: &[Complex64],
+    out_bands: &mut [Complex64],
+    b_lanes: usize,
+) -> Result<[[usize; 3]; 2], FftBenchError> {
+    let [n0, n1, n2] = sphere.box_dims();
+    let box_len = sphere.box_len();
+    let n_sticks = sphere.sticks().len();
+    let stick_band_len = n0 * n_sticks;
+    let active_sticks = &mut sticks_buf[..stick_band_len * b_lanes];
+    let active_box = &mut box_buf[..box_len * b_lanes];
+    let active_i2_ranges = sphere.active_i2_ranges();
+
+    parallel_scatter_gamma_to_sticks(
+        engine,
+        n0,
+        n_sticks,
+        n_g,
+        perm_plus_stick,
+        perm_plus_i0,
+        perm_minus_stick,
+        perm_minus_i0,
+        in_bands,
+        active_sticks,
+    )?;
+
+    let stick_strides = [1_isize, n0 as isize];
+    let slab_strides = [1_isize, n0 as isize, (n0 * n1) as isize];
+    let box_strides = [1_isize, n0 as isize, (n0 * n1) as isize, box_len as isize];
+
+    let ifft0 = FftOptions::default().axis(0).norm(FftNorm::Forward);
+    {
+        let view = TypedTensorViewMut::from_slice(
+            [n0, n_sticks * b_lanes],
+            stick_strides,
+            0,
+            active_sticks,
+        )?;
+        executor.ifft_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &ifft0,
+            engine,
+        )?;
+    }
+
+    parallel_scatter_sticks_to_box(engine, sphere, active_sticks, active_box)?;
+
+    let ifft1 = FftOptions::default().axis(1).norm(FftNorm::Forward);
+    let mut fwd_axis1_lines = 0usize;
+    for lb in 0..b_lanes {
+        let band_offset = lb * box_len;
+        for range in active_i2_ranges {
+            let slab_len = range.end - range.start;
+            let offset = (band_offset + range.start * n0 * n1) as isize;
+            let view = TypedTensorViewMut::from_slice(
+                [n0, n1, slab_len],
+                slab_strides,
+                offset,
+                active_box,
+            )?;
+            executor.ifft_in_place(
+                TypedTensorWrite::from_view(view).into_tensor_write(),
+                &ifft1,
+                engine,
+            )?;
+            fwd_axis1_lines += n0 * slab_len;
+        }
+    }
+
+    let ifft2 = FftOptions::default().axis(2).norm(FftNorm::Forward);
+    {
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_lanes], box_strides, 0, active_box)?;
+        executor.ifft_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &ifft2,
+            engine,
+        )?;
+    }
+
+    parallel_mul_potential(engine, active_box, v_scaled)?;
+
+    let fft2 = FftOptions::default().axis(2).norm(FftNorm::Backward);
+    {
+        let view =
+            TypedTensorViewMut::from_slice([n0, n1, n2, b_lanes], box_strides, 0, active_box)?;
+        executor.fft_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &fft2,
+            engine,
+        )?;
+    }
+
+    let fft1 = FftOptions::default().axis(1).norm(FftNorm::Backward);
+    let mut bwd_axis1_lines = 0usize;
+    for lb in 0..b_lanes {
+        let band_offset = lb * box_len;
+        for range in active_i2_ranges {
+            let slab_len = range.end - range.start;
+            let offset = (band_offset + range.start * n0 * n1) as isize;
+            let view = TypedTensorViewMut::from_slice(
+                [n0, n1, slab_len],
+                slab_strides,
+                offset,
+                active_box,
+            )?;
+            executor.fft_in_place(
+                TypedTensorWrite::from_view(view).into_tensor_write(),
+                &fft1,
+                engine,
+            )?;
+            bwd_axis1_lines += n0 * slab_len;
+        }
+    }
+
+    parallel_gather_sticks_from_box(engine, sphere, active_box, active_sticks)?;
+
+    let fft0 = FftOptions::default().axis(0).norm(FftNorm::Backward);
+    {
+        let view = TypedTensorViewMut::from_slice(
+            [n0, n_sticks * b_lanes],
+            stick_strides,
+            0,
+            active_sticks,
+        )?;
+        executor.fft_in_place(
+            TypedTensorWrite::from_view(view).into_tensor_write(),
+            &fft0,
+            engine,
+        )?;
+    }
+
+    parallel_gather_gamma_from_sticks(
+        engine,
+        n0,
+        n_sticks,
+        n_g,
+        perm_plus_stick,
+        perm_plus_i0,
+        perm_minus_stick,
+        perm_minus_i0,
+        active_sticks,
+        out_bands,
+    )?;
+
+    Ok([
+        [n_sticks * b_lanes, fwd_axis1_lines, n0 * n1 * b_lanes],
+        [n_sticks * b_lanes, bwd_axis1_lines, n0 * n1 * b_lanes],
     ])
 }

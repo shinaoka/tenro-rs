@@ -6,14 +6,46 @@ use std::process::ExitCode;
 use tenro_bench_fft::SerialComm;
 use tenro_bench_fft::{
     Comm, FftBackendKind, FftBenchError, GDistributedLayout, GSphere, LineCounts, SkipMode,
-    ThreadingMode, VariantAConfig, VariantAPlan, WaveBlockG, synthetic_potential,
+    ThreadingMode, VariantAConfig, VariantAPlan, VariantCConfig, VariantCPlan, WaveBlockG,
+    WavefunctionMode, synthetic_potential,
 };
+#[cfg(feature = "mpi")]
+use tenro_bench_fft::{VariantBConfig, VariantBPlan};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VariantKind {
+    A,
+    B,
+    C,
+}
+
+impl VariantKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::A => "a",
+            Self::B => "b",
+            Self::C => "c",
+        }
+    }
+
+    /// Fixed skip mode for variants whose implementation always uses one mode.
+    const fn fixed_skip_mode(self) -> Option<SkipMode> {
+        match self {
+            Self::A => None,
+            Self::B => Some(SkipMode::None),
+            Self::C => Some(SkipMode::FirstTwoAxes),
+        }
+    }
+}
 
 struct CliArgs {
+    variant: VariantKind,
+    mode: WavefunctionMode,
     box_dims: [usize; 3],
     radius: Option<f64>,
     n_bands: usize,
     skip_modes: Vec<SkipMode>,
+    skip_explicit: bool,
     threading: ThreadingMode,
     n_threads: usize,
     batch_size: usize,
@@ -27,10 +59,13 @@ struct CliArgs {
 impl Default for CliArgs {
     fn default() -> Self {
         Self {
+            variant: VariantKind::A,
+            mode: WavefunctionMode::Full,
             box_dims: [48, 48, 48],
             radius: None,
             n_bands: 16,
             skip_modes: SkipMode::ALL.to_vec(),
+            skip_explicit: false,
             threading: ThreadingMode::OverBands,
             n_threads: 1,
             batch_size: 1,
@@ -52,6 +87,31 @@ fn parse_args() -> Result<CliArgs, FftBenchError> {
                 print_usage();
                 std::process::exit(0);
             }
+            "--variant" => {
+                let raw = next_val(&mut args, "--variant")?;
+                cfg.variant = match raw.as_str() {
+                    "a" => VariantKind::A,
+                    "b" => VariantKind::B,
+                    "c" => VariantKind::C,
+                    other => {
+                        return Err(FftBenchError::Cli(format!(
+                            "unknown --variant {other:?} (expected a|b|c)"
+                        )));
+                    }
+                };
+            }
+            "--mode" => {
+                let raw = next_val(&mut args, "--mode")?;
+                cfg.mode = match raw.as_str() {
+                    "full" => WavefunctionMode::Full,
+                    "gamma" | "gamma-half" => WavefunctionMode::RealGamma,
+                    other => {
+                        return Err(FftBenchError::Cli(format!(
+                            "unknown --mode {other:?} (expected full|gamma)"
+                        )));
+                    }
+                };
+            }
             "--box" => {
                 let raw = next_val(&mut args, "--box")?;
                 cfg.box_dims = parse_box(&raw)?;
@@ -68,6 +128,7 @@ fn parse_args() -> Result<CliArgs, FftBenchError> {
             }
             "--skip" => {
                 let raw = next_val(&mut args, "--skip")?;
+                cfg.skip_explicit = true;
                 cfg.skip_modes = match raw.as_str() {
                     "none" => vec![SkipMode::None],
                     "first" | "first-axis" => vec![SkipMode::FirstAxis],
@@ -143,6 +204,22 @@ fn parse_args() -> Result<CliArgs, FftBenchError> {
             }
         }
     }
+    if let Some(fixed) = cfg.variant.fixed_skip_mode() {
+        if cfg.skip_explicit && !(cfg.skip_modes.len() == 1 && cfg.skip_modes[0] == fixed) {
+            let requested = cfg
+                .skip_modes
+                .iter()
+                .map(|mode| mode.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            return Err(FftBenchError::Cli(format!(
+                "incompatible --skip {requested:?} for --variant {} (effective skip mode is {})",
+                cfg.variant.as_str(),
+                fixed.as_str()
+            )));
+        }
+        cfg.skip_modes = vec![fixed];
+    }
     Ok(cfg)
 }
 
@@ -176,9 +253,11 @@ fn parse_box(raw: &str) -> Result<[usize; 3], FftBenchError> {
 
 fn print_usage() {
     println!(
-        "bench-fft — wavefunction 3D FFT benchmark (variant a, step 0.8)\n\
+        "bench-fft — wavefunction 3D FFT benchmark (T0.3)\n\
          \n\
          OPTIONS:\n\
+           --variant V               a|b|c (default: a)\n\
+           --mode M                  full|gamma (default: full)\n\
            --box N|N0,N1,N2          FFT box dimensions (default: 48)\n\
            --radius R                Integer sphere radius (default: min(box)/4 - 0.01)\n\
            --bands B                 Number of bands (default: 16)\n\
@@ -194,20 +273,36 @@ fn print_usage() {
     );
 }
 
-fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
+struct PreparedCase {
+    full: GSphere,
+    stored: GSphere,
+    layout: GDistributedLayout,
+    psi: WaveBlockG,
+    out: WaveBlockG,
+    v_real: Vec<f64>,
+}
+
+fn prepare_case(cfg: &CliArgs, comm: &dyn Comm) -> Result<PreparedCase, FftBenchError> {
     let radius = cfg
         .radius
         .unwrap_or_else(|| GSphere::standard_radius(cfg.box_dims));
-    let sphere = GSphere::new(cfg.box_dims, radius)?;
+    let full = GSphere::new(cfg.box_dims, radius)?;
+    let stored = match cfg.mode {
+        WavefunctionMode::Full => full.clone(),
+        WavefunctionMode::RealGamma => full.real_gamma_half()?,
+    };
 
     if comm.rank() == 0 {
-        let [n0, n1, n2] = sphere.box_dims();
+        let [n0, n1, n2] = full.box_dims();
         println!(
-            "box={n0}x{n1}x{n2} radius={:.4} n_g={} sticks={} active_i2={} bands={} ranks={} threads={} batch={} backend={}",
-            sphere.radius(),
-            sphere.n_g(),
-            sphere.sticks().len(),
-            sphere.active_i2().len(),
+            "variant={} mode={} box={n0}x{n1}x{n2} radius={:.4} n_g_full={} n_g_stored={} sticks={} active_i2={} bands={} ranks={} threads={} batch={} backend={}",
+            cfg.variant.as_str(),
+            cfg.mode.as_str(),
+            full.radius(),
+            full.n_g(),
+            stored.n_g(),
+            full.sticks().len(),
+            full.active_i2().len(),
             cfg.n_bands,
             comm.size(),
             cfg.n_threads,
@@ -225,7 +320,7 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
             "limit_frac"
         );
         for &mode in &cfg.skip_modes {
-            let lc = sphere.line_counts(mode);
+            let lc = full.line_counts(mode);
             let (_, limit) = LineCounts::asymptotic_cubic_limit(mode);
             println!(
                 "{:<16} {:>10} {:>10} {:>10} {:>10} {:>10.4} {:>10.4}",
@@ -240,54 +335,135 @@ fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
         }
     }
 
-    if cfg.line_counts_only {
-        return Ok(());
-    }
+    let layout = GDistributedLayout::new(&stored, cfg.n_bands, comm.size(), comm.rank())?;
+    let psi = match cfg.mode {
+        WavefunctionMode::Full => WaveBlockG::synthetic(&stored, &layout, cfg.seed),
+        WavefunctionMode::RealGamma => WaveBlockG::synthetic_real_gamma(&stored, &layout, cfg.seed),
+    };
+    let out = WaveBlockG::zeros(&layout);
+    let v_real = synthetic_potential(full.box_dims(), cfg.seed);
+    Ok(PreparedCase {
+        full,
+        stored,
+        layout,
+        psi,
+        out,
+        v_real,
+    })
+}
 
-    let layout = GDistributedLayout::new(&sphere, cfg.n_bands, comm.size(), comm.rank())?;
-    let psi = WaveBlockG::synthetic(&sphere, &layout, cfg.seed);
-    let mut out = WaveBlockG::zeros(&layout);
-    let v_real = synthetic_potential(sphere.box_dims(), cfg.seed);
-
+fn print_timing_header(comm: &dyn Comm) {
     if comm.rank() == 0 {
         println!();
         println!(
-            "{:<16} {:<11} {:>12} {:>21} {:>12} {:>12} {:>12}",
+            "{:<16} {:<11} {:>12} {:>21} {:>12} {:>12} {:>12} {:>12}",
             "skip_mode",
             "threading",
             "total_med_ms",
             "total_min..max_ms",
             "transp_med_ms",
             "fft_med_ms",
+            "fft_tr_med_ms",
             "imbal_med_ms"
         );
     }
+}
 
-    for &mode in &cfg.skip_modes {
-        let plan_cfg = VariantAConfig {
-            skip_mode: mode,
-            threading: cfg.threading,
-            n_threads: cfg.n_threads,
-            batch_size: cfg.batch_size,
-            backend: cfg.backend,
-        };
-        let mut plan = VariantAPlan::new(sphere.clone(), layout.clone(), &v_real, plan_cfg)?;
-        let report = plan.benchmark(comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
-        if comm.rank() == 0 {
-            println!(
-                "{:<16} {:<11} {:>12.3} {:>9.3}..{:<9.3} {:>12.3} {:>12.3} {:>12.3}",
-                mode.as_str(),
-                report.effective_threading.as_str(),
-                report.total.median_s * 1e3,
-                report.total.min_s * 1e3,
-                report.total.max_s * 1e3,
-                report.transpose.median_s * 1e3,
-                report.local_fft.median_s * 1e3,
-                report.load_imbalance.median_s * 1e3,
-            );
+fn print_report_row(comm: &dyn Comm, skip_label: &str, report: &tenro_bench_fft::BenchmarkReport) {
+    if comm.rank() == 0 {
+        println!(
+            "{:<16} {:<11} {:>12.3} {:>9.3}..{:<9.3} {:>12.3} {:>12.3} {:>12.3} {:>12.3}",
+            skip_label,
+            report.effective_threading.as_str(),
+            report.total.median_s * 1e3,
+            report.total.min_s * 1e3,
+            report.total.max_s * 1e3,
+            report.transpose.median_s * 1e3,
+            report.local_fft.median_s * 1e3,
+            report.internal_transpose.median_s * 1e3,
+            report.load_imbalance.median_s * 1e3,
+        );
+    }
+}
+
+fn run_with_comm(cfg: &CliArgs, comm: &dyn Comm) -> Result<(), FftBenchError> {
+    let PreparedCase {
+        full,
+        stored,
+        layout,
+        psi,
+        mut out,
+        v_real,
+    } = prepare_case(cfg, comm)?;
+    if cfg.line_counts_only {
+        return Ok(());
+    }
+    print_timing_header(comm);
+    match cfg.variant {
+        VariantKind::A => {
+            for &mode in &cfg.skip_modes {
+                let plan_cfg = VariantAConfig {
+                    skip_mode: mode,
+                    threading: cfg.threading,
+                    n_threads: cfg.n_threads,
+                    batch_size: cfg.batch_size,
+                    backend: cfg.backend,
+                    mode: cfg.mode,
+                };
+                let mut plan =
+                    VariantAPlan::new(stored.clone(), layout.clone(), &v_real, plan_cfg)?;
+                let report = plan.benchmark(comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
+                print_report_row(comm, mode.as_str(), &report);
+            }
+        }
+        VariantKind::B => {
+            return Err(FftBenchError::Cli(
+                "variant b requires building with --features mpi".into(),
+            ));
+        }
+        VariantKind::C => {
+            let plan_cfg = VariantCConfig {
+                n_threads: cfg.n_threads,
+                batch_size: cfg.batch_size,
+                backend: cfg.backend,
+                mode: cfg.mode,
+            };
+            let mut plan = VariantCPlan::new(stored.clone(), layout.clone(), &v_real, plan_cfg)?;
+            let report = plan.benchmark(comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
+            print_report_row(comm, cfg.skip_modes[0].as_str(), &report);
         }
     }
+    let _ = full;
+    Ok(())
+}
 
+#[cfg(feature = "mpi")]
+fn run_variant_b_cli<C: mpi::traits::Communicator>(
+    cfg: &CliArgs,
+    world: &C,
+) -> Result<(), FftBenchError> {
+    let comm = tenro_bench_fft::MpiComm::new(world)?;
+    let PreparedCase {
+        full: _,
+        stored,
+        layout,
+        psi,
+        mut out,
+        v_real,
+    } = prepare_case(cfg, &comm)?;
+    if cfg.line_counts_only {
+        return Ok(());
+    }
+    print_timing_header(&comm);
+    let plan_cfg = VariantBConfig {
+        n_threads: cfg.n_threads,
+        batch_size: cfg.batch_size,
+        backend: cfg.backend,
+        mode: cfg.mode,
+    };
+    let mut plan = VariantBPlan::new(world, stored, layout, &v_real, plan_cfg)?;
+    let report = plan.benchmark(&comm, &psi, &mut out, cfg.warmup, cfg.iters)?;
+    print_report_row(&comm, cfg.skip_modes[0].as_str(), &report);
     Ok(())
 }
 
@@ -308,16 +484,26 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         };
         let world = universe.world();
-        match tenro_bench_fft::MpiComm::new(&world) {
-            Ok(comm) => run_with_comm(&cfg, &comm),
-            Err(err) => Err(err),
+        if cfg.variant == VariantKind::B {
+            run_variant_b_cli(&cfg, &world)
+        } else {
+            match tenro_bench_fft::MpiComm::new(&world) {
+                Ok(comm) => run_with_comm(&cfg, &comm),
+                Err(err) => Err(err),
+            }
         }
     };
 
     #[cfg(not(feature = "mpi"))]
     let res = {
-        let comm = SerialComm;
-        run_with_comm(&cfg, &comm)
+        if cfg.variant == VariantKind::B {
+            Err(FftBenchError::Cli(
+                "variant b requires building with --features mpi".into(),
+            ))
+        } else {
+            let comm = SerialComm;
+            run_with_comm(&cfg, &comm)
+        }
     };
 
     match res {

@@ -315,6 +315,23 @@ impl WaveBlockG {
         }
     }
 
+    /// Deterministically populate a real-Γ half-sphere block from
+    /// `(g_vec, band, seed)`, keeping the `G = 0` coefficient real.
+    pub fn synthetic_real_gamma(sphere: &GSphere, layout: &GDistributedLayout, seed: u64) -> Self {
+        let mut block = Self::synthetic(sphere, layout, seed);
+        let n_g_local = layout.n_g_local();
+        let g_vecs = sphere.g_vecs();
+        for band in 0..layout.n_bands() {
+            let col = &mut block.data[band * n_g_local..(band + 1) * n_g_local];
+            for (lg, &g_idx) in layout.local_g_indices().iter().enumerate() {
+                if g_vecs[g_idx] == [0, 0, 0] {
+                    col[lg].im = 0.0;
+                }
+            }
+        }
+        block
+    }
+
     /// Number of local G rows on this rank.
     pub const fn n_g_local(&self) -> usize {
         self.n_g_local

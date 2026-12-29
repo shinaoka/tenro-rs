@@ -68,7 +68,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install FFTW
+        run: sudo apt-get update && sudo apt-get install -y libfftw3-dev
       - run: cargo test --manifest-path bench/fft/Cargo.toml --profile ci --locked
+      - run: cargo test --manifest-path bench/fft/Cargo.toml --features fftw --test fftw_variant_a --profile ci --locked
 
   bench-hpsi:
     runs-on: ubuntu-latest
@@ -126,12 +129,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Install OpenMPI
         run: sudo apt-get update && sudo apt-get install -y openmpi-bin libopenmpi-dev libclang-dev
+      - name: Clippy bench/fft with MPI
+        run: cargo clippy --manifest-path bench/fft/Cargo.toml --features mpi --all-targets --profile ci --locked -- -D warnings
       - name: Build MPI tests
         run: |
           cargo test --no-run -p tenro-planewave -p tenro --features mpi --profile ci --locked --message-format=json > mpi-tests.json
-          cargo test --no-run --manifest-path bench/fft/Cargo.toml --features mpi --test mpi_variant_a --profile ci --locked --message-format=json >> mpi-tests.json
+          cargo test --no-run --manifest-path bench/fft/Cargo.toml --features mpi --test mpi_variant_a --test mpi_variant_b --profile ci --locked --message-format=json >> mpi-tests.json
           python3 - <<'PY' > mpi-tests.txt
           import json
           for line in open("mpi-tests.json", encoding="utf-8"):
