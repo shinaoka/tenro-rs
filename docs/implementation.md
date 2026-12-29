@@ -27,7 +27,7 @@ parallel, and what must be shown before the next stage starts. If the two differ
 | 1 | four libraries without MPI, usable alone | after T0.1, in parallel with stage 0 |
 | 2 | silicon SCF with norm-conserving data on one rank; then all kernels with augmentation, MPI and on-site terms | T0.5 approved; T1.1–T1.4 merged |
 | 3 | QE-comparable energies, forces, stress and relaxation for NC, ultrasoft and PAW | gate of stage 2 |
-| 4 | Wannier functions and interpolated bands from an input file | T3.3, T3.6; T1.5 merged |
+| 4 | `seedname.mmn`, `seedname.amn`, `seedname.eig` written from `seedname.nnkp` for unmodified `wannier90.x` (external Wannierisation and disentanglement; existing Rust solver stays a tested option) | T3.3, T3.6; T1.5 merged |
 | 5 | the same SCF on one GPU | the prototype T5.0 after T0.4; T5.1 after stage 2; the rest after T3.4 |
 
 ## Stage 0: foundation
@@ -72,13 +72,15 @@ Four lanes, one per crate. They start when T0.1 is closed (steps 0.1 and 0.2).
 | B4 | T1.3 | action on G vectors, symmetrization of vectors and tensors |
 | C1 | T1.4 | occupations, entropy, chemical potential |
 | C2 | T1.4 | Anderson mixing, saved state |
-| D1 | T1.5 | b vectors, spread and gradient, files |
-| D2 | T1.5 | localization of isolated bands; tight-binding test model |
-| D3 | T1.5 | disentanglement with windows and with given sets |
-| D4 | T1.5 | interpolation, cell images, `hr.dat` |
+| D1 | T1.5 | b vectors, spread and gradient, Wannier90 files (`.nnkp`, `.mmn`, `.amn`, `.eig`) |
+| D2 | T1.5 | localization of isolated bands; tight-binding test model (existing Rust solver option) |
+| D3 | T1.5 | disentanglement with windows and with given sets (existing Rust solver option) |
+| D4 | T1.5 | interpolation, cell images, `hr.dat` (existing Rust solver option) |
 | D5 | T1.5 | reference runs of Wannier90 and comparison |
 
 Order: A1 → A3; A2 → A3; A1 → A4 → A5 → A6; A3 → A6. B1 → B2; B1 → B3 → B4. C1 and C2 are independent. D1 → D2 → D3 → D5; D2 → D4. D1 starts with plain lists of points; the k meshes of B1 are connected later.
+
+Per decision 18 (2026-12-29), the main deliverable of the Wannier path is reading `seedname.nnkp` and writing `seedname.mmn`, `seedname.amn`, `seedname.eig` for unmodified `wannier90.x`. The Rust solver implemented in D2–D5 stays in `tenro-wannier` as a tested option, not the deliverable, and gets no new features.
 
 **Gate.** Each crate passes its tests alone and without MPI. `atomdata` reads every file of the test set, and its transforms agree with the
 stored values of SIRIUS where these exist.
@@ -157,21 +159,21 @@ The nightly set of difficult metals and magnets starts with 3.5.
 
 ## Stage 4: Wannier functions
 
+Per decision 18 (2026-12-29), the main path is the Wannier90 file interface: `tenro-rs` reads `seedname.nnkp` and writes `seedname.mmn`, `seedname.amn`, and `seedname.eig`, and an unmodified `wannier90.x` performs Wannierisation, disentanglement and interpolation externally. The Rust Wannier solver already in `tenro-wannier` stays as a tested option, not the deliverable, and gets no new features.
+
 | Step | Task | Content |
 |---|---|---|
 | 4.1 | T4.1 | `nscf` and `bands` |
-| 4.2 | T4.2 | M for NC, ultrasoft and PAW; links across the zone boundary |
+| 4.2 | T4.2 | read `seedname.nnkp`; compute M for NC, ultrasoft and PAW (links across the zone boundary) and write `seedname.mmn` and `seedname.eig` |
 | 4.3 | T4.2 | black-box runs that settle Q(b) of QE |
-| 4.4 | T4.2 | A from atomic functions; projectabilities; sets of bands |
-| 4.5 | T4.2 | SCDM starts |
-| 4.6 | T4.3 | control file and complete run: Si, Cu |
-| 4.7 | T4.3 | SrVO₃, and Fe with two spins |
+| 4.4 | T4.2 | compute A from atomic projections and write `seedname.amn` |
+| 4.5 | T4.2 | SCDM starts written to `seedname.amn` |
+| 4.6 | T4.3 | end-to-end file generation (`seedname.nnkp` → `.mmn`, `.amn`, `.eig`) and external `wannier90.x` run: Si, Cu |
+| 4.7 | T4.3 | end-to-end file generation and external `wannier90.x` run: SrVO₃, and Fe with two spins |
 
 Order: 4.1 → 4.2 → 4.3; 4.1 → 4.4; 4.1 → 4.5; 4.2 and 4.4 → 4.6 → 4.7; 4.3 and 4.5 → 4.7.
 
-**Gate.** For each case the k points off the mesh, the energy window and the largest allowed difference between interpolated and direct bands are
-fixed in the task issue before the first run, together with the k mesh; they are proposed there and approved by the maintainer. The same M, A and
-eigenvalues give the total spread of Wannier90 to 1e-6 Å².
+**Gate.** For each case the k mesh, the k points off the mesh, the `wannier90.x` `.win` settings (including the energy window) and the largest allowed difference between `wannier90.x`-interpolated and direct bands are fixed in the task issue before the first run; they are proposed there and approved by the maintainer. Unmodified `wannier90.x` runs on the `seedname.mmn`, `seedname.amn`, and `seedname.eig` files written by `tenro-rs` and matches the direct bands within those limits. The existing Rust solver in `tenro-wannier` stays covered by its tests as an option, with no new features.
 
 ## Stage 5: one GPU
 
@@ -196,4 +198,3 @@ Order: 5.1 → 5.2 → 5.3 → 5.4 → 5.5 → 5.6; 5.5 → 5.7. The CPU stress 
 | before steps 0.7, 0.10, 0.12 | reference machine for the CPU gates (decision 15) |
 | before step 5.1 | GPU for the gates (decision 15) |
 | at each gate | whether the next stage starts |
-| before stage 4 | that the control file is a subset of `.win` |

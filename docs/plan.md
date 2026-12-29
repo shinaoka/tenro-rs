@@ -11,7 +11,7 @@ stage 1  atomdata   crystal   scf-tools   wannier          (independent of the l
 stage 2  sphere+fft ─► atoms ─► operator ─► eigen           onsite
                             └─► density, potential
 stage 3  SCF: norm-conserving ─► ultrasoft ─► PAW ─► forces, stress ─► input, relaxation
-stage 4  bands, PAW overlaps, Wannier functions
+stage 4  bands, PAW overlaps, Wannier90 files (.mmn, .amn, .eig)
 stage 5  one GPU
 later    spin–orbit, PAW-XML and psp8, DFT+U, hybrids; last, if needed: several GPUs
 ```
@@ -37,7 +37,7 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 | T1.2 | `atomdata`: UPF v2 reader. Try the crate `upf` first | T0.6, T1.1 | the relations of the book's dataset chapter hold for all test files; bad files give typed errors |
 | T1.3 | `crystal`: cell, k mesh, symmetry with moyo (operations, atom maps, magnetic subgroup), action on G vectors, Ewald energy, force, stress | T0.1 | Madelung constants; forces and stress by finite differences; group closure |
 | T1.4 | `scf-tools`: smearing functions with entropy, chemical potential, Anderson mixing | T0.1 | electron number to 1e-12, also with unequal k weights; mixing: finite termination on a regular linear problem with full history; residual reduction with bounded history |
-| T1.5 | `wannier`: b vectors, disentanglement with energy windows and with given sets of bands, localization, interpolation, files; reference runs of Wannier90 for one isolated and one entangled case | T1.3 | tight-binding model with known spreads; same spreads as Wannier90 on given M, A, eigenvalues |
+| T1.5 | `wannier`: Wannier90 files (`.nnkp`, `.mmn`, `.amn`, `.eig`), b vectors, and the existing Rust solver (disentanglement, localization, interpolation; reference runs of Wannier90 for one isolated and one entangled case). Per decision 18 (2026-12-29), the main deliverable is the Wannier90 file interface; the Rust solver already in the repository stays as a tested option and gets no new features | T1.3 | tight-binding model with known spreads; same spreads as Wannier90 on given M, A, eigenvalues |
 
 ## Stage 2: plane-wave kernels
 
@@ -66,11 +66,13 @@ A GPU prototype of T0.4 is added before T0.5 if a machine is available. That wor
 
 ## Stage 4: Wannier functions
 
+Per decision 18 (2026-12-29), `tenro-rs` reads `seedname.nnkp` and writes `seedname.mmn`, `seedname.amn`, and `seedname.eig`; an unmodified `wannier90.x` does the rest (Wannierisation and disentanglement are external). The Rust Wannier solver already in `tenro-wannier` stays as a tested option and gets no new features.
+
 | Task | Work | Needs | Accepted when |
 |---|---|---|---|
 | T4.1 | Non-self-consistent runs: dense meshes and band paths | T3.3, T3.6 | `nscf` and `bands` samples run; eigenvalues against QE |
-| T4.2 | M and A from PAW and ultrasoft states; atomic and SCDM starts; projectabilities and the sets of frozen and excluded bands for T1.5 | T1.5, T2.7, T4.1 | identities of the book; M and A from the same stored states are equal for a serial run and for two groups of two ranks, including links across the zone boundary with spheres of different size; the choice of Q(b) in QE settled by black-box runs; gauge-invariant spread against QE with Wannier90 if both use the same Q(b), otherwise the outcome (the other transform, or neither) is recorded with the numbers and M is judged by the identities; a doublet cut by `nbnd` is completed or rejected; SCDM starts equal in serial and with two groups |
-| T4.3 | Complete run from input to interpolated bands | T1.5, T3.6, T4.2 | control file (subset of `.win`), with two different choices of the subspace for the same states and separate choices for the spins; interpolated against direct bands of T4.1 for Si, Cu and SrVO3, and for both spins of Fe |
+| T4.2 | Read `seedname.nnkp`; compute M and A from PAW and ultrasoft states (atomic and SCDM starts) and write `seedname.mmn`, `seedname.amn`, `seedname.eig` for unmodified `wannier90.x` | T1.5, T2.7, T4.1 | identities of the book; M and A from the same stored states are equal for a serial run and for two groups of two ranks, including links across the zone boundary with spheres of different size; the choice of Q(b) in QE settled by black-box runs; gauge-invariant spread against QE with unmodified `wannier90.x` if both use the same Q(b), otherwise the outcome (the other transform, or neither) is recorded with the numbers and M is judged by the identities; a doublet cut by `nbnd` is completed or rejected; SCDM starts equal in serial and with two groups |
+| T4.3 | End-to-end Wannier90 workflow: `tenro-rs` reads `seedname.nnkp` and writes `seedname.mmn`, `seedname.amn`, `seedname.eig`, and unmodified `wannier90.x` performs disentanglement, Wannierisation and interpolation (the existing Rust solver in `tenro-wannier` stays as a tested option with no new features) | T1.5, T3.6, T4.2 | from `seedname.nnkp`, `tenro-rs` writes `seedname.mmn`, `seedname.amn`, `seedname.eig` (including separate files for the two spins of magnetic runs) that unmodified `wannier90.x` runs on without modification; bands interpolated by `wannier90.x` agree with direct bands of T4.1 for Si, Cu and SrVO3, and for both spins of Fe |
 
 ## Stage 5: one GPU
 
