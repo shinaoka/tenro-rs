@@ -9,17 +9,22 @@ rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shinaoka/tenro-rs"
 publish = false
-description = "Prototype of the block application of H and S with synthetic projectors (T0.4, step 0.11)."
+description = "Prototype of the block application of H and S with synthetic projectors (T0.4, steps 0.11 and 0.12)."
 
 [lib]
 name = "tenro_bench_hpsi"
 path = "src/lib.rs"
+
+[[bin]]
+name = "bench-hpsi"
+path = "src/main.rs"
 
 [dependencies]
 num-complex = "0.4"
 num-traits = "0.2"
 tenferro-cpu = { version = "0.19.0", default-features = false, features = ["dtype-c64", "dtype-c32"] }
 tenferro-fft = { version = "0.19.0", default-features = false, features = ["dtype-c64", "dtype-c32"] }
+tenferro-linalg = { version = "0.19.0", default-features = false, features = ["dtype-c64"] }
 tenferro-tensor = "0.19.0"
 tenro-bench-fft = { path = "../fft" }
 thiserror = "2"

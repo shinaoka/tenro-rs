@@ -5,6 +5,7 @@
 //! threads over bands vs. threads inside one FFT, configurable batch size,
 //! and RustFFT or optional FFTW backends of `tenferro-fft`.
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions};
 use tenferro_tensor::{TypedTensorViewMut, TypedTensorWrite};
-use threadteam::{Exec, Pool, Team};
+use threadteam::{Exec, Pool, ProcBind};
 
 use crate::comm::Comm;
 use crate::error::FftBenchError;
@@ -226,29 +227,36 @@ impl CachedNDimOpts {
 
 /// Execution backend for `OverBands` mode and rank-local parallel loops.
 ///
-/// Reserves a persistent `threadteam::Team` so worker `i` stays mapped to the
-/// same pinned thread between first-touch initialization and timed iterations,
-/// falling back to a plain `Pool` if reservation is refused.
+/// Reserves a persistent team so worker `i` stays mapped to the same thread
+/// between first-touch initialization and timed iterations, falling back to a
+/// plain `Pool` if reservation is refused. With one rank the pool is pinned to
+/// the calling thread's CPUs; with multiple ranks it is left unpinned so
+/// in-process simulated ranks do not pin their teams onto the same CPUs. The
+/// reserved team lives inside a `CpuEngine` so callers can run their own
+/// contractions on the same team instead of building a second pool.
 enum OverBandsPool {
-    Team(Box<Team>),
+    Engine(Box<CpuEngine>),
     Pool(Pool),
 }
 
 impl OverBandsPool {
-    fn build(n_threads: usize) -> Result<Self, FftBenchError> {
-        let pool = Pool::builder()
-            .threads(n_threads)
+    fn build(n_threads: usize, pin: bool) -> Result<Self, FftBenchError> {
+        let mut builder = Pool::builder().threads(n_threads);
+        if !pin {
+            builder = builder.proc_bind(&[ProcBind::Unpinned]);
+        }
+        let pool = builder
             .build()
             .map_err(|e| FftBenchError::ThreadPool(e.to_string()))?;
-        match pool.into_team(n_threads) {
-            Ok(team) => Ok(Self::Team(Box::new(team))),
+        match CpuEngine::try_new(pool) {
+            Ok(engine) => Ok(Self::Engine(Box::new(engine))),
             Err(err) => Ok(Self::Pool(err.into_pool())),
         }
     }
 
     fn width(&self) -> usize {
         match self {
-            Self::Team(team) => team.size().get(),
+            Self::Engine(engine) => engine.num_threads(),
             Self::Pool(pool) => pool.width().get(),
         }
     }
@@ -259,7 +267,12 @@ impl OverBandsPool {
         f: impl FnOnce(Exec<'_>) -> R,
     ) -> Result<R, FftBenchError> {
         match self {
-            Self::Team(team) => Ok(f(team.exec_mut(width))),
+            Self::Engine(engine) => {
+                let width = NonZeroUsize::new(width).unwrap_or(NonZeroUsize::MIN);
+                engine
+                    .with_exec(|exec| f(exec.token().limit(width)))
+                    .map_err(|e| FftBenchError::ThreadPool(e.to_string()))
+            }
             Self::Pool(pool) => {
                 let exec =
                     Exec::new(pool, width).map_err(|e| FftBenchError::ThreadPool(e.to_string()))?;
@@ -470,6 +483,7 @@ impl VariantAPlan {
 
         let nranks = g_layout.nranks();
         let rank = g_layout.rank();
+        let pin_team = nranks == 1;
         let band_dist = BandDistribution::new(g_layout.n_bands(), nranks, rank)?;
         let n_bands_local = band_dist.n_bands_local();
         let n_g_local = g_layout.n_g_local();
@@ -561,7 +575,7 @@ impl VariantAPlan {
                 let n_local_lanes = config.mode.n_lanes(n_bands_local);
                 let active_workers = config.n_threads.min(n_local_lanes.max(1));
                 let pool = if config.n_threads > 1 && n_bands_local > 0 {
-                    Some(OverBandsPool::build(config.n_threads)?)
+                    Some(OverBandsPool::build(config.n_threads, pin_team)?)
                 } else {
                     None
                 };
@@ -578,7 +592,7 @@ impl VariantAPlan {
                             (2 * (lane_start + lane_count)).min(n_bands_local),
                         ),
                     };
-                    let engine = build_cpu_engine(1, config.backend)?;
+                    let engine = build_cpu_engine(1, config.backend, pin_team)?;
                     workers.push(WorkerState::new_unallocated(band_start..band_end, engine));
                     lane_start += lane_count;
                 }
@@ -590,7 +604,7 @@ impl VariantAPlan {
                 } else {
                     1
                 };
-                let engine = build_cpu_engine(engine_threads, config.backend)?;
+                let engine = build_cpu_engine(engine_threads, config.backend, pin_team)?;
                 let worker = WorkerState::new_unallocated(0..n_bands_local, engine);
                 (None, vec![worker])
             }
@@ -758,6 +772,16 @@ impl VariantAPlan {
     /// Exact integer 1D FFT line counts per axis for this plan's skip mode.
     pub fn line_counts(&self) -> LineCounts {
         self.map.line_counts(self.config.skip_mode)
+    }
+
+    /// Engine owning the reserved team used by `OverBands` mode, if one was
+    /// reserved. Other computations can run on this engine so the rank has one
+    /// team instead of building a second pool.
+    pub fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
+        match &mut self.over_bands_pool {
+            Some(OverBandsPool::Engine(engine)) => Some(engine),
+            _ => None,
+        }
     }
 
     /// Total number of cached `tenferro-fft` plan entries across all workers.
@@ -1689,16 +1713,21 @@ fn parallel_gather_gamma_from_sticks(
 }
 
 /// Build a `CpuEngine` configured with `n_threads` and the selected FFT backend.
+/// The pool is pinned when `pin` is true and left unpinned otherwise.
 pub(crate) fn build_cpu_engine(
     n_threads: usize,
     backend: FftBackendKind,
+    pin: bool,
 ) -> Result<CpuEngine, FftBenchError> {
     #[allow(unused_mut)]
     let mut engine = if n_threads <= 1 {
         CpuEngine::serial()
     } else {
-        let pool = Pool::builder()
-            .threads(n_threads)
+        let mut builder = Pool::builder().threads(n_threads);
+        if !pin {
+            builder = builder.proc_bind(&[ProcBind::Unpinned]);
+        }
+        let pool = builder
             .build()
             .map_err(|e| FftBenchError::ThreadPool(e.to_string()))?;
         CpuEngine::new(pool)

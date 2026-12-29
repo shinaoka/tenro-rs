@@ -286,7 +286,7 @@ impl VariantCPlan {
             .max()
             .unwrap_or(0);
 
-        let engine = build_cpu_engine(config.n_threads, config.backend)?;
+        let engine = build_cpu_engine(config.n_threads, config.backend, nranks == 1)?;
         Ok(Self {
             map,
             g_layout,
@@ -336,6 +336,13 @@ impl VariantCPlan {
     /// Plan configuration.
     pub const fn config(&self) -> VariantCConfig {
         self.config
+    }
+
+    /// Engine owning the plan's thread team (serial when `n_threads <= 1`).
+    /// Callers can reuse it for other contractions so the rank has one team
+    /// instead of two.
+    pub fn shared_engine_mut(&mut self) -> &mut CpuEngine {
+        &mut self.engine
     }
 
     /// Exact 1D FFT line counts per axis (one direction, one lane).
