@@ -121,13 +121,14 @@ fn ownership_shapes_give_consistent_serial_partitions() {
     for (p_g, p_b) in [(1usize, 1usize), (1, 2), (2, 1), (2, 2), (3, 2)] {
         let sphere_c = Arc::clone(&sphere);
         let ranks = ProcessGrid::run_simulated(p_g, p_b, move |grid| {
-            let g_map = GMap::partition(&[Arc::clone(&sphere_c)], &grid)?;
+            let id = KsId { k: 0, spin: 0 };
+            let g_map = GMap::partition(&[(id, Arc::clone(&sphere_c))], &grid)?;
             let band_map = BandMap::block_cyclic(&n_bands, &grid, 1, false)?;
             Ok(RankLayout {
                 rank_g: grid.rank_g(),
                 rank_b: grid.rank_b(),
-                g_local: g_map.local_slot(0).to_vec(),
-                g_owner: g_map.owner_slot(0).to_vec(),
+                g_local: g_map.local_slot(id)?.to_vec(),
+                g_owner: g_map.owner_slot(id)?.to_vec(),
                 band_global: band_map
                     .global_slot(0)
                     .iter()
@@ -216,12 +217,13 @@ fn uneven_and_empty_parts_are_allowed() {
     let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.0, GSphere::Full, &cell).unwrap());
     assert_eq!(sphere.len(), 1);
     let ranks = ProcessGrid::run_simulated(4, 3, move |grid| {
-        let g_map = GMap::partition(&[Arc::clone(&sphere)], &grid)?;
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = GMap::partition(&[(id, Arc::clone(&sphere))], &grid)?;
         let band_map = BandMap::block_cyclic(&[1usize], &grid, 1, false)?;
         Ok((
             grid.rank_g(),
             grid.rank_b(),
-            g_map.local_slot(0).len(),
+            g_map.local_slot(id)?.len(),
             band_map.local_slot(0).len(),
         ))
     })
@@ -240,7 +242,8 @@ fn locking_and_compaction_preserve_global_ids() {
     let slots_c = slots.clone();
     let sphere_c = Arc::clone(&sphere);
     let results = ProcessGrid::run_simulated(1, 2, move |grid| {
-        let g_map = Arc::new(GMap::partition(&[Arc::clone(&sphere_c)], &grid)?);
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&sphere_c))], &grid)?);
         let mut band_map = BandMap::block_cyclic(&[2usize], &grid, 2, false)?;
         band_map.lock(0, 0, true)?;
         band_map.lock(0, 1, true)?;
@@ -252,7 +255,7 @@ fn locking_and_compaction_preserve_global_ids() {
             Arc::clone(&g_map),
             band_map.clone(),
         )?;
-        let active = block.n_band()[0];
+        let active = block.n_unlocked(0);
         let local_len = block.band_local(0);
         let dim = block.dim()[0];
         let mut compacted = band_map;
@@ -286,7 +289,8 @@ fn gamma_pairs_and_spinor_rejections() {
     let slots = vec![KsId { k: 0, spin: 0 }];
     let gamma_c = Arc::clone(&gamma);
     let results = ProcessGrid::run_simulated(1, 2, move |grid| {
-        let g_map = Arc::new(GMap::partition(&[Arc::clone(&gamma_c)], &grid)?);
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&gamma_c))], &grid)?);
         let band_map = BandMap::block_cyclic(&[3usize], &grid, 2, true)?;
         let entries = band_map
             .global_slot(0)
@@ -295,7 +299,7 @@ fn gamma_pairs_and_spinor_rejections() {
             .collect::<Vec<_>>();
         let local = band_map.local_slot(0).to_vec();
         let block = WaveBlock::<f64>::zeros(
-            vec![KsId { k: 0, spin: 0 }],
+            vec![id],
             GSphere::RealGamma,
             1,
             Arc::clone(&grid),
@@ -323,7 +327,8 @@ fn gamma_pairs_and_spinor_rejections() {
     // Spinor + RealGamma rejected by WaveBlock.
     let slots_a = slots.clone();
     ProcessGrid::run_simulated(1, 1, move |grid| {
-        let g_map = Arc::new(GMap::partition(&[Arc::clone(&gamma)], &grid)?);
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&gamma))], &grid)?);
         let band_map = BandMap::block_cyclic(&[3usize], &grid, 2, true)?;
         let err = WaveBlock::<f64>::zeros(
             slots_a.clone(),
@@ -343,7 +348,8 @@ fn gamma_pairs_and_spinor_rejections() {
     let full = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::Full, &cell).unwrap());
     let slots_b = slots.clone();
     ProcessGrid::run_simulated(1, 1, move |grid| {
-        let g_map = Arc::new(GMap::partition(&[Arc::clone(&full)], &grid)?);
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&full))], &grid)?);
         let band_map = BandMap::block_cyclic(&[2usize], &grid, 2, true)?;
         let err = WaveBlock::<f64>::zeros(
             slots_b.clone(),
@@ -358,4 +364,264 @@ fn gamma_pairs_and_spinor_rejections() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn coarse_difference_rule_at_nonzero_k_and_s2_in_place_changes() {
+    let cell = cubic_cell(4.0);
+    // Reviewer example: cubic a = 4, k = (1/2, 0, 0), 4 Ha retains G0 in
+    // {-2, ..., 1}, largest difference 3; N = 7 is therefore valid.
+    let shifted = Arc::new(Sphere::new([0.5, 0.0, 0.0], 4.0, GSphere::Full, &cell).unwrap());
+    let g0: Vec<i32> = shifted.g_vecs().iter().map(|g| g[0]).collect();
+    assert_eq!(*g0.iter().min().unwrap(), -2);
+    assert_eq!(*g0.iter().max().unwrap(), 1);
+    let box7 = FftBox::new([7, 7, 7]).unwrap();
+    let map = SphereBoxMap::coarse(Arc::clone(&shifted), box7).unwrap();
+    assert_eq!(map.box_indices().len(), shifted.len());
+    let err =
+        SphereBoxMap::coarse(Arc::clone(&shifted), FftBox::new([6, 7, 7]).unwrap()).unwrap_err();
+    assert!(matches!(err, PlanewaveError::BoxTooSmall { axis: 0, .. }));
+
+    // S2: fixed capacity, in-place band map/width changes, slot removal, and
+    // BandMap append/unlock.
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::Full, &cell).unwrap());
+    let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
+    let slots_c = slots.clone();
+    let sphere_c = Arc::clone(&sphere);
+    let results = ProcessGrid::run_simulated(1, 2, move |grid| {
+        let entries = vec![
+            (KsId { k: 0, spin: 0 }, Arc::clone(&sphere_c)),
+            (KsId { k: 1, spin: 0 }, Arc::clone(&sphere_c)),
+        ];
+        let g_map = Arc::new(GMap::partition(&entries, &grid)?);
+        let band_map = BandMap::block_cyclic(&[2usize, 2usize], &grid, 1, false)?;
+        let capacity = 4usize;
+        let n_g = g_map.local_slot(KsId { k: 0, spin: 0 })?.len();
+        let zero = tenferro_tensor::Complex64::new(0.0, 0.0);
+        let data = tenferro_tensor::TypedTensor::from_vec_col_major(
+            [n_g, 1, capacity, 2],
+            vec![zero; n_g * capacity * 2],
+        )
+        .unwrap();
+        let mut block = WaveBlock::<f64>::from_data(
+            data,
+            slots_c.clone(),
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map,
+        )?;
+        let shape_before = block.data().shape().to_vec();
+        // Grow the map with two appended columns on the second slot and release
+        // a lock on one of them.
+        let mut grown = block.band_owner().clone();
+        grown.append(1, 2)?;
+        grown.lock(1, 0, true)?;
+        let locked_unlocked = block.n_unlocked(1);
+        let _ = locked_unlocked;
+        grown.unlock(1, 0)?;
+        block.set_band_map(grown)?;
+        let widths = block.n_band().to_vec();
+        let unlocked_after_grow = (block.n_unlocked(0), block.n_unlocked(1));
+        // A map exceeding the fixed capacity is rejected without changing data.
+        let mut too_wide = block.band_owner().clone();
+        too_wide.append(0, 2 * capacity + 1)?;
+        let err = block.set_band_map(too_wide).unwrap_err();
+        assert!(matches!(err, PlanewaveError::BandCapacityExceeded { .. }));
+        // Checked width change keeps the prefix of the local list.
+        let old_len = block.band_local(1);
+        if old_len > 0 {
+            block.set_band_width(1, old_len - 1)?;
+        }
+        let width_after = block.band_local(1);
+        let err = block.set_band_width(0, capacity + 1).unwrap_err();
+        assert!(matches!(err, PlanewaveError::BandCapacityExceeded { .. }));
+        let shape_after_map = block.data().shape().to_vec();
+        // In-place slot removal shifts the remaining slot and keeps capacity.
+        block.remove_slot(0)?;
+        let shape_after_remove = block.data().shape().to_vec();
+        let remaining = block.slots().to_vec();
+        let err = block.remove_slot(3).unwrap_err();
+        assert!(matches!(err, PlanewaveError::InvalidSlot { .. }));
+        Ok((
+            grid.rank_b(),
+            capacity,
+            shape_before,
+            shape_after_map,
+            shape_after_remove,
+            widths,
+            unlocked_after_grow,
+            width_after,
+            remaining,
+        ))
+    })
+    .unwrap();
+    for rank in &results {
+        assert_eq!(rank.2, rank.3, "band map change keeps the data shape");
+        assert_eq!(rank.2[2], rank.1, "fixed band capacity");
+        assert_eq!(rank.4[2], rank.1, "removal keeps the fixed capacity");
+        assert_eq!(rank.4[3], 1);
+        assert_eq!(rank.8, vec![KsId { k: 1, spin: 0 }]);
+    }
+    // block_size 1 over P_b 2 gives even ids to rank 0 and odd ids to rank 1.
+    let r0 = results.iter().find(|r| r.0 == 0).unwrap();
+    let r1 = results.iter().find(|r| r.0 == 1).unwrap();
+    assert_eq!(r0.5, vec![1, 2], "rank 0 owns even band ids 0 and 2");
+    assert_eq!(r1.5, vec![1, 2], "rank 1 owns odd band ids 1 and 3");
+    assert_eq!(r0.6, (1, 2));
+    assert_eq!(r1.6, (1, 2), "unlock releases the lock");
+    assert_eq!(r0.7, 1, "width change truncates slot 1 to one column");
+    assert_eq!(r1.7, 1);
+}
+
+#[test]
+fn simulated_ranks_cover_skewed_gamma_half_and_spinor_blocks() {
+    let skewed =
+        Arc::new(Sphere::new([0.1, -0.2, 0.3], 1.5, GSphere::Full, &skewed_cell()).unwrap());
+    let skewed_c = Arc::clone(&skewed);
+    let skewed_ranks = ProcessGrid::run_simulated(2, 2, move |grid| {
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = GMap::partition(&[(id, Arc::clone(&skewed_c))], &grid)?;
+        let band_map = BandMap::block_cyclic(&[5usize], &grid, 2, false)?;
+        let block = WaveBlock::<f64>::zeros(
+            vec![id],
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::new(g_map.clone()),
+            band_map,
+        )?;
+        Ok((
+            grid.rank_g(),
+            grid.rank_b(),
+            g_map.owner_slot(id)?.to_vec(),
+            g_map.local_slot(id)?.to_vec(),
+            block.n_band()[0],
+            block.dim()[0],
+            block.band_local(0),
+            block.band_owner().local_slot(0).to_vec(),
+        ))
+    })
+    .unwrap();
+    let owner = &skewed_ranks[0].2;
+    for rank in &skewed_ranks {
+        assert_eq!(&rank.2, owner, "skewed G owner table agrees on all ranks");
+        assert_eq!(rank.5, skewed.len());
+        assert_eq!(rank.4, rank.6);
+        for &g in &rank.3 {
+            assert_eq!(owner[g], rank.0);
+        }
+    }
+    let mut all_g = Vec::new();
+    for rank_g in 0..2 {
+        let list = skewed_ranks
+            .iter()
+            .find(|r| r.0 == rank_g && r.1 == 0)
+            .unwrap()
+            .3
+            .clone();
+        all_g.extend(list);
+    }
+    all_g.sort_unstable();
+    assert_eq!(all_g, (0..skewed.len()).collect::<Vec<_>>());
+    // Band ownership union over rank_b, independent of rank_g.
+    let mut all_b = Vec::new();
+    for rank_b in 0..2 {
+        let local = &skewed_ranks
+            .iter()
+            .find(|r| r.0 == 0 && r.1 == rank_b)
+            .unwrap()
+            .7;
+        all_b.extend(local.iter().copied());
+    }
+    all_b.sort_unstable();
+    assert_eq!(all_b, (0..5).collect::<Vec<_>>());
+
+    // Gamma half sphere with P_G = 3 > 1 and P_b = 2.
+    let cell = cubic_cell(4.0);
+    let gamma = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::RealGamma, &cell).unwrap());
+    let gamma_c = Arc::clone(&gamma);
+    let gamma_ranks = ProcessGrid::run_simulated(3, 2, move |grid| {
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = GMap::partition(&[(id, Arc::clone(&gamma_c))], &grid)?;
+        let band_map = BandMap::block_cyclic(&[5usize], &grid, 2, true)?;
+        let block = WaveBlock::<f64>::zeros(
+            vec![id],
+            GSphere::RealGamma,
+            1,
+            Arc::clone(&grid),
+            Arc::new(g_map.clone()),
+            band_map.clone(),
+        )?;
+        Ok((
+            grid.rank_g(),
+            grid.rank_b(),
+            g_map.owner_slot(id)?.to_vec(),
+            g_map.local_slot(id)?.to_vec(),
+            band_map
+                .global_slot(0)
+                .iter()
+                .map(|e| e.owner)
+                .collect::<Vec<_>>(),
+            block.dim()[0],
+            block.n_band()[0],
+            block.band_capacity(),
+        ))
+    })
+    .unwrap();
+    let owner = &gamma_ranks[0].2;
+    for rank in &gamma_ranks {
+        assert_eq!(&rank.2, owner);
+        assert_eq!(rank.5, 2 * gamma.len() - 1);
+        assert_eq!(rank.6, rank.7);
+        assert_eq!(rank.4[0], rank.4[1], "Gamma pair stays in one column");
+        assert_ne!(rank.4[2], rank.4[0], "odd last band is alone");
+    }
+    let g0 = gamma.g0_index().unwrap();
+    let g0_owners: Vec<usize> = gamma_ranks
+        .iter()
+        .filter(|r| r.1 == 0)
+        .map(|r| r.2[g0])
+        .collect();
+    assert_eq!(g0_owners.len(), 3);
+    let owned_once = gamma_ranks
+        .iter()
+        .filter(|r| r.1 == 0 && r.2[g0] == r.0)
+        .count();
+    assert_eq!(owned_once, 1, "G = 0 is owned by exactly one G rank");
+
+    // Spinor block on a divided grid.
+    let full = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::Full, &cell).unwrap());
+    let full_c = Arc::clone(&full);
+    let spin_ranks = ProcessGrid::run_simulated(2, 2, move |grid| {
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&full_c))], &grid)?);
+        let band_map = BandMap::block_cyclic(&[4usize], &grid, 1, false)?;
+        let block = WaveBlock::<f64>::zeros(
+            vec![id],
+            GSphere::Full,
+            2,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map,
+        )?;
+        Ok((
+            grid.rank_g(),
+            grid.rank_b(),
+            block.spinor(),
+            block.dim()[0],
+            block.n_g()[0],
+            g_map.local_slot(id)?.len(),
+            block.data().shape().to_vec(),
+            block.band_local(0),
+        ))
+    })
+    .unwrap();
+    for rank in &spin_ranks {
+        assert_eq!(rank.2, 2);
+        assert_eq!(rank.3, full.len() * 2);
+        assert_eq!(rank.4, rank.5);
+        assert_eq!(rank.6, vec![rank.5, 2, rank.7, 1]);
+    }
 }

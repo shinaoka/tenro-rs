@@ -184,7 +184,9 @@ pub fn g_to_real(
         });
     }
     if g.sphere().as_ref() != fft.sphere().as_ref() {
-        return Err(PlanewaveError::IncompatibleBlocks { what: "GField sphere" });
+        return Err(PlanewaveError::IncompatibleBlocks {
+            what: "GField sphere",
+        });
     }
     if g.ncomp() != r.ncomp() {
         return Err(PlanewaveError::ShapeMismatch {
@@ -211,7 +213,9 @@ pub fn real_to_g(
         });
     }
     if g.sphere().as_ref() != fft.sphere().as_ref() {
-        return Err(PlanewaveError::IncompatibleBlocks { what: "GField sphere" });
+        return Err(PlanewaveError::IncompatibleBlocks {
+            what: "GField sphere",
+        });
     }
     if g.ncomp() != r.ncomp() {
         return Err(PlanewaveError::ShapeMismatch {

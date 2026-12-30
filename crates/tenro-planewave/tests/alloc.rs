@@ -63,7 +63,8 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
     let box_ = FftBox::new([8, 8, 8]).unwrap();
     let grid = ProcessGrid::serial();
     let slots = vec![KsId { k: 0, spin: 0 }];
-    let g_map = Arc::new(GMap::partition(&[Arc::clone(&sphere)], &grid).unwrap());
+    let id0 = slots[0];
+    let g_map = Arc::new(GMap::partition(&[(id0, Arc::clone(&sphere))], &grid).unwrap());
     let band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false).unwrap();
     let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
     let mut psi = WaveBlock::<f64>::zeros(
@@ -92,7 +93,9 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
         BandMap::block_cyclic(&[2usize], &grid, 1, false).unwrap(),
     )
     .unwrap();
+    let mut engine = CpuEngine::serial();
     let mut fft = WavefunctionFft::new(
+        &mut engine,
         box_,
         Arc::clone(&grid),
         slots.clone(),
@@ -101,7 +104,6 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
         1,
     )
     .unwrap();
-    let mut engine = CpuEngine::serial();
     let v = TypedTensor::from_vec_col_major([8, 8, 8], vec![1.0f64; box_.len()]).unwrap();
     for _ in 0..2 {
         fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
@@ -188,5 +190,79 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
             .unwrap()),
         0,
         "BoxMap dense_to_coarse allocated after warm-up"
+    );
+
+    // Multi-thread engine with batch_size > 1.
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::new([0.1, -0.2, 0.05], 1.5, GSphere::Full, &cell).unwrap());
+    let box_ = FftBox::new([10, 8, 12]).unwrap();
+    let grid = ProcessGrid::serial();
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let id0 = slots[0];
+    let g_map = Arc::new(GMap::partition(&[(id0, Arc::clone(&sphere))], &grid).unwrap());
+    let band_map = BandMap::block_cyclic(&[4usize], &grid, 1, false).unwrap();
+    let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
+    let mut psi = WaveBlock::<f64>::zeros(
+        slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    let n_g = sphere.len();
+    let mut rng = 77u64;
+    for b in 0..4 {
+        for g in 0..n_g {
+            psi.data_mut()[g + n_g * b] =
+                Complex64::new(common::lcg(&mut rng), common::lcg(&mut rng));
+        }
+    }
+    let mut out = WaveBlock::<f64>::zeros(
+        slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map,
+    )
+    .unwrap();
+    let pool = tenferro_cpu::Pool::builder().threads(2).build().unwrap();
+    let mut engine = CpuEngine::try_new(pool).unwrap();
+    assert_eq!(engine.num_threads(), 2);
+    let mut fft = WavefunctionFft::new(
+        &mut engine,
+        box_,
+        Arc::clone(&grid),
+        slots.clone(),
+        Arc::clone(&g_map),
+        vec![(id0, map)],
+        2,
+    )
+    .unwrap();
+    let [n0, n1, n2] = box_.dims();
+    let v = TypedTensor::from_vec_col_major([n0, n1, n2], vec![1.25f64; box_.len()]).unwrap();
+    for _ in 0..2 {
+        fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
+    }
+    assert_eq!(
+        measure(|| fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap()),
+        0,
+        "multithread apply_local allocated after warm-up"
+    );
+    let weights = vec![vec![1.0f64, 0.5, 0.25, -0.25]];
+    let mut rho =
+        TypedTensor::from_vec_col_major([n0, n1, n2, 1], vec![0.0f64; box_.len()]).unwrap();
+    for _ in 0..2 {
+        fft.accumulate_density(&mut engine, &psi, &weights, &mut rho)
+            .unwrap();
+    }
+    assert_eq!(
+        measure(|| fft
+            .accumulate_density(&mut engine, &psi, &weights, &mut rho)
+            .unwrap()),
+        0,
+        "multithread accumulate_density allocated after warm-up"
     );
 }

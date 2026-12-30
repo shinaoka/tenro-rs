@@ -349,9 +349,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         for (i, &d) in v_shape_slice.iter().enumerate() {
             v_shape[i] = d;
         }
-        let v_data = v
-            .as_slice()
-            .map_err(PlanewaveError::Tensor)?;
+        let v_data = v.as_slice().map_err(PlanewaveError::Tensor)?;
         let psi_data = psi.data_slice();
         let n_g = psi.n_g();
         let block_slots = psi.slots();
@@ -1033,12 +1031,8 @@ impl DenseFft {
     ) -> Result<(), PlanewaveError> {
         let ncomp = self.validate_shapes(g.shape(), r.shape())?;
         let box_len = self.box_.len();
-        let g_data = g
-            .as_slice()
-            .map_err(PlanewaveError::Tensor)?;
-        let r_data = r
-            .host_data_mut()
-            .map_err(PlanewaveError::Tensor)?;
+        let g_data = g.as_slice().map_err(PlanewaveError::Tensor)?;
+        let r_data = r.host_data_mut().map_err(PlanewaveError::Tensor)?;
         let needed = box_len * ncomp;
         self.buf[..needed].fill(Complex64::new(0.0, 0.0));
         let n_g = self.map.sphere().len();
@@ -1069,12 +1063,8 @@ impl DenseFft {
     ) -> Result<(), PlanewaveError> {
         let ncomp = self.validate_shapes(g.shape(), r.shape())?;
         let box_len = self.box_.len();
-        let r_data = r
-            .as_slice()
-            .map_err(PlanewaveError::Tensor)?;
-        let g_data = g
-            .host_data_mut()
-            .map_err(PlanewaveError::Tensor)?;
+        let r_data = r.as_slice().map_err(PlanewaveError::Tensor)?;
+        let g_data = g.host_data_mut().map_err(PlanewaveError::Tensor)?;
         let needed = box_len * ncomp;
         for (index, &value) in r_data[..needed].iter().enumerate() {
             self.buf[index] = Complex64::new(value, 0.0);

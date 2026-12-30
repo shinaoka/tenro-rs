@@ -467,9 +467,7 @@ impl GMap {
 
     /// Global G index to process-column owner for `id`, or `None` when absent.
     pub fn owner(&self, id: KsId) -> Option<&[usize]> {
-        self.index
-            .get(&id)
-            .map(|&slot| self.owner[slot].as_slice())
+        self.index.get(&id).map(|&slot| self.owner[slot].as_slice())
     }
 
     /// Local list for one slot identity.
@@ -651,7 +649,10 @@ impl BandMap {
         let entries = self
             .global
             .get_mut(slot)
-            .ok_or(PlanewaveError::InvalidSlot { slot, slots: n_slots })?;
+            .ok_or(PlanewaveError::InvalidSlot {
+                slot,
+                slots: n_slots,
+            })?;
         let start = entries.len();
         let local = &mut self.local[slot];
         for offset in 0..count {
@@ -808,10 +809,9 @@ impl<T: WaveScalar> WaveBlock<T> {
         let mut n_g = Vec::with_capacity(slots.len());
         let mut dim = Vec::with_capacity(slots.len());
         let mut n_band = Vec::with_capacity(slots.len());
-        for slot in 0..slots.len() {
-            let id = slots[slot];
-            let local_g = g_owner.local_slot(id)?.len();
-            let global_g = g_owner.owner_slot(id)?.len();
+        for (slot, id) in slots.iter().enumerate() {
+            let local_g = g_owner.local_slot(*id)?.len();
+            let global_g = g_owner.owner_slot(*id)?.len();
             let local_bands = band_owner.local_slot(slot);
             n_g.push(local_g);
             dim.push(match sphere {
@@ -1021,7 +1021,7 @@ impl<T: WaveScalar> WaveBlock<T> {
         let band_cap = shape[2];
         let stride = g_max * spinor * band_cap;
         let empty = TypedTensor::from_vec_col_major([0usize; 4], Vec::new())
-            .map_err(|error| PlanewaveError::Tensor(error))?;
+            .map_err(PlanewaveError::Tensor)?;
         let old = std::mem::replace(&mut self.data, empty);
         let (_, mut values) = old
             .into_vec_col_major()
@@ -1032,9 +1032,8 @@ impl<T: WaveScalar> WaveBlock<T> {
             values.copy_within(start..end, index * stride);
         }
         values.truncate((n_slots - 1) * stride);
-        self.data =
-            TypedTensor::from_vec_col_major([g_max, spinor, band_cap, n_slots - 1], values)
-                .map_err(PlanewaveError::Tensor)?;
+        self.data = TypedTensor::from_vec_col_major([g_max, spinor, band_cap, n_slots - 1], values)
+            .map_err(PlanewaveError::Tensor)?;
         self.slots.remove(index);
         self.n_g.remove(index);
         self.dim.remove(index);

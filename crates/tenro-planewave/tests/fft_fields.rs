@@ -3,7 +3,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{cubic_cell, hermite_g_field, lcg, random_complex};
-use tenferro_cpu::CpuEngine;
+use tenferro_cpu::{CpuEngine, Pool};
 use tenferro_tensor::{Complex64, TypedTensor};
 use tenro_planewave::{
     BandMap, BoxMap, DenseFft, DenseLayout, FftBox, GField, GMap, GSphere, KsId, PlanewaveError,
@@ -29,7 +29,8 @@ fn wavefunction_round_trip_apply_local_and_density() {
     let box_ = FftBox::new([8, 8, 8]).unwrap();
     let grid = ProcessGrid::serial();
     let slots = vec![KsId { k: 0, spin: 0 }];
-    let g_map = Arc::new(GMap::partition(&[Arc::clone(&sphere)], &grid).unwrap());
+    let id0 = slots[0];
+    let g_map = Arc::new(GMap::partition(&[(id0, Arc::clone(&sphere))], &grid).unwrap());
     let band_map = BandMap::block_cyclic(&[3usize], &grid, 1, false).unwrap();
     let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
     let mut psi = WaveBlock::<f64>::zeros(
@@ -49,7 +50,9 @@ fn wavefunction_round_trip_apply_local_and_density() {
             psi.data_mut()[idx] = random_complex(&mut rng);
         }
     }
+    let mut engine = CpuEngine::serial();
     let mut fft = WavefunctionFft::new(
+        &mut engine,
         box_,
         Arc::clone(&grid),
         slots.clone(),
@@ -58,7 +61,6 @@ fn wavefunction_round_trip_apply_local_and_density() {
         1,
     )
     .unwrap();
-    let mut engine = CpuEngine::serial();
 
     let box_len = box_.len();
     let mut expanded = TypedTensor::from_vec_col_major(
@@ -142,7 +144,8 @@ fn spinor_layout_padding_nan_and_density() {
     let box_ = FftBox::new([8, 8, 8]).unwrap();
     let grid = ProcessGrid::serial();
     let slots = vec![KsId { k: 0, spin: 0 }];
-    let g_map = Arc::new(GMap::partition(&[Arc::clone(&sphere)], &grid).unwrap());
+    let id0 = slots[0];
+    let g_map = Arc::new(GMap::partition(&[(id0, Arc::clone(&sphere))], &grid).unwrap());
     let band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false).unwrap();
     let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
     let n_g = sphere.len();
@@ -192,7 +195,9 @@ fn spinor_layout_padding_nan_and_density() {
             }
         }
     }
+    let mut engine = CpuEngine::serial();
     let mut fft = WavefunctionFft::new(
+        &mut engine,
         box_,
         Arc::clone(&grid),
         slots.clone(),
@@ -201,7 +206,6 @@ fn spinor_layout_padding_nan_and_density() {
         1,
     )
     .unwrap();
-    let mut engine = CpuEngine::serial();
     let ones = TypedTensor::from_vec_col_major([8, 8, 8], vec![1.0f64; box_.len()]).unwrap();
     let mut out_padded = WaveBlock::<f64>::from_data(
         TypedTensor::from_vec_col_major([g_max, 2, band_max, 1], vec![nan; g_max * 2 * band_max])
@@ -253,7 +257,7 @@ fn spinor_layout_padding_nan_and_density() {
     // Spinor density: charge and magnetization components.
     let zero_sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.0, GSphere::Full, &cell).unwrap());
     let small_box = FftBox::new([2, 2, 2]).unwrap();
-    let g_map0 = Arc::new(GMap::partition(&[Arc::clone(&zero_sphere)], &grid).unwrap());
+    let g_map0 = Arc::new(GMap::partition(&[(id0, Arc::clone(&zero_sphere))], &grid).unwrap());
     let band_map0 = BandMap::block_cyclic(&[1usize], &grid, 1, false).unwrap();
     let map0 = Arc::new(SphereBoxMap::coarse(Arc::clone(&zero_sphere), small_box).unwrap());
     let mut spin_psi = WaveBlock::<f64>::zeros(
@@ -270,6 +274,7 @@ fn spinor_layout_padding_nan_and_density() {
     spin_psi.data_mut()[valid_index(1, 2, 1, g0, 0, 0, 0)] = Complex64::new(1.0, 0.0);
     spin_psi.data_mut()[valid_index(1, 2, 1, g0, 1, 0, 0)] = Complex64::new(0.0, 1.0);
     let mut spin_fft = WavefunctionFft::new(
+        &mut engine,
         small_box,
         Arc::clone(&grid),
         slots.clone(),
@@ -300,7 +305,8 @@ fn real_gamma_transform_and_pg_rejections() {
     let gamma_c = Arc::clone(&gamma);
     let slots_a = slots.clone();
     ProcessGrid::run_simulated(1, 1, move |grid| {
-        let g_map = Arc::new(GMap::partition(&[Arc::clone(&gamma_c)], &grid)?);
+        let id = slots_a[0];
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&gamma_c))], &grid)?);
         let band_map = BandMap::block_cyclic(&[2usize], &grid, 2, true)?;
         let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&gamma_c), box_)?);
         let mut block = WaveBlock::<f64>::zeros(
@@ -319,7 +325,9 @@ fn real_gamma_transform_and_pg_rejections() {
             Arc::clone(&g_map),
             BandMap::block_cyclic(&[2usize], &grid, 2, true)?,
         )?;
+        let mut engine = CpuEngine::serial();
         let mut fft = WavefunctionFft::new(
+            &mut engine,
             box_,
             Arc::clone(&grid),
             slots_a.clone(),
@@ -327,7 +335,6 @@ fn real_gamma_transform_and_pg_rejections() {
             vec![(slots_a[0], map)],
             1,
         )?;
-        let mut engine = CpuEngine::serial();
         let v = TypedTensor::from_vec_col_major([8, 8, 8], vec![1.0f64; box_.len()]).unwrap();
         let err = fft
             .apply_local(&mut engine, &v, &block, &mut out)
@@ -342,9 +349,12 @@ fn real_gamma_transform_and_pg_rejections() {
     let full_c = Arc::clone(&full);
     let slots_b = slots.clone();
     ProcessGrid::run_simulated(2, 1, move |grid| {
-        let g_map = Arc::new(GMap::partition(&[Arc::clone(&full_c)], &grid)?);
+        let id = slots_b[0];
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&full_c))], &grid)?);
         let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&full_c), box_)?);
+        let mut engine = CpuEngine::serial();
         let err = match WavefunctionFft::<f64>::new(
+            &mut engine,
             box_,
             Arc::clone(&grid),
             slots_b.clone(),
@@ -539,4 +549,613 @@ fn box_map_adjoint_unequal_boxes_and_nyquist() {
         .err()
         .unwrap();
     assert!(matches!(err, PlanewaveError::BoxTooSmall { .. }));
+}
+
+fn mode_potential(box_: FftBox, c0: f64, modes: &[([i32; 3], Complex64)]) -> TypedTensor<f64> {
+    let [n0, n1, n2] = box_.dims();
+    let mut data = vec![0.0f64; box_.len()];
+    for i2 in 0..n2 {
+        for i1 in 0..n1 {
+            for i0 in 0..n0 {
+                let mut value = c0;
+                for (q, amp) in modes {
+                    let phase = 2.0
+                        * std::f64::consts::PI
+                        * (f64::from(q[0]) * i0 as f64 / n0 as f64
+                            + f64::from(q[1]) * i1 as f64 / n1 as f64
+                            + f64::from(q[2]) * i2 as f64 / n2 as f64);
+                    let (sin, cos) = phase.sin_cos();
+                    value += 2.0 * (amp.re * cos - amp.im * sin);
+                }
+                data[i0 + n0 * (i1 + n1 * i2)] = value;
+            }
+        }
+    }
+    TypedTensor::from_vec_col_major([n0, n1, n2], data).unwrap()
+}
+
+fn mode_coeff(c0: f64, modes: &[([i32; 3], Complex64)], q: [i32; 3]) -> Complex64 {
+    if q == [0, 0, 0] {
+        return Complex64::new(c0, 0.0);
+    }
+    for (mq, amp) in modes {
+        if *mq == q {
+            return *amp;
+        }
+        if [-mq[0], -mq[1], -mq[2]] == q {
+            return amp.conj();
+        }
+    }
+    Complex64::new(0.0, 0.0)
+}
+
+fn bitwise_eq(a: &[Complex64], b: &[Complex64]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.re.to_bits() == y.re.to_bits() && x.im.to_bits() == y.im.to_bits())
+}
+
+#[test]
+fn apply_local_matches_direct_dense_matrix_scalar_collinear_spinor() {
+    let cell = cubic_cell(4.0);
+    let k = [0.1, 0.2, -0.15];
+    let sphere = Arc::new(Sphere::new(k, 2.0, GSphere::Full, &cell).unwrap());
+    let box_ = FftBox::new([12, 10, 14]).unwrap();
+    let grid = ProcessGrid::serial();
+    let _coarse = SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap();
+    let n_g = sphere.len();
+    let modes_a = vec![
+        ([1, 0, 0], Complex64::new(0.4, -0.3)),
+        ([0, 1, 0], Complex64::new(-0.2, 0.5)),
+        ([0, 0, 1], Complex64::new(0.7, 0.1)),
+        ([1, -1, 0], Complex64::new(0.3, 0.6)),
+        ([0, 1, -1], Complex64::new(-0.5, 0.2)),
+        ([-1, 0, 1], Complex64::new(0.15, -0.25)),
+    ];
+    let modes_b = vec![
+        ([1, 1, 0], Complex64::new(0.25, 0.35)),
+        ([0, -1, 1], Complex64::new(-0.45, 0.15)),
+        ([1, 0, -1], Complex64::new(0.5, -0.2)),
+    ];
+    let modes_c = vec![
+        ([1, 0, 1], Complex64::new(-0.3, 0.2)),
+        ([0, 1, 1], Complex64::new(0.35, -0.45)),
+    ];
+    let modes_d = vec![
+        ([2, 0, 0], Complex64::new(0.2, 0.1)),
+        ([0, 2, 0], Complex64::new(-0.15, 0.25)),
+    ];
+
+    // Scalar potential (rank-3 tensor).
+    {
+        let slots = vec![KsId { k: 0, spin: 0 }];
+        let id0 = slots[0];
+        let g_map = Arc::new(GMap::partition(&[(id0, Arc::clone(&sphere))], &grid).unwrap());
+        let band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false).unwrap();
+        let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
+        let mut psi = WaveBlock::<f64>::zeros(
+            slots.clone(),
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map.clone(),
+        )
+        .unwrap();
+        let mut rng = 101u64;
+        for b in 0..2 {
+            for g in 0..n_g {
+                psi.data_mut()[valid_index(n_g, 1, 2, g, 0, b, 0)] = random_complex(&mut rng);
+            }
+        }
+        let mut out = WaveBlock::<f64>::zeros(
+            slots.clone(),
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map,
+        )
+        .unwrap();
+        let mut engine = CpuEngine::serial();
+        let mut fft = WavefunctionFft::new(
+            &mut engine,
+            box_,
+            Arc::clone(&grid),
+            slots.clone(),
+            Arc::clone(&g_map),
+            vec![(id0, map)],
+            2,
+        )
+        .unwrap();
+        let v = mode_potential(box_, 0.6, &modes_a);
+        fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
+        let psi_data = psi.data_slice().to_vec();
+        for b in 0..2 {
+            for g_idx in 0..n_g {
+                let g = sphere.g_vecs()[g_idx];
+                let mut expected = Complex64::new(0.0, 0.0);
+                for (gp_idx, &gp) in sphere.g_vecs().iter().enumerate() {
+                    let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
+                    let vq = mode_coeff(0.6, &modes_a, q);
+                    let c = psi_data[valid_index(n_g, 1, 2, gp_idx, 0, b, 0)];
+                    expected += vq * c;
+                }
+                let got = out.data_slice()[valid_index(n_g, 1, 2, g_idx, 0, b, 0)];
+                assert!((got - expected).norm() < 1e-10, "scalar mismatch");
+            }
+        }
+    }
+
+    // Collinear spin potential with two components and two spin slots.
+    {
+        let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 0, spin: 1 }];
+        let g_map = Arc::new(
+            GMap::partition(
+                &[
+                    (slots[0], Arc::clone(&sphere)),
+                    (slots[1], Arc::clone(&sphere)),
+                ],
+                &grid,
+            )
+            .unwrap(),
+        );
+        let band_map = BandMap::block_cyclic(&[2usize, 2usize], &grid, 1, false).unwrap();
+        let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
+        let mut psi = WaveBlock::<f64>::zeros(
+            slots.clone(),
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map.clone(),
+        )
+        .unwrap();
+        let mut rng = 202u64;
+        for s in 0..2 {
+            for b in 0..2 {
+                for g in 0..n_g {
+                    psi.data_mut()[valid_index(n_g, 1, 2, g, 0, b, s)] = random_complex(&mut rng);
+                }
+            }
+        }
+        let mut out = WaveBlock::<f64>::zeros(
+            slots.clone(),
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map,
+        )
+        .unwrap();
+        let mut engine = CpuEngine::serial();
+        let mut fft = WavefunctionFft::new(
+            &mut engine,
+            box_,
+            Arc::clone(&grid),
+            slots.clone(),
+            Arc::clone(&g_map),
+            vec![(slots[0], Arc::clone(&map)), (slots[1], Arc::clone(&map))],
+            2,
+        )
+        .unwrap();
+        let v_up = mode_potential(box_, 0.8, &modes_a);
+        let v_dn = mode_potential(box_, -0.4, &modes_b);
+        let box_len = box_.len();
+        let up_data = v_up.as_slice().unwrap();
+        let dn_data = v_dn.as_slice().unwrap();
+        let mut v_data = vec![0.0f64; box_len * 2];
+        v_data[..box_len].copy_from_slice(up_data);
+        v_data[box_len..].copy_from_slice(dn_data);
+        let [n0, n1, n2] = box_.dims();
+        let v = TypedTensor::from_vec_col_major([n0, n1, n2, 2], v_data).unwrap();
+        fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
+        let psi_data = psi.data_slice().to_vec();
+        for s in 0..2 {
+            let modes = if s == 0 { &modes_a } else { &modes_b };
+            let c0 = if s == 0 { 0.8 } else { -0.4 };
+            for b in 0..2 {
+                for g_idx in 0..n_g {
+                    let g = sphere.g_vecs()[g_idx];
+                    let mut expected = Complex64::new(0.0, 0.0);
+                    for (gp_idx, &gp) in sphere.g_vecs().iter().enumerate() {
+                        let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
+                        let vq = mode_coeff(c0, modes, q);
+                        let c = psi_data[valid_index(n_g, 1, 2, gp_idx, 0, b, s)];
+                        expected += vq * c;
+                    }
+                    let got = out.data_slice()[valid_index(n_g, 1, 2, g_idx, 0, b, s)];
+                    assert!((got - expected).norm() < 1e-10, "collinear mismatch");
+                }
+            }
+        }
+    }
+
+    // Four-component spinor potential on one spinor slot.
+    {
+        let slots = vec![KsId { k: 0, spin: 0 }];
+        let id0 = slots[0];
+        let g_map = Arc::new(GMap::partition(&[(id0, Arc::clone(&sphere))], &grid).unwrap());
+        let band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false).unwrap();
+        let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
+        let mut psi = WaveBlock::<f64>::zeros(
+            slots.clone(),
+            GSphere::Full,
+            2,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map.clone(),
+        )
+        .unwrap();
+        let mut rng = 303u64;
+        for b in 0..2 {
+            for s in 0..2 {
+                for g in 0..n_g {
+                    psi.data_mut()[valid_index(n_g, 2, 2, g, s, b, 0)] = random_complex(&mut rng);
+                }
+            }
+        }
+        let mut out = WaveBlock::<f64>::zeros(
+            slots.clone(),
+            GSphere::Full,
+            2,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map,
+        )
+        .unwrap();
+        let mut engine = CpuEngine::serial();
+        let mut fft = WavefunctionFft::new(
+            &mut engine,
+            box_,
+            Arc::clone(&grid),
+            slots.clone(),
+            Arc::clone(&g_map),
+            vec![(id0, map)],
+            2,
+        )
+        .unwrap();
+        let components = [
+            mode_potential(box_, 0.3, &modes_a),
+            mode_potential(box_, -0.2, &modes_b),
+            mode_potential(box_, 0.1, &modes_c),
+            mode_potential(box_, 0.5, &modes_d),
+        ];
+        let box_len = box_.len();
+        let [n0, n1, n2] = box_.dims();
+        let mut v_data = vec![0.0f64; box_len * 4];
+        for (comp, tensor) in components.iter().enumerate() {
+            let slice = tensor.as_slice().unwrap();
+            for r in 0..box_len {
+                v_data[r + box_len * comp] = slice[r];
+            }
+        }
+        let v = TypedTensor::from_vec_col_major([n0, n1, n2, 4], v_data).unwrap();
+        fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
+        let psi_data = psi.data_slice().to_vec();
+        let i_unit = Complex64::new(0.0, 1.0);
+        for b in 0..2 {
+            for g_idx in 0..n_g {
+                let g = sphere.g_vecs()[g_idx];
+                let mut exp0 = Complex64::new(0.0, 0.0);
+                let mut exp1 = Complex64::new(0.0, 0.0);
+                for (gp_idx, &gp) in sphere.g_vecs().iter().enumerate() {
+                    let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
+                    let v0 = mode_coeff(0.3, &modes_a, q);
+                    let vx = mode_coeff(-0.2, &modes_b, q);
+                    let vy = mode_coeff(0.1, &modes_c, q);
+                    let vz = mode_coeff(0.5, &modes_d, q);
+                    let a = psi_data[valid_index(n_g, 2, 2, gp_idx, 0, b, 0)];
+                    let c = psi_data[valid_index(n_g, 2, 2, gp_idx, 1, b, 0)];
+                    exp0 += (v0 + vz) * a + (vx - i_unit * vy) * c;
+                    exp1 += (vx + i_unit * vy) * a + (v0 - vz) * c;
+                }
+                let got0 = out.data_slice()[valid_index(n_g, 2, 2, g_idx, 0, b, 0)];
+                let got1 = out.data_slice()[valid_index(n_g, 2, 2, g_idx, 1, b, 0)];
+                assert!((got0 - exp0).norm() < 1e-10, "spinor up mismatch");
+                assert!((got1 - exp1).norm() < 1e-10, "spinor down mismatch");
+            }
+        }
+    }
+}
+
+#[test]
+fn book_nyquist_case_matches_dense_veff_matrix() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 5.0, GSphere::Full, &cell).unwrap());
+    assert!(sphere.g_vecs().contains(&[-2, 0, 0]));
+    assert!(sphere.g_vecs().contains(&[2, 0, 0]));
+    let small = FftBox::new([8, 8, 8]).unwrap();
+    let err = SphereBoxMap::coarse(Arc::clone(&sphere), small).unwrap_err();
+    assert!(matches!(err, PlanewaveError::BoxTooSmall { .. }));
+
+    let box_ = FftBox::new([10, 10, 10]).unwrap();
+    let grid = ProcessGrid::serial();
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let id0 = slots[0];
+    let g_map = Arc::new(GMap::partition(&[(id0, Arc::clone(&sphere))], &grid).unwrap());
+    let band_map = BandMap::block_cyclic(&[1usize], &grid, 1, false).unwrap();
+    let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
+    let n_g = sphere.len();
+    let mut psi = WaveBlock::<f64>::zeros(
+        slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    let mut rng = 404u64;
+    for g in 0..n_g {
+        psi.data_mut()[valid_index(n_g, 1, 1, g, 0, 0, 0)] = random_complex(&mut rng);
+    }
+    let mut out = WaveBlock::<f64>::zeros(
+        slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map,
+    )
+    .unwrap();
+    let mut engine = CpuEngine::serial();
+    let mut fft = WavefunctionFft::new(
+        &mut engine,
+        box_,
+        Arc::clone(&grid),
+        slots.clone(),
+        Arc::clone(&g_map),
+        vec![(id0, map)],
+        1,
+    )
+    .unwrap();
+    // Q = (4, 0, 0) is the Nyquist plane of the rejected 8^3 box and an
+    // interior dense component of the 10^3 box.
+    let modes = vec![([4, 0, 0], Complex64::new(1.3, 0.7))];
+    let v = mode_potential(box_, 0.2, &modes);
+    fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
+    let psi_data = psi.data_slice().to_vec();
+    for g_idx in 0..n_g {
+        let g = sphere.g_vecs()[g_idx];
+        let mut expected = Complex64::new(0.0, 0.0);
+        for (gp_idx, &gp) in sphere.g_vecs().iter().enumerate() {
+            let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
+            let vq = mode_coeff(0.2, &modes, q);
+            expected += vq * psi_data[valid_index(n_g, 1, 1, gp_idx, 0, 0, 0)];
+        }
+        let got = out.data_slice()[valid_index(n_g, 1, 1, g_idx, 0, 0, 0)];
+        assert!(
+            (got - expected).norm() < 1e-10,
+            "Nyquist dense matrix mismatch"
+        );
+    }
+}
+
+#[test]
+fn multithread_batch_repeatability_engine_width_and_subset_block() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::new([0.1, -0.2, 0.05], 1.5, GSphere::Full, &cell).unwrap());
+    let box_ = FftBox::new([10, 8, 12]).unwrap();
+    let grid = ProcessGrid::serial();
+    let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
+    let g_map = Arc::new(
+        GMap::partition(
+            &[
+                (slots[0], Arc::clone(&sphere)),
+                (slots[1], Arc::clone(&sphere)),
+            ],
+            &grid,
+        )
+        .unwrap(),
+    );
+    let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
+    let band_map = BandMap::block_cyclic(&[3usize, 3usize], &grid, 1, false).unwrap();
+    let n_g = sphere.len();
+    let mut psi = WaveBlock::<f64>::zeros(
+        slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    let mut rng = 505u64;
+    for s in 0..2 {
+        for b in 0..3 {
+            for g in 0..n_g {
+                psi.data_mut()[valid_index(n_g, 1, 3, g, 0, b, s)] = random_complex(&mut rng);
+            }
+        }
+    }
+    let modes = vec![
+        ([1, 0, 0], Complex64::new(0.5, 0.2)),
+        ([0, 1, 0], Complex64::new(-0.3, 0.4)),
+    ];
+    let v = mode_potential(box_, 0.9, &modes);
+    let mut out = WaveBlock::<f64>::zeros(
+        slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    let weights = vec![vec![1.0f64, 2.0, -0.5], vec![0.25, -0.75, 1.5]];
+    let box_len = box_.len();
+    let mut rho = TypedTensor::from_vec_col_major([10, 8, 12, 1], vec![0.0f64; box_len]).unwrap();
+
+    let pool = Pool::builder().threads(3).build().unwrap();
+    let mut engine = CpuEngine::try_new(pool).unwrap();
+    assert_eq!(engine.num_threads(), 3);
+    let mut fft = WavefunctionFft::new(
+        &mut engine,
+        box_,
+        Arc::clone(&grid),
+        slots.clone(),
+        Arc::clone(&g_map),
+        vec![(slots[0], Arc::clone(&map)), (slots[1], Arc::clone(&map))],
+        2,
+    )
+    .unwrap();
+    fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
+    let first = out.data_slice().to_vec();
+    fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
+    let second = out.data_slice().to_vec();
+    assert!(
+        bitwise_eq(&first, &second),
+        "apply_local must be bitwise repeatable"
+    );
+
+    fft.accumulate_density(&mut engine, &psi, &weights, &mut rho)
+        .unwrap();
+    let rho_first = rho.as_slice().unwrap().to_vec();
+    let mut rho2 = TypedTensor::from_vec_col_major([10, 8, 12, 1], vec![0.0f64; box_len]).unwrap();
+    fft.accumulate_density(&mut engine, &psi, &weights, &mut rho2)
+        .unwrap();
+    assert_eq!(rho_first, rho2.as_slice().unwrap());
+
+    // Serial reference agrees within tolerance.
+    let mut serial_engine = CpuEngine::serial();
+    let mut serial_fft = WavefunctionFft::new(
+        &mut serial_engine,
+        box_,
+        Arc::clone(&grid),
+        slots.clone(),
+        Arc::clone(&g_map),
+        vec![(slots[0], Arc::clone(&map)), (slots[1], Arc::clone(&map))],
+        2,
+    )
+    .unwrap();
+    let mut serial_out = WaveBlock::<f64>::zeros(
+        slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    serial_fft
+        .apply_local(&mut serial_engine, &v, &psi, &mut serial_out)
+        .unwrap();
+    for (a, b) in serial_out.data_slice().iter().zip(first.iter()) {
+        assert!((*a - *b).norm() < 1e-11);
+    }
+    let mut serial_rho =
+        TypedTensor::from_vec_col_major([10, 8, 12, 1], vec![0.0f64; box_len]).unwrap();
+    serial_fft
+        .accumulate_density(&mut serial_engine, &psi, &weights, &mut serial_rho)
+        .unwrap();
+    for (a, b) in rho_first.iter().zip(serial_rho.as_slice().unwrap().iter()) {
+        assert!((a - b).abs() < 1e-11);
+    }
+
+    // F1: a different engine width later is a typed error.
+    let mut other_engine = CpuEngine::serial();
+    let err = fft
+        .apply_local(&mut other_engine, &v, &psi, &mut out)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PlanewaveError::EngineWidthMismatch {
+            expected: 3,
+            actual: 1
+        }
+    ));
+    let err = fft
+        .accumulate_density(&mut other_engine, &psi, &weights, &mut rho)
+        .unwrap_err();
+    assert!(matches!(err, PlanewaveError::EngineWidthMismatch { .. }));
+
+    // S3: the plan covers both slots, but a block with one slot is accepted.
+    let one_slot = vec![slots[1]];
+    let one_band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false).unwrap();
+    let mut one = WaveBlock::<f64>::zeros(
+        one_slot.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        one_band_map.clone(),
+    )
+    .unwrap();
+    let mut rng = 606u64;
+    for b in 0..2 {
+        for g in 0..n_g {
+            one.data_mut()[valid_index(n_g, 1, 2, g, 0, b, 0)] = random_complex(&mut rng);
+        }
+    }
+    let mut one_out = WaveBlock::<f64>::zeros(
+        one_slot.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        one_band_map,
+    )
+    .unwrap();
+    let [n0, n1, n2] = box_.dims();
+    let v_const = TypedTensor::from_vec_col_major([n0, n1, n2], vec![0.9f64; box_.len()]).unwrap();
+    fft.apply_local(&mut engine, &v_const, &one, &mut one_out)
+        .unwrap();
+    for b in 0..2 {
+        for g in 0..n_g {
+            let idx = valid_index(n_g, 1, 2, g, 0, b, 0);
+            assert!((one_out.data_slice()[idx] - one.data_slice()[idx] * 0.9).norm() < 1e-10);
+        }
+    }
+
+    // Four-component V with spinor == 1 and two-component V with spinor == 2
+    // are typed errors, not silent use of the first components.
+    let mut scalar_block = WaveBlock::<f64>::zeros(
+        vec![KsId { k: 0, spin: 0 }],
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        BandMap::block_cyclic(&[1usize], &grid, 1, false).unwrap(),
+    )
+    .unwrap();
+    let mut scalar_out = WaveBlock::<f64>::zeros(
+        vec![KsId { k: 0, spin: 0 }],
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        BandMap::block_cyclic(&[1usize], &grid, 1, false).unwrap(),
+    )
+    .unwrap();
+    let v4 = TypedTensor::from_vec_col_major([n0, n1, n2, 4], vec![0.0f64; box_len * 4]).unwrap();
+    let err = serial_fft
+        .apply_local(&mut serial_engine, &v4, &scalar_block, &mut scalar_out)
+        .unwrap_err();
+    assert!(matches!(err, PlanewaveError::InvalidComponentCount { .. }));
+    let v2 = TypedTensor::from_vec_col_major([n0, n1, n2, 2], vec![0.0f64; box_len * 2]).unwrap();
+    let spinor_block = WaveBlock::<f64>::zeros(
+        vec![KsId { k: 0, spin: 0 }],
+        GSphere::Full,
+        2,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        BandMap::block_cyclic(&[1usize], &grid, 1, false).unwrap(),
+    )
+    .unwrap();
+    let mut spinor_out = WaveBlock::<f64>::zeros(
+        vec![KsId { k: 0, spin: 0 }],
+        GSphere::Full,
+        2,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        BandMap::block_cyclic(&[1usize], &grid, 1, false).unwrap(),
+    )
+    .unwrap();
+    let err = serial_fft
+        .apply_local(&mut serial_engine, &v2, &spinor_block, &mut spinor_out)
+        .unwrap_err();
+    assert!(matches!(err, PlanewaveError::InvalidComponentCount { .. }));
+    let _ = &mut scalar_block;
 }

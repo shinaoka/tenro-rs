@@ -373,13 +373,13 @@ impl Comm for SimulatedComm {
         // Announce this rank's length first, so all ranks agree on whether the
         // call is well formed before touching the shared slots.
         {
-            let mut lengths = self
-                .group
-                .reduce_sum_len
-                .lock()
-                .map_err(|_| PlanewaveError::Comm {
-                    what: "simulated reduce mutex poisoned",
-                })?;
+            let mut lengths =
+                self.group
+                    .reduce_sum_len
+                    .lock()
+                    .map_err(|_| PlanewaveError::Comm {
+                        what: "simulated reduce mutex poisoned",
+                    })?;
             lengths[self.rank] = Some(data.len());
         }
         self.group.barrier.wait();
