@@ -1,13 +1,15 @@
 //! Everything that touches the plane-wave layout.
 //!
-//! Modules are ordered `comm → sphere → fft → fields`:
+//! Modules are ordered `comm → sphere → fft → fields → atoms`:
 //! - [`comm`]: communicator trait, one-rank and simulated ranks, process grid.
 //! - [`sphere`]: G and k+G spheres, FFT boxes, ownership maps, wavefunction blocks.
 //! - [`fft`]: one-rank wavefunction and dense-grid FFTs.
 //! - [`fields`]: dense-grid and G-space fields, map between the coarse and dense boxes.
+//! - [`atoms`]: projector blocks in chunks, `V_loc(G)` and the atomic start density.
 //! - [`density`]: smooth valence density on the coarse and dense boxes.
 //! - [`eigen`]: block Davidson eigensolver and dense test operators.
 
+pub mod atoms;
 pub mod comm;
 pub mod density;
 pub mod eigen;
@@ -17,6 +19,10 @@ pub mod fields;
 mod scalar;
 pub mod sphere;
 
+pub use atoms::{
+    ProjectorChunk, ProjectorChunkSource, ProjectorTable, StartDensity, StartDensityWarning,
+    StoredProjectorChunks, StructureFactors, VlocSum, VlocTable, start_density,
+};
 pub use comm::{Comm, ProcessGrid, SerialComm, SimulatedComm};
 pub use density::Density;
 pub use error::PlanewaveError;

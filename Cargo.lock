@@ -1613,6 +1613,7 @@ dependencies = [
  "tenro-atomdata",
  "tenro-crystal",
  "threadteam",
+ "tsci-specials",
 ]
 
 [[package]]
