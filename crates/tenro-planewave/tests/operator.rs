@@ -1,0 +1,1363 @@
+mod common;
+
+use std::sync::Arc;
+
+use common::{cubic_cell, random_complex};
+use tenferro_cpu::CpuEngine;
+use tenferro_tensor::{Complex64, TypedTensor};
+use tenro_atomdata::Species;
+use tenro_atomdata::synthetic;
+use tenro_crystal::{Atom, Cell};
+use tenro_planewave::atoms::{ProjectorChunkSource, ProjectorTable};
+use tenro_planewave::{
+    BandMap, BlockOperator, FftBox, GMap, GSphere, KsId, PlaneWaveOperator, PlanewaveError,
+    ProcessGrid, Sphere, SphereBoxMap, WaveBlock,
+};
+
+fn cell_with_atoms(lattice: [[f64; 3]; 3], atoms: &[([f64; 3], usize)]) -> Cell {
+    Cell::new(
+        lattice,
+        atoms
+            .iter()
+            .map(|&(position, species)| Atom::new(position, species).unwrap())
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn species_basis(species: &Species) -> usize {
+    species
+        .projectors
+        .iter()
+        .map(|channel| 2 * channel.l + 1)
+        .sum()
+}
+
+fn tensor_from_parts(shape: &[usize], data: &[f64]) -> TypedTensor<f64> {
+    TypedTensor::from_vec_col_major(shape, data.to_vec()).unwrap()
+}
+
+fn mode_potential(box_: FftBox, c0: f64, modes: &[([i32; 3], Complex64)]) -> TypedTensor<f64> {
+    let [n0, n1, n2] = box_.dims();
+    let mut data = vec![0.0f64; box_.len()];
+    for i2 in 0..n2 {
+        for i1 in 0..n1 {
+            for i0 in 0..n0 {
+                let mut value = c0;
+                for (q, amp) in modes {
+                    let phase = 2.0
+                        * std::f64::consts::PI
+                        * (f64::from(q[0]) * i0 as f64 / n0 as f64
+                            + f64::from(q[1]) * i1 as f64 / n1 as f64
+                            + f64::from(q[2]) * i2 as f64 / n2 as f64);
+                    let (sin, cos) = phase.sin_cos();
+                    value += 2.0 * (amp.re * cos - amp.im * sin);
+                }
+                data[i0 + n0 * (i1 + n1 * i2)] = value;
+            }
+        }
+    }
+    TypedTensor::from_vec_col_major([n0, n1, n2], data).unwrap()
+}
+
+fn mode_coeff(c0: f64, modes: &[([i32; 3], Complex64)], q: [i32; 3]) -> Complex64 {
+    if q == [0, 0, 0] {
+        return Complex64::new(c0, 0.0);
+    }
+    for (mq, amp) in modes {
+        if *mq == q {
+            return *amp;
+        }
+        if [-mq[0], -mq[1], -mq[2]] == q {
+            return amp.conj();
+        }
+    }
+    Complex64::new(0.0, 0.0)
+}
+
+fn hermitian_blocks(rows: &[usize], seed: u64) -> Vec<Vec<Complex64>> {
+    let mut rng = seed;
+    let mut out = Vec::new();
+    for &n in rows {
+        let mut raw = vec![Complex64::new(0.0, 0.0); n * n];
+        for value in &mut raw {
+            *value = random_complex(&mut rng);
+        }
+        let mut d = vec![Complex64::new(0.0, 0.0); n * n];
+        for col in 0..n {
+            for row in 0..n {
+                let a = raw[row + n * col];
+                let b = raw[col + n * row].conj();
+                d[row + n * col] = (a + b) * 0.5;
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dense_h_slot(
+    cell: &Cell,
+    species: &[Species],
+    table: &ProjectorTable,
+    id: KsId,
+    sphere: &Arc<Sphere>,
+    potential_modes: &[([i32; 3], Complex64)],
+    potential_c0: f64,
+    potential4: Option<&[TypedTensor<f64>; 4]>,
+    d_blocks: &[Vec<Complex64>],
+    spinor: usize,
+) -> Vec<Complex64> {
+    let n_g = sphere.len();
+    let dim = n_g * spinor;
+    let mut h = vec![Complex64::new(0.0, 0.0); dim * dim];
+    let reciprocal = *cell.reciprocal();
+    let k_frac = sphere.k_frac();
+    let ts = table
+        .slots()
+        .iter()
+        .position(|slot| *slot == id)
+        .expect("slot in table");
+    let _ = species;
+    for (gi, &g) in sphere.g_vecs().iter().enumerate() {
+        let q_frac = [
+            k_frac[0] + f64::from(g[0]),
+            k_frac[1] + f64::from(g[1]),
+            k_frac[2] + f64::from(g[2]),
+        ];
+        let q_cart = [
+            q_frac[0] * reciprocal[0][0]
+                + q_frac[1] * reciprocal[1][0]
+                + q_frac[2] * reciprocal[2][0],
+            q_frac[0] * reciprocal[0][1]
+                + q_frac[1] * reciprocal[1][1]
+                + q_frac[2] * reciprocal[2][1],
+            q_frac[0] * reciprocal[0][2]
+                + q_frac[1] * reciprocal[1][2]
+                + q_frac[2] * reciprocal[2][2],
+        ];
+        let kinetic = 0.5 * (q_cart[0] * q_cart[0] + q_cart[1] * q_cart[1] + q_cart[2] * q_cart[2]);
+        for sa in 0..spinor {
+            let row = gi + n_g * sa;
+            h[row + dim * row] += Complex64::new(kinetic, 0.0);
+        }
+        for (gj, &gp) in sphere.g_vecs().iter().enumerate() {
+            let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
+            if let Some(fields) = potential4 {
+                let v = [
+                    mode_coeff(fields[0].as_slice().unwrap()[0], potential_modes, q),
+                    Complex64::new(0.0, 0.0),
+                    Complex64::new(0.0, 0.0),
+                    Complex64::new(0.0, 0.0),
+                ];
+                let _ = v;
+                let v0 = mode_coeff(potential_c0, potential_modes, q);
+                let vx = mode_coeff(0.0, potential_modes, q);
+                let _ = (v0, vx);
+                // Handled below with explicit component Fourier coefficients.
+                let _ = (fields, q, gi, gj);
+            } else {
+                let v = mode_coeff(potential_c0, potential_modes, q);
+                for sa in 0..spinor {
+                    let row = gi + n_g * sa;
+                    let col = gj + n_g * sa;
+                    h[row + dim * col] += v;
+                }
+            }
+        }
+    }
+    if let Some(fields) = potential4 {
+        // fields are already real-space component tensors; direct Fourier sums
+        // on the coarse box give their matrix elements.
+        let [n0, n1, n2] = [0usize, 0, 0];
+        let _ = (n0, n1, n2);
+        let shape = fields[0].shape();
+        let box_len = shape[0] * shape[1] * shape[2];
+        let fdata: Vec<&[f64]> = fields
+            .iter()
+            .map(|field| field.as_slice().unwrap())
+            .collect();
+        let dft = |comp: usize, q: [i32; 3]| -> Complex64 {
+            let [m0, m1, m2] = [shape[0], shape[1], shape[2]];
+            let mut sum = Complex64::new(0.0, 0.0);
+            for i2 in 0..m2 {
+                for i1 in 0..m1 {
+                    for i0 in 0..m0 {
+                        let phase = -2.0
+                            * std::f64::consts::PI
+                            * (f64::from(q[0]) * i0 as f64 / m0 as f64
+                                + f64::from(q[1]) * i1 as f64 / m1 as f64
+                                + f64::from(q[2]) * i2 as f64 / m2 as f64);
+                        let (sin, cos) = phase.sin_cos();
+                        let flat = i0 + m0 * (i1 + m1 * i2);
+                        sum += fdata[comp][flat] * Complex64::new(cos, sin);
+                    }
+                }
+            }
+            sum / box_len as f64
+        };
+        for (gi, &g) in sphere.g_vecs().iter().enumerate() {
+            for (gj, &gp) in sphere.g_vecs().iter().enumerate() {
+                let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
+                let v0 = dft(0, q);
+                let vx = dft(1, q);
+                let vy = dft(2, q);
+                let vz = dft(3, q);
+                let blocks = [
+                    [v0 + vz, vx - Complex64::new(0.0, 1.0) * vy],
+                    [vx + Complex64::new(0.0, 1.0) * vy, v0 - vz],
+                ];
+                for sa in 0..2 {
+                    for sb in 0..2 {
+                        let row = gi + n_g * sa;
+                        let col = gj + n_g * sb;
+                        h[row + dim * col] += blocks[sa][sb];
+                    }
+                }
+            }
+        }
+    }
+
+    // Nonlocal B D B^H.
+    let mut source = table.chunks();
+    while let Some(chunk) = source.next_chunk().unwrap() {
+        let n_proj_chunk = chunk.n_projectors();
+        let slice = chunk.slot_slice(ts).unwrap();
+        let g_max_chunk = chunk.g_max();
+        let mut col_offset = 0usize;
+        for (local_atom, &n_basis) in chunk.atom_basis().iter().enumerate() {
+            let atom = chunk.atom_start() + local_atom;
+            let rows = n_basis * spinor;
+            let d = &d_blocks[atom];
+            for i in 0..n_g {
+                for j in 0..n_g {
+                    for sa in 0..spinor {
+                        for sb in 0..spinor {
+                            let mut sum = Complex64::new(0.0, 0.0);
+                            for p in 0..n_basis {
+                                let bi = slice[i + g_max_chunk * (col_offset + p)];
+                                for q in 0..n_basis {
+                                    let bj = slice[j + g_max_chunk * (col_offset + q)];
+                                    let di = (p + n_basis * sa) + rows * (q + n_basis * sb);
+                                    sum += bi * d[di] * bj.conj();
+                                }
+                            }
+                            let row = i + n_g * sa;
+                            let col = j + n_g * sb;
+                            h[row + dim * col] += sum;
+                        }
+                    }
+                }
+            }
+            col_offset += n_basis;
+            let _ = n_proj_chunk;
+        }
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_block(
+    spheres: &[Arc<Sphere>],
+    slots: &[KsId],
+    grid: &Arc<ProcessGrid>,
+    g_map: &Arc<GMap>,
+    band_map: &BandMap,
+    spinor: usize,
+    pad_g: usize,
+    pad_band: usize,
+    seed: u64,
+    fill_nan: bool,
+) -> WaveBlock<f64> {
+    let mut g_max = 0usize;
+    let mut band_max = 0usize;
+    for (slot, id) in slots.iter().enumerate() {
+        g_max = g_max.max(g_map.local_slot(*id).unwrap().len());
+        band_max = band_max.max(band_map.local_slot(slot).len());
+    }
+    let _ = spheres;
+    g_max += pad_g;
+    band_max += pad_band;
+    let nan = Complex64::new(f64::NAN, f64::NAN);
+    let mut data = vec![
+        if fill_nan {
+            nan
+        } else {
+            Complex64::new(0.0, 0.0)
+        };
+        g_max * spinor * band_max * slots.len()
+    ];
+    let mut rng = seed;
+    for (slot, id) in slots.iter().enumerate() {
+        let local_g = g_map.local_slot(*id).unwrap();
+        let n_bands = band_map.local_slot(slot).len();
+        for band in 0..n_bands {
+            for sa in 0..spinor {
+                for row in 0..local_g.len() {
+                    let idx = row + g_max * (sa + spinor * (band + band_max * slot));
+                    data[idx] = random_complex(&mut rng);
+                }
+            }
+        }
+    }
+    let tensor =
+        TypedTensor::from_vec_col_major([g_max, spinor, band_max, slots.len()], data).unwrap();
+    WaveBlock::from_data(
+        tensor,
+        slots.to_vec(),
+        GSphere::Full,
+        spinor,
+        Arc::clone(grid),
+        Arc::clone(g_map),
+        band_map.clone(),
+    )
+    .unwrap()
+}
+
+fn max_abs_complex(values: &[Complex64]) -> f64 {
+    values
+        .iter()
+        .map(|value| value.re.hypot(value.im))
+        .fold(0.0, f64::max)
+}
+
+fn assert_complex_close(actual: &[Complex64], expected: &[Complex64], what: &str) {
+    let scale = max_abs_complex(expected).max(1.0);
+    let tol = 1.0e-9 * scale;
+    for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
+        let diff = (a.re - b.re).hypot(a.im - b.im);
+        assert!(
+            diff <= tol,
+            "{what}: mismatch at {index}: {a:?} vs {b:?}, diff {diff:e} > {tol:e}"
+        );
+    }
+}
+
+struct Setup {
+    cell: Cell,
+    species: Species,
+    coarse: FftBox,
+    slots: Vec<KsId>,
+    spheres: Vec<Arc<Sphere>>,
+    entries: Vec<(KsId, Arc<Sphere>)>,
+    grid: Arc<ProcessGrid>,
+    g_map: Arc<GMap>,
+    maps: Vec<(KsId, Arc<SphereBoxMap>)>,
+    table: ProjectorTable,
+    band_map: BandMap,
+    basis: usize,
+    atoms: usize,
+}
+
+fn setup(n_bands: &[usize], spinor: usize) -> Setup {
+    let species = synthetic::norm_conserving().unwrap();
+    let cell = cell_with_atoms(
+        [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
+        &[([0.0, 0.0, 0.0], 0), ([0.25, 0.25, 0.25], 0)],
+    );
+    let coarse = FftBox::new([10, 8, 12]).unwrap();
+    let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
+    let spheres = vec![
+        Arc::new(Sphere::new([0.0, 0.0, 0.0], 1.2, GSphere::Full, &cell).unwrap()),
+        Arc::new(Sphere::new([0.1, -0.2, 0.15], 1.2, GSphere::Full, &cell).unwrap()),
+    ];
+    let entries = vec![
+        (slots[0], Arc::clone(&spheres[0])),
+        (slots[1], Arc::clone(&spheres[1])),
+    ];
+    let grid = ProcessGrid::serial();
+    let g_map = Arc::new(GMap::partition(&entries, &grid).unwrap());
+    let maps = vec![
+        (
+            slots[0],
+            Arc::new(SphereBoxMap::coarse(Arc::clone(&spheres[0]), coarse).unwrap()),
+        ),
+        (
+            slots[1],
+            Arc::new(SphereBoxMap::coarse(Arc::clone(&spheres[1]), coarse).unwrap()),
+        ),
+    ];
+    let table = ProjectorTable::new(
+        &cell,
+        std::slice::from_ref(&species),
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        &entries,
+        1,
+        4.0,
+    )
+    .unwrap();
+    let band_map = BandMap::block_cyclic(n_bands, &grid, 1, false).unwrap();
+    let basis = species_basis(&species);
+    let atoms = cell.atoms().len();
+    let _ = spinor;
+    Setup {
+        cell,
+        species,
+        coarse,
+        slots,
+        spheres,
+        entries,
+        grid,
+        g_map,
+        maps,
+        table,
+        band_map,
+        basis,
+        atoms,
+    }
+}
+
+fn build_operator(
+    setup: &Setup,
+    potential: TypedTensor<f64>,
+    d_blocks: Vec<Vec<Complex64>>,
+    spinor: usize,
+) -> PlaneWaveOperator<f64> {
+    PlaneWaveOperator::new(
+        CpuEngine::serial(),
+        setup.coarse,
+        &setup.cell,
+        spinor,
+        potential,
+        setup.table.clone(),
+        setup.maps.clone(),
+        d_blocks,
+        2,
+    )
+    .unwrap()
+}
+
+#[test]
+fn operator_matches_dense_each_term_together_and_is_hermitian() {
+    let setup = setup(&[2, 3], 1);
+    let modes = vec![
+        ([1, 0, 0], Complex64::new(0.4, -0.3)),
+        ([0, 1, 0], Complex64::new(-0.2, 0.5)),
+        ([0, 0, 1], Complex64::new(0.7, 0.1)),
+        ([1, -1, 0], Complex64::new(0.3, 0.6)),
+        ([0, 1, -1], Complex64::new(-0.5, 0.2)),
+        ([-1, 0, 1], Complex64::new(0.15, -0.25)),
+    ];
+    let zero_d = vec![vec![Complex64::new(0.0, 0.0); setup.basis * setup.basis]; setup.atoms];
+    let d_blocks = hermitian_blocks(&vec![setup.basis; setup.atoms], 0x1234_5678_9abc_def0);
+
+    let psi = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        11,
+        true,
+    );
+    let g_max = psi.data().shape()[0];
+    let band_cap = psi.data().shape()[2];
+
+    let case_names = ["kinetic", "kinetic+local", "kinetic+nonlocal", "all"];
+    let mut dense_mats = Vec::new();
+    for name in case_names {
+        let potential = if name == "kinetic" || name == "kinetic+nonlocal" {
+            mode_potential(setup.coarse, 0.0, &[])
+        } else {
+            mode_potential(setup.coarse, 0.6, &modes)
+        };
+        let d_blocks = if name == "kinetic" || name == "kinetic+local" {
+            zero_d.clone()
+        } else {
+            d_blocks.clone()
+        };
+        let mut operator = build_operator(&setup, potential, d_blocks.clone(), 1);
+        let mut h = build_block(
+            &setup.spheres,
+            &setup.slots,
+            &setup.grid,
+            &setup.g_map,
+            &setup.band_map,
+            1,
+            2,
+            1,
+            999,
+            true,
+        );
+        let mut s = build_block(
+            &setup.spheres,
+            &setup.slots,
+            &setup.grid,
+            &setup.g_map,
+            &setup.band_map,
+            1,
+            2,
+            1,
+            1001,
+            true,
+        );
+        operator.apply(&psi, &mut h, Some(&mut s)).unwrap();
+        // S = 1 image on valid active rows; padding may stay NaN.
+        for (slot, id) in setup.slots.iter().enumerate() {
+            let n_g = setup.g_map.local_slot(*id).unwrap().len();
+            let n_bands = setup.band_map.local_slot(slot).len();
+            for band in 0..n_bands {
+                for row in 0..n_g {
+                    let idx = row + g_max * (band + band_cap * slot);
+                    assert_eq!(s.data_slice()[idx], psi.data_slice()[idx], "{name}: S = 1");
+                }
+            }
+        }
+        let mut all_actual = Vec::new();
+        let mut all_expected = Vec::new();
+        for (slot, id) in setup.slots.iter().enumerate() {
+            let n_g = setup.spheres[slot].len();
+            let dim = n_g;
+            let (case_modes, case_c0): (&[([i32; 3], Complex64)], f64) =
+                if name == "kinetic" || name == "kinetic+nonlocal" {
+                    (&[], 0.0)
+                } else {
+                    (&modes, 0.6)
+                };
+            let dense = dense_h_slot(
+                &setup.cell,
+                std::slice::from_ref(&setup.species),
+                &setup.table,
+                *id,
+                &setup.spheres[slot],
+                case_modes,
+                case_c0,
+                None,
+                &d_blocks,
+                1,
+            );
+            // Check Hermiticity of the dense matrix once per case/slot.
+            let scale = max_abs_complex(&dense).max(1.0);
+            for col in 0..dim {
+                for row in 0..dim {
+                    let a = dense[row + dim * col];
+                    let b = dense[col + dim * row].conj();
+                    assert!(
+                        (a - b).norm() <= 1.0e-9 * scale,
+                        "{name}: dense H not Hermitian at ({row},{col})"
+                    );
+                }
+            }
+            if name == "all" {
+                dense_mats.push(dense.clone());
+            }
+            let local_bands = setup.band_map.local_slot(slot);
+            for (local_band, &global_band) in local_bands.iter().enumerate() {
+                let mut psi_full = vec![Complex64::new(0.0, 0.0); dim];
+                let mut h_full = vec![Complex64::new(0.0, 0.0); dim];
+                for g in 0..n_g {
+                    psi_full[g] = psi.data_slice()[g + g_max * (local_band + band_cap * slot)];
+                    h_full[g] = h.data_slice()[g + g_max * (local_band + band_cap * slot)];
+                }
+                let mut expected = vec![Complex64::new(0.0, 0.0); dim];
+                for row in 0..dim {
+                    for col in 0..dim {
+                        expected[row] += dense[row + dim * col] * psi_full[col];
+                    }
+                }
+                let _ = global_band;
+                all_actual.extend_from_slice(&h_full);
+                all_expected.extend_from_slice(&expected);
+            }
+        }
+        assert_complex_close(&all_actual, &all_expected, name);
+    }
+
+    // Explicitly isolate local and nonlocal contributions from the difference
+    // against kinetic-only on the same block.
+    let mut kinetic_operator = build_operator(
+        &setup,
+        mode_potential(setup.coarse, 0.0, &[]),
+        zero_d.clone(),
+        1,
+    );
+    let mut kinetic_out = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        0,
+        false,
+    );
+    kinetic_operator
+        .apply(&psi, &mut kinetic_out, None)
+        .unwrap();
+    let mut local_only =
+        build_operator(&setup, mode_potential(setup.coarse, 0.6, &modes), zero_d, 1);
+    let mut local_out = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        0,
+        false,
+    );
+    local_only.apply(&psi, &mut local_out, None).unwrap();
+    let mut nonlocal_only =
+        build_operator(&setup, mode_potential(setup.coarse, 0.0, &[]), d_blocks, 1);
+    let mut nonlocal_out = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        0,
+        false,
+    );
+    nonlocal_only.apply(&psi, &mut nonlocal_out, None).unwrap();
+    let max_local = (0..local_out.data_slice().len())
+        .map(|i| (local_out.data_slice()[i] - kinetic_out.data_slice()[i]).norm())
+        .fold(0.0f64, f64::max);
+    let max_nonlocal = (0..nonlocal_out.data_slice().len())
+        .map(|i| (nonlocal_out.data_slice()[i] - kinetic_out.data_slice()[i]).norm())
+        .fold(0.0f64, f64::max);
+    assert!(max_local > 1.0e-6, "local term must be nonzero");
+    assert!(max_nonlocal > 1.0e-6, "nonlocal term must be nonzero");
+
+    // Hermitian bilinear form of the full operator on two random blocks.
+    let a = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        0,
+        0,
+        21,
+        false,
+    );
+    let b = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        0,
+        0,
+        22,
+        false,
+    );
+    let full = build_operator(
+        &setup,
+        mode_potential(setup.coarse, 0.6, &modes),
+        hermitian_blocks(&vec![setup.basis; setup.atoms], 0x1234_5678_9abc_def0),
+        1,
+    );
+    let mut full_mut = full;
+    let mut ha = WaveBlock::zeros(
+        setup.slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&setup.grid),
+        Arc::clone(&setup.g_map),
+        setup.band_map.clone(),
+    )
+    .unwrap();
+    let mut hb = WaveBlock::zeros(
+        setup.slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&setup.grid),
+        Arc::clone(&setup.g_map),
+        setup.band_map.clone(),
+    )
+    .unwrap();
+    full_mut.apply(&a, &mut ha, None).unwrap();
+    full_mut.apply(&b, &mut hb, None).unwrap();
+    let inner = |x: &WaveBlock<f64>, y: &WaveBlock<f64>| -> Complex64 {
+        let x_shape = x.data().shape();
+        let mut sum = Complex64::new(0.0, 0.0);
+        for (slot, id) in setup.slots.iter().enumerate() {
+            let n_g = setup.g_map.local_slot(*id).unwrap().len();
+            let n_bands = setup.band_map.local_slot(slot).len();
+            for band in 0..n_bands {
+                for row in 0..n_g {
+                    let idx = row + x_shape[0] * (band + x_shape[2] * slot);
+                    sum += x.data_slice()[idx].conj() * y.data_slice()[idx];
+                }
+            }
+        }
+        sum
+    };
+    let lhs = inner(&a, &hb);
+    let rhs = inner(&b, &ha).conj();
+    assert!(
+        (lhs - rhs).norm() <= 1.0e-9 * lhs.norm().max(1.0),
+        "operator not Hermitian: {lhs:?} vs {rhs:?}"
+    );
+    let _ = dense_mats;
+}
+
+#[test]
+fn diagonals_match_dense_slots_padding_and_potential_change() {
+    let setup = setup(&[2, 3], 1);
+    let modes_a = vec![
+        ([1, 0, 0], Complex64::new(0.4, -0.3)),
+        ([0, 1, 0], Complex64::new(-0.2, 0.5)),
+    ];
+    let modes_b = vec![
+        ([0, 0, 1], Complex64::new(0.7, 0.1)),
+        ([1, 1, 0], Complex64::new(-0.35, 0.25)),
+    ];
+    let d_blocks = hermitian_blocks(&vec![setup.basis; setup.atoms], 0xabcd_ef01_2345_6789);
+    let mut operator = build_operator(
+        &setup,
+        mode_potential(setup.coarse, 0.6, &modes_a),
+        d_blocks.clone(),
+        1,
+    );
+    let dense: Vec<Vec<Complex64>> = setup
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(slot, id)| {
+            dense_h_slot(
+                &setup.cell,
+                std::slice::from_ref(&setup.species),
+                &setup.table,
+                *id,
+                &setup.spheres[slot],
+                &modes_a,
+                0.6,
+                None,
+                &d_blocks,
+                1,
+            )
+        })
+        .collect();
+
+    let g_max_buf = setup
+        .slots
+        .iter()
+        .map(|id| setup.g_map.local_slot(*id).unwrap().len())
+        .max()
+        .unwrap()
+        + 2;
+    let mut h_diag = TypedTensor::from_vec_col_major(
+        [g_max_buf, 1, setup.slots.len()],
+        vec![f64::NAN; g_max_buf * setup.slots.len()],
+    )
+    .unwrap();
+    let mut s_diag = TypedTensor::from_vec_col_major(
+        [g_max_buf, 1, setup.slots.len()],
+        vec![f64::NAN; g_max_buf * setup.slots.len()],
+    )
+    .unwrap();
+    // Request the slots in reverse order to prove identity lookup.
+    let requested = [setup.slots[1], setup.slots[0]];
+    operator
+        .diagonals(&requested, &mut h_diag, Some(&mut s_diag))
+        .unwrap();
+    let h_data = h_diag.as_slice().unwrap();
+    let s_data = s_diag.as_slice().unwrap();
+    for (slot_pos, id) in requested.iter().enumerate() {
+        let original_slot = setup.slots.iter().position(|slot| slot == id).unwrap();
+        let n_g = setup.g_map.local_slot(*id).unwrap().len();
+        let dim = setup.spheres[original_slot].len();
+        let mat = &dense[original_slot];
+        for row in 0..n_g {
+            let expected = mat[row + dim * row].re;
+            let actual = h_data[row + g_max_buf * slot_pos];
+            assert!(
+                (actual - expected).abs() <= 1.0e-9 * expected.abs().max(1.0),
+                "diagonal mismatch slot {id:?} row {row}: {actual} vs {expected}"
+            );
+            assert_eq!(s_data[row + g_max_buf * slot_pos], 1.0);
+        }
+        for row in n_g..g_max_buf {
+            assert!(h_data[row + g_max_buf * slot_pos].is_nan());
+            assert!(s_data[row + g_max_buf * slot_pos].is_nan());
+        }
+    }
+
+    // Changing the potential invalidates the cached diagonals.
+    operator
+        .set_potential(mode_potential(setup.coarse, -0.3, &modes_b))
+        .unwrap();
+    let mut h_new = TypedTensor::from_vec_col_major(
+        [g_max_buf, 1, setup.slots.len()],
+        vec![0.0f64; g_max_buf * setup.slots.len()],
+    )
+    .unwrap();
+    operator.diagonals(&setup.slots, &mut h_new, None).unwrap();
+    let h_new_data = h_new.as_slice().unwrap();
+    for (slot_pos, id) in setup.slots.iter().enumerate() {
+        let n_g = setup.g_map.local_slot(*id).unwrap().len();
+        let dense_new = dense_h_slot(
+            &setup.cell,
+            std::slice::from_ref(&setup.species),
+            &setup.table,
+            *id,
+            &setup.spheres[slot_pos],
+            &modes_b,
+            -0.3,
+            None,
+            &d_blocks,
+            1,
+        );
+        let dim = setup.spheres[slot_pos].len();
+        for row in 0..n_g {
+            let expected = dense_new[row + dim * row].re;
+            let actual = h_new_data[row + g_max_buf * slot_pos];
+            assert!(
+                (actual - expected).abs() <= 1.0e-9 * expected.abs().max(1.0),
+                "updated diagonal mismatch slot {id:?} row {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn spinor_components_stay_together_with_four_component_potential() {
+    let setup = setup(&[2], 2);
+    let slots = vec![setup.slots[0]];
+    let entries = vec![setup.entries[0].clone()];
+    let grid = Arc::clone(&setup.grid);
+    let g_map = Arc::new(GMap::partition(&entries, &grid).unwrap());
+    let map = setup.maps[0].clone();
+    let table = ProjectorTable::new(
+        &setup.cell,
+        std::slice::from_ref(&setup.species),
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        &entries,
+        1,
+        4.0,
+    )
+    .unwrap();
+    let band_map = BandMap::block_cyclic(&[2], &grid, 1, false).unwrap();
+    let d_blocks = hermitian_blocks(&[2 * setup.basis, 2 * setup.basis], 0x5555_aaaa_3333_cccc);
+    let modes = vec![
+        ([1, 0, 0], Complex64::new(0.3, -0.2)),
+        ([0, 1, 0], Complex64::new(-0.1, 0.4)),
+    ];
+    let v0 = mode_potential(setup.coarse, 0.5, &modes);
+    let vx = mode_potential(setup.coarse, 0.2, &modes);
+    let vy = mode_potential(setup.coarse, -0.15, &modes);
+    let vz = mode_potential(setup.coarse, 0.25, &modes);
+    let [n0, n1, n2] = setup.coarse.dims();
+    let box_len = setup.coarse.len();
+    let mut v_data = vec![0.0f64; box_len * 4];
+    for (comp, field) in [&v0, &vx, &vy, &vz].iter().enumerate() {
+        v_data[comp * box_len..(comp + 1) * box_len].copy_from_slice(field.as_slice().unwrap());
+    }
+    let potential = TypedTensor::from_vec_col_major([n0, n1, n2, 4], v_data.clone()).unwrap();
+    let operator = PlaneWaveOperator::new(
+        CpuEngine::serial(),
+        setup.coarse,
+        &setup.cell,
+        2,
+        potential,
+        table.clone(),
+        vec![setup.maps[0].clone()],
+        d_blocks.clone(),
+        2,
+    )
+    .unwrap();
+    let _ = map;
+    let psi = build_block(
+        &[Arc::clone(&setup.spheres[0])],
+        &slots,
+        &grid,
+        &g_map,
+        &band_map,
+        2,
+        2,
+        1,
+        77,
+        true,
+    );
+    let mut h = build_block(
+        &[Arc::clone(&setup.spheres[0])],
+        &slots,
+        &grid,
+        &g_map,
+        &band_map,
+        2,
+        2,
+        1,
+        78,
+        true,
+    );
+    let mut operator = operator;
+    operator.apply(&psi, &mut h, None).unwrap();
+    assert_eq!(psi.n_band(), &[2], "spinor must not double band count");
+
+    let dense = dense_h_slot(
+        &setup.cell,
+        std::slice::from_ref(&setup.species),
+        &table,
+        slots[0],
+        &setup.spheres[0],
+        &modes,
+        0.5,
+        Some(&[v0, vx, vy, vz]),
+        &d_blocks,
+        2,
+    );
+    let n_g = setup.spheres[0].len();
+    let dim = 2 * n_g;
+    let g_max = psi.data().shape()[0];
+    let band_cap = psi.data().shape()[2];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for band in 0..2 {
+        let mut psi_full = vec![Complex64::new(0.0, 0.0); dim];
+        for sa in 0..2 {
+            for g in 0..n_g {
+                psi_full[g + n_g * sa] =
+                    psi.data_slice()[g + g_max * (sa + 2 * (band + band_cap * 0))];
+            }
+        }
+        let mut h_full = vec![Complex64::new(0.0, 0.0); dim];
+        for row in 0..dim {
+            for col in 0..dim {
+                h_full[row] += dense[row + dim * col] * psi_full[col];
+            }
+        }
+        for sa in 0..2 {
+            for g in 0..n_g {
+                actual.push(h.data_slice()[g + g_max * (sa + 2 * (band + band_cap * 0))]);
+                expected.push(h_full[g + n_g * sa]);
+            }
+        }
+    }
+    assert_complex_close(&actual, &expected, "spinor four-component potential");
+
+    let g_max_buf = n_g + 1;
+    let mut diag =
+        TypedTensor::from_vec_col_major([g_max_buf, 2, 1], vec![0.0f64; g_max_buf * 2]).unwrap();
+    operator.diagonals(&slots, &mut diag, None).unwrap();
+    let diag_data = diag.as_slice().unwrap();
+    for sa in 0..2 {
+        for g in 0..n_g {
+            let expected = dense[(g + n_g * sa) + dim * (g + n_g * sa)].re;
+            let actual = diag_data[g + g_max_buf * sa];
+            assert!(
+                (actual - expected).abs() <= 1.0e-9 * expected.abs().max(1.0),
+                "spinor diagonal mismatch sa {sa} row {g}: {actual} vs {expected}"
+            );
+        }
+    }
+    let _ = n1;
+    let _ = n2;
+}
+
+#[test]
+fn simulated_g_and_band_splits_keep_layout_ownership_and_nan_padding() {
+    let species = synthetic::norm_conserving().unwrap();
+    let cell = cell_with_atoms(
+        [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
+        &[([0.0, 0.0, 0.0], 0), ([0.25, 0.25, 0.25], 0)],
+    );
+    let coarse = FftBox::new([8, 8, 8]).unwrap();
+    let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
+    let spheres = vec![
+        Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.8, GSphere::Full, &cell).unwrap()),
+        Arc::new(Sphere::new([0.1, -0.2, 0.1], 0.8, GSphere::Full, &cell).unwrap()),
+    ];
+    let basis = species_basis(&species);
+    let d_blocks = Arc::new(hermitian_blocks(&[basis, basis], 0x9999_1111_2222_3333));
+    let potential_tensor = mode_potential(
+        coarse,
+        0.4,
+        &[
+            ([1, 0, 0], Complex64::new(0.2, -0.1)),
+            ([0, 1, 0], Complex64::new(-0.15, 0.3)),
+        ],
+    );
+    let potential_parts = Arc::new((
+        potential_tensor.shape().to_vec(),
+        potential_tensor.as_slice().unwrap().to_vec(),
+    ));
+    let n_bands = [4usize, 4usize];
+
+    // Serial reference.
+    let serial_grid = ProcessGrid::serial();
+    let serial_entries: Vec<(KsId, Arc<Sphere>)> = slots
+        .iter()
+        .enumerate()
+        .map(|(s, id)| (*id, Arc::clone(&spheres[s])))
+        .collect();
+    let serial_g_map = Arc::new(GMap::partition(&serial_entries, &serial_grid).unwrap());
+    let serial_maps: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .map(|(s, id)| {
+            (
+                *id,
+                Arc::new(SphereBoxMap::coarse(Arc::clone(&spheres[s]), coarse).unwrap()),
+            )
+        })
+        .collect();
+    let serial_table = ProjectorTable::new(
+        &cell,
+        std::slice::from_ref(&species),
+        Arc::clone(&serial_grid),
+        Arc::clone(&serial_g_map),
+        &serial_entries,
+        1,
+        4.0,
+    )
+    .unwrap();
+    // Every G row carries a nonzero projector in the ownership maps.
+    for id in &slots {
+        let ts = serial_table
+            .slots()
+            .iter()
+            .position(|slot| slot == id)
+            .unwrap();
+        let mut source = serial_table.chunks();
+        let mut chunks_seen = 0usize;
+        while let Some(chunk) = source.next_chunk().unwrap() {
+            chunks_seen += 1;
+            let slice = chunk.slot_slice(ts).unwrap();
+            let g_max = chunk.g_max();
+            for row in 0..chunk.valid_rows(ts).unwrap() {
+                let mut norm = 0.0f64;
+                for p in 0..chunk.n_projectors() {
+                    norm += slice[row + g_max * p].norm();
+                }
+                assert!(
+                    norm > 0.0,
+                    "projector must be nonzero on every owned G row of slot {id:?}"
+                );
+            }
+        }
+        assert!(chunks_seen > 0);
+        assert_eq!(
+            chunks_seen * serial_g_map.owner_slot(*id).unwrap().len(),
+            chunks_seen * spheres[slots.iter().position(|s| s == id).unwrap()].len()
+        );
+    }
+    let serial_band_map = BandMap::block_cyclic(&n_bands, &serial_grid, 1, false).unwrap();
+    let serial_psi = build_block(
+        &spheres,
+        &slots,
+        &serial_grid,
+        &serial_g_map,
+        &serial_band_map,
+        1,
+        1,
+        1,
+        123,
+        true,
+    );
+    let mut serial_op = PlaneWaveOperator::new(
+        CpuEngine::serial(),
+        coarse,
+        &cell,
+        1,
+        tensor_from_parts(&potential_parts.0, &potential_parts.1),
+        serial_table,
+        serial_maps,
+        (*d_blocks).clone(),
+        2,
+    )
+    .unwrap();
+    let mut serial_h = build_block(
+        &spheres,
+        &slots,
+        &serial_grid,
+        &serial_g_map,
+        &serial_band_map,
+        1,
+        1,
+        1,
+        999,
+        true,
+    );
+    serial_op.apply(&serial_psi, &mut serial_h, None).unwrap();
+
+    for (pg, pb) in [(1usize, 1usize), (1, 2), (2, 1), (2, 2)] {
+        let species_c = species.clone();
+        let cell_c = cell.clone();
+        let slots_c = slots.clone();
+        let spheres_c = spheres.clone();
+        let potential_c = Arc::clone(&potential_parts);
+        let d_blocks_c = Arc::clone(&d_blocks);
+        let serial_psi_data = serial_psi.data_slice().to_vec();
+        let serial_psi_shape = serial_psi.data().shape().to_vec();
+        let serial_psi_data_c = serial_psi_data.clone();
+        let serial_psi_shape_c = serial_psi_shape.clone();
+        let serial_h_data = serial_h.data_slice().to_vec();
+        let serial_h_shape = serial_h.data().shape().to_vec();
+        let serial_psi_n_g = serial_psi.n_g().to_vec();
+        let serial_psi_slots = serial_psi.slots().to_vec();
+        let serial_psi_band_local: Vec<usize> = (0..slots_c.len())
+            .map(|s| serial_psi.band_local(s))
+            .collect();
+        let serial_band_map_c = serial_band_map.clone();
+        let results = ProcessGrid::run_simulated(pg, pb, move |grid| {
+            let entries: Vec<(KsId, Arc<Sphere>)> = slots_c
+                .iter()
+                .enumerate()
+                .map(|(s, id)| (*id, Arc::clone(&spheres_c[s])))
+                .collect();
+            let g_map = Arc::new(GMap::partition(&entries, &grid)?);
+            let mut maps = Vec::with_capacity(slots_c.len());
+            for (s, id) in slots_c.iter().enumerate() {
+                maps.push((
+                    *id,
+                    Arc::new(SphereBoxMap::coarse(Arc::clone(&spheres_c[s]), coarse)?),
+                ));
+            }
+            let table = ProjectorTable::new(
+                &cell_c,
+                std::slice::from_ref(&species_c),
+                Arc::clone(&grid),
+                Arc::clone(&g_map),
+                &entries,
+                1,
+                4.0,
+            )?;
+            let band_map = BandMap::block_cyclic(&n_bands, &grid, 1, false)?;
+            let mut psi = build_block(
+                &spheres_c, &slots_c, &grid, &g_map, &band_map, 1, 2, 1, 123, true,
+            );
+            {
+                let psi_shape = psi.data().shape().to_vec();
+                for (slot, id) in slots_c.iter().enumerate() {
+                    let local_g = g_map.local_slot(*id)?;
+                    let local_bands = band_map.local_slot(slot);
+                    for (local_band, &global_band) in local_bands.iter().enumerate() {
+                        for (row, &global_g) in local_g.iter().enumerate() {
+                            let src = global_g
+                                + serial_psi_shape_c[0]
+                                    * (global_band + serial_psi_shape_c[2] * slot);
+                            let dst = row + psi_shape[0] * (local_band + psi_shape[2] * slot);
+                            psi.data_mut()[dst] = serial_psi_data_c[src];
+                        }
+                    }
+                }
+            }
+            let mut h = build_block(
+                &spheres_c, &slots_c, &grid, &g_map, &band_map, 1, 2, 1, 456, true,
+            );
+            let mut op = PlaneWaveOperator::new(
+                CpuEngine::serial(),
+                coarse,
+                &cell_c,
+                1,
+                tensor_from_parts(&potential_c.0, &potential_c.1),
+                table,
+                maps,
+                (*d_blocks_c).clone(),
+                1,
+            )?;
+            op.apply(&psi, &mut h, None)?;
+            let mut diag = TypedTensor::from_vec_col_major(
+                [psi.data().shape()[0], 1, slots_c.len()],
+                vec![f64::NAN; psi.data().shape()[0] * slots_c.len()],
+            )?;
+            op.diagonals(&slots_c, &mut diag, None)?;
+            let mut rows = Vec::new();
+            let psi_shape = psi.data().shape();
+            let h_shape = h.data().shape();
+            for (slot, id) in slots_c.iter().enumerate() {
+                let local_g = g_map.local_slot(*id)?;
+                let local_bands = band_map.local_slot(slot);
+                for (local_band, &global_band) in local_bands.iter().enumerate() {
+                    for (row, &global_g) in local_g.iter().enumerate() {
+                        let idx = row + psi_shape[0] * (local_band + psi_shape[2] * slot);
+                        let h_idx = row + h_shape[0] * (local_band + h_shape[2] * slot);
+                        rows.push((
+                            *id,
+                            global_band,
+                            global_g,
+                            h.data_slice()[h_idx],
+                            psi.data_slice()[idx],
+                        ));
+                    }
+                }
+            }
+            let mut diag_rows = Vec::new();
+            for (slot, id) in slots_c.iter().enumerate() {
+                let local_g = g_map.local_slot(*id)?;
+                let n_g = local_g.len();
+                for (row, &global_g) in local_g.iter().enumerate() {
+                    diag_rows.push((
+                        *id,
+                        global_g,
+                        diag.as_slice()?[row + psi_shape[0] * slot],
+                        n_g,
+                    ));
+                }
+            }
+            let serial_diag = {
+                // The serial reference diagonal is obtained once outside; here
+                // we only return local rows and compare in the caller through
+                // the serial operator's own diagonal.
+                diag_rows
+            };
+            Ok((grid.rank_g(), grid.rank_b(), rows, serial_diag))
+        })
+        .unwrap();
+        assert_eq!(results.len(), pg * pb);
+
+        // Serial diagonal reference.
+        let mut serial_diag = TypedTensor::from_vec_col_major(
+            [serial_h_shape[0], 1, slots.len()],
+            vec![0.0f64; serial_h_shape[0] * slots.len()],
+        )
+        .unwrap();
+        // Rebuild a serial operator just for the diagonal reference.
+        let serial_entries2: Vec<(KsId, Arc<Sphere>)> = slots
+            .iter()
+            .enumerate()
+            .map(|(s, id)| (*id, Arc::clone(&spheres[s])))
+            .collect();
+        let serial_g_map2 = Arc::new(GMap::partition(&serial_entries2, &serial_grid).unwrap());
+        let serial_maps2: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .map(|(s, id)| {
+                (
+                    *id,
+                    Arc::new(SphereBoxMap::coarse(Arc::clone(&spheres[s]), coarse).unwrap()),
+                )
+            })
+            .collect();
+        let serial_table2 = ProjectorTable::new(
+            &cell,
+            std::slice::from_ref(&species),
+            Arc::clone(&serial_grid),
+            Arc::clone(&serial_g_map2),
+            &serial_entries2,
+            1,
+            4.0,
+        )
+        .unwrap();
+        let serial_op2 = PlaneWaveOperator::new(
+            CpuEngine::serial(),
+            coarse,
+            &cell,
+            1,
+            tensor_from_parts(&potential_parts.0, &potential_parts.1),
+            serial_table2,
+            serial_maps2,
+            (*d_blocks).clone(),
+            2,
+        )
+        .unwrap();
+        serial_op2
+            .diagonals(&slots, &mut serial_diag, None)
+            .unwrap();
+
+        let serial_slot_pos = |id: KsId| slots.iter().position(|slot| *slot == id).unwrap();
+        for (rank_g, rank_b, rows, diag_rows) in results {
+            let _ = (rank_g, rank_b);
+            for (id, global_band, global_g, actual_h, actual_psi) in rows {
+                let slot = serial_slot_pos(id);
+                let row = serial_g_map
+                    .local_slot(id)
+                    .unwrap()
+                    .iter()
+                    .position(|&g| g == global_g)
+                    .unwrap();
+                let idx = row + serial_psi_shape[0] * (global_band + serial_psi_shape[2] * slot);
+                let expected_h = serial_h_data
+                    [row + serial_h_shape[0] * (global_band + serial_h_shape[2] * slot)];
+                assert!(
+                    (actual_h - expected_h).norm()
+                        <= 1.0e-9 * max_abs_complex(&[expected_h]).max(1.0),
+                    "split H mismatch shape {pg}x{pb} slot {id:?} band {global_band} G {global_g}"
+                );
+                let expected_psi = serial_psi_data[idx];
+                assert!(
+                    (actual_psi - expected_psi).norm()
+                        <= 1.0e-9 * max_abs_complex(&[expected_psi]).max(1.0),
+                    "split psi mismatch shape {pg}x{pb} slot {id:?} band {global_band} G {global_g}"
+                );
+                let _ = serial_psi_n_g[slot];
+                let _ = serial_psi_slots[slot];
+                let _ = serial_psi_band_local[slot];
+                let _ = serial_band_map_c.local_slot(slot);
+            }
+            for (id, global_g, actual_diag, _n_g) in diag_rows {
+                let slot = serial_slot_pos(id);
+                let row = serial_g_map
+                    .local_slot(id)
+                    .unwrap()
+                    .iter()
+                    .position(|&g| g == global_g)
+                    .unwrap();
+                let expected = serial_diag.as_slice().unwrap()[row + serial_h_shape[0] * slot];
+                assert!(
+                    (actual_diag - expected).abs() <= 1.0e-9 * expected.abs().max(1.0),
+                    "split diagonal mismatch shape {pg}x{pb} slot {id:?} G {global_g}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn operator_typed_errors_and_real_gamma_diagonal_note() {
+    let setup = setup(&[1, 1], 1);
+    let potential = mode_potential(setup.coarse, 0.0, &[]);
+    let d_blocks = vec![vec![Complex64::new(0.0, 0.0); setup.basis * setup.basis]; setup.atoms];
+    let mut op = build_operator(&setup, potential, d_blocks, 1);
+    let psi = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        0,
+        0,
+        5,
+        false,
+    );
+    let mut wrong = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        0,
+        0,
+        6,
+        false,
+    );
+    wrong.remove_slot(0).unwrap();
+    let err = op.apply(&psi, &mut wrong, None).unwrap_err();
+    assert!(matches!(err, PlanewaveError::IncompatibleBlocks { .. }));
+
+    // The half-sphere RealGamma mode is rejected for H execution in 2a.4.
+    let gamma_cell = cubic_cell(4.0);
+    let gamma =
+        Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.8, GSphere::RealGamma, &gamma_cell).unwrap());
+    let entries = vec![(KsId { k: 0, spin: 0 }, gamma)];
+    let table_err = ProjectorTable::new(
+        &gamma_cell,
+        std::slice::from_ref(&setup.species),
+        ProcessGrid::serial(),
+        Arc::new(GMap::partition(&entries, &ProcessGrid::serial()).unwrap()),
+        &entries,
+        1,
+        4.0,
+    )
+    .unwrap_err();
+    assert!(matches!(table_err, PlanewaveError::Unsupported { .. }));
+}
