@@ -61,6 +61,9 @@ jobs:
       - name: Fetch test datasets
         if: matrix.crate == 'tenro-atomdata'
         run: python3 scripts/fetch-datasets.py --only si-nc-lda,si-paw-pbe,si-us-pbe,si-nc-pbe,o-paw-pbe,o-us-pbe,o-nc-pbe,al-paw-pbe,al-us-pbe,al-nc-pbe,fe-paw-pbe,fe-us-pbe,fe-nc-pbe,ti-paw-pbe,ti-us-pbe,ti-nc-pbe,o-us-van-ak,fe-us-van-ak,pt-us-rel-pbe
+      - name: Fetch silicon dataset
+        if: matrix.crate == 'tenro'
+        run: python3 scripts/fetch-datasets.py --only si-nc-lda
       - run: cargo test -p ${{ matrix.crate }} --profile ci --locked
 
   bench-fft:
@@ -126,11 +129,15 @@ jobs:
   mpi:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      TENRO_DATASET_CACHE: ${{ github.workspace }}/../tenro-datasets
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Fetch silicon dataset
+        run: python3 scripts/fetch-datasets.py --only si-nc-lda
       - name: Install OpenMPI
         run: |
           sudo apt-get -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::Retries=3 update
