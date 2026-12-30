@@ -1231,3 +1231,202 @@ fn adding_an_empty_band_does_not_change_small_slope_warning() {
             .any(|w| matches!(w, Warning::SmallOrNegativeSlope { .. }))
     );
 }
+
+#[test]
+fn subnormal_tail_gap_matches_independent_root() {
+    // Regression test for #27: in the subnormal-tail window (gaps around
+    // 50-54.6 w for Methfessel-Paxton and Gaussian, ~1420-1490 w for
+    // Fermi-Dirac), raw tail sums lose subnormal precision or partially
+    // underflow while remaining nonzero, so `mu` drifted by up to ~1e-2 w
+    // unless the sign comparison switched to the log domain before subnormal
+    // loss.
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    let log_add = |a: f64, b: f64| -> f64 {
+        if a == f64::NEG_INFINITY {
+            b
+        } else if b == f64::NEG_INFINITY {
+            a
+        } else if a >= b {
+            a + (b - a).exp().ln_1p()
+        } else {
+            b + (a - b).exp().ln_1p()
+        }
+    };
+    // Independent asymptotic log-magnitude for Methfessel-Paxton (valid for
+    // a >= 10 to machine precision, independent of the solver's implementation).
+    let indep_mp_log_tail = |a: f64| -> f64 {
+        let a2 = a * a;
+        let inv_2a2 = 0.5 / a2;
+        let mut term = 1.0;
+        let mut series = 1.0;
+        for k in 1..=12 {
+            term *= -(2.0 * k as f64 - 1.0) * inv_2a2;
+            series += term;
+            if term.abs() <= 1e-18 {
+                break;
+            }
+        }
+        -a2 - (2.0 * sqrt_pi).ln() + (a - series / a).ln()
+    };
+    let indep_gauss_log_tail = |a: f64| -> f64 {
+        let a2 = a * a;
+        let inv_2a2 = 0.5 / a2;
+        let mut term = 1.0;
+        let mut series = 1.0;
+        for k in 1..=12 {
+            term *= -(2.0 * k as f64 - 1.0) * inv_2a2;
+            series += term;
+            if term.abs() <= 1e-18 {
+                break;
+            }
+        }
+        -a2 - (2.0 * sqrt_pi * a).ln() + series.ln()
+    };
+
+    let independent_root =
+        |slots: &[KsBands<'_>], spin_deg: f64, w: f64, lo_mu: f64, hi_mu: f64, log_tail: &dyn Fn(f64) -> f64, mp_signs: bool| -> f64 {
+            let mut lo = lo_mu;
+            let mut hi = hi_mu;
+            for _ in 0..120 {
+                let mid = 0.5 * (lo + hi);
+                let mut lp = f64::NEG_INFINITY;
+                let mut ln = f64::NEG_INFINITY;
+                for slot in slots {
+                    let lw = (slot.weight * spin_deg).ln();
+                    for &eps in slot.eigenvalues {
+                        let x = (eps - mid) / w;
+                        let lm = log_tail(x.abs());
+                        let positive = if mp_signs { x < 0.0 } else { x >= 0.0 };
+                        if positive {
+                            lp = log_add(lp, lw + lm);
+                        } else {
+                            ln = log_add(ln, lw + lm);
+                        }
+                    }
+                }
+                // MP residual decreases across the gap (positive near VBM,
+                // negative near CBM); Gaussian/FD residual increases across
+                // the gap (negative near VBM, positive near CBM).
+                let move_lo = if mp_signs { lp > ln } else { lp < ln };
+                if move_lo {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+
+    // Tolerance of 1e-11 w (the pre-fix drift reaches ~6e-3 w to 1.6e-2 w).
+    let tol_w = 1e-11;
+    let w = 0.005;
+
+    // Asymmetric 2-k-point insulators across 50-54.5 w where the VBM is on a
+    // low-weight k point and the CBM is on a high-weight k point.
+    for gap_w in [50.0, 52.0, 53.5, 54.0, 54.4, 54.5] {
+        for small_weight in [0.01, 1e-4, 1e-6] {
+            let k0 = [-0.1, 0.0, (gap_w + 4.0) * w, (gap_w + 8.0) * w];
+            let k1 = [-0.1, -4.0 * w, gap_w * w, (gap_w + 6.0) * w];
+            let slots = [
+                KsBands {
+                    k: 0,
+                    spin: 0,
+                    weight: small_weight,
+                    eigenvalues: &k0,
+                },
+                KsBands {
+                    k: 1,
+                    spin: 0,
+                    weight: 1.0 - small_weight,
+                    eigenvalues: &k1,
+                },
+            ];
+
+            let mp = occupations(&OccupationsInput {
+                slots: &slots,
+                spin_degeneracy: 2.0,
+                electron_count: 4.0,
+                smearing: Smearing::MethfesselPaxton,
+                width: w,
+            })
+            .unwrap();
+            let mp_expected = independent_root(
+                &slots,
+                2.0,
+                w,
+                10.0 * w,
+                (gap_w - 10.0) * w,
+                &indep_mp_log_tail,
+                true,
+            );
+            assert_close(mp.chemical_potential / w, mp_expected / w, tol_w);
+            assert_close(mp.electron_count, 4.0, 1e-12);
+            assert!(
+                !mp.warnings
+                    .iter()
+                    .any(|warning| matches!(warning, Warning::NearlyEquidistantRoot { .. })),
+                "gap {gap_w}w weight {small_weight}: warnings {:?}",
+                mp.warnings
+            );
+
+            let gauss = occupations(&OccupationsInput {
+                slots: &slots,
+                spin_degeneracy: 2.0,
+                electron_count: 4.0,
+                smearing: Smearing::Gaussian,
+                width: w,
+            })
+            .unwrap();
+            let gauss_expected = independent_root(
+                &slots,
+                2.0,
+                w,
+                10.0 * w,
+                (gap_w - 10.0) * w,
+                &indep_gauss_log_tail,
+                false,
+            );
+            assert_close(gauss.chemical_potential / w, gauss_expected / w, tol_w);
+            assert_close(gauss.electron_count, 4.0, 1e-12);
+        }
+    }
+
+    // Fermi-Dirac subnormal-tail window (~1420-1490 w).
+    let gap_fd = 1460.0;
+    let k0_fd = [-1.0, 0.0, (gap_fd + 10.0) * w];
+    let k1_fd = [-1.0, -10.0 * w, gap_fd * w];
+    let slots_fd = [
+        KsBands {
+            k: 0,
+            spin: 0,
+            weight: 1e-4,
+            eigenvalues: &k0_fd,
+        },
+        KsBands {
+            k: 1,
+            spin: 0,
+            weight: 1.0 - 1e-4,
+            eigenvalues: &k1_fd,
+        },
+    ];
+    let fd = occupations(&OccupationsInput {
+        slots: &slots_fd,
+        spin_degeneracy: 2.0,
+        electron_count: 4.0,
+        smearing: Smearing::FermiDirac,
+        width: w,
+    })
+    .unwrap();
+    let indep_fd_log_tail = |a: f64| -> f64 { -a };
+    let fd_expected = independent_root(
+        &slots_fd,
+        2.0,
+        w,
+        100.0 * w,
+        (gap_fd - 100.0) * w,
+        &indep_fd_log_tail,
+        false,
+    );
+    assert_close(fd.chemical_potential / w, fd_expected / w, tol_w);
+    assert_close(fd.electron_count, 4.0, 1e-12);
+}

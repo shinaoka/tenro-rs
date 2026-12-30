@@ -83,6 +83,13 @@ const ROUNDING_FACTOR: f64 = 16.0;
 /// domain so that underflow does not turn it into a zero.
 const NORMAL_SUM_REL_TOL: f64 = 1e-12;
 
+/// Magnitude below which tail terms (or `NORMAL_SUM_REL_TOL * max_abs`)
+/// approach the IEEE 754 subnormal range (`f64::MIN_POSITIVE ~ 2.225e-308`).
+/// Re-evaluating the residual sign in the log domain below this threshold
+/// avoids subnormal quantization and partial underflow of individual tails
+/// (e.g. Methfessel-Paxton or Gaussian gaps around 50-55 w).
+const NORMAL_SUM_MIN_MAGNITUDE: f64 = 1e-250;
+
 /// Dimensionless slope below which the selected root is reported as flat.
 /// The slope is `dN/du` with `u = mu/width`; the comparison is relative to
 /// the total k-point weight times the spin degeneracy (one band's capacity),
@@ -1229,25 +1236,15 @@ fn signed_log_sub(log_a: f64, log_b: f64) -> Option<(i8, f64)> {
     }
 }
 
-/// Logarithm of the Methfessel-Paxton tail for `a >= 26`, where `erfc(a)`
-/// itself underflows.
-fn mp_log_tail_asymptotic(a: f64) -> f64 {
+/// Logarithm of `|f0(a)|` for the Methfessel-Paxton tail at `a >= 2`,
+/// evaluated directly from the `erfc` continued fraction without forming
+/// `exp(-a^2)` so it never underflows or loses subnormal digits.
+fn mp_log_tail_large(a: f64) -> f64 {
     if a > 1e150 {
         return f64::NEG_INFINITY;
     }
-    let a2 = a * a;
-    let inv_2a2 = 0.5 / a2;
-    let mut term = 1.0;
-    let mut series = 1.0;
-    for k in 1..=12 {
-        term *= -(2.0 * k as f64 - 1.0) * inv_2a2;
-        series += term;
-        if term.abs() <= 1e-18 {
-            break;
-        }
-    }
-    let factor = a - series / a;
-    -a2 - (2.0 * SQRT_PI).ln() + factor.ln()
+    let factor = a - 1.0 / erfc_cf_factor(a);
+    -a * a - (2.0 * SQRT_PI).ln() + factor.ln()
 }
 
 /// Signed logarithm of one level's contribution to `N - capacity_below`:
@@ -1268,8 +1265,8 @@ fn tail_log_magnitude(smearing: Smearing, x: f64) -> Option<(i8, f64)> {
             Some((sign, log_mag))
         }
         Smearing::MethfesselPaxton => {
-            let (tail_sign, log_mag) = if a >= 26.0 {
-                (-1, mp_log_tail_asymptotic(a))
+            let (tail_sign, log_mag) = if a >= 2.0 {
+                (-1, mp_log_tail_large(a))
             } else {
                 let x2 = a * a;
                 let tail = 0.5 * erfc(a) - a * (-x2).exp() / (2.0 * SQRT_PI);
@@ -1398,6 +1395,7 @@ impl<'a> Spectrum<'a> {
         let mut capacity_below = CompensatedSum::new();
         let mut terms = CompensatedSum::new();
         let mut max_abs = 0.0;
+        let mut max_tail = 0.0;
         for slot in self.slots {
             let weight = slot.weight * self.spin_degeneracy;
             if weight == 0.0 {
@@ -1405,16 +1403,22 @@ impl<'a> Spectrum<'a> {
             }
             for &eps in slot.eigenvalues {
                 let x = self.reduced_energy(eps) - u;
-                let term = if x < 0.0 {
+                let (tail, term) = if x < 0.0 {
                     capacity_below.add(weight);
-                    -weight * occupation_complement(smearing, x)
+                    let tail = occupation_complement(smearing, x);
+                    (tail, -weight * tail)
                 } else {
-                    weight * smearing.occupation(x)
+                    let tail = smearing.occupation(x);
+                    (tail, weight * tail)
                 };
                 terms.add(term);
                 let abs = term.abs();
                 if abs > max_abs {
                     max_abs = abs;
+                }
+                let tail_abs = tail.abs();
+                if tail_abs > max_tail {
+                    max_tail = tail_abs;
                 }
             }
         }
@@ -1425,12 +1429,15 @@ impl<'a> Spectrum<'a> {
         let baseline_zeroed = baseline.abs() <= baseline_tolerance;
         let baseline_used = if baseline_zeroed { 0.0 } else { baseline };
         let value = baseline_used + terms.total();
-        let sign =
-            if baseline_zeroed && (max_abs == 0.0 || value.abs() <= NORMAL_SUM_REL_TOL * max_abs) {
-                self.log_residual_sign(smearing, u)
-            } else {
-                ResidualSign::from_value(value)
-            };
+        let sign = if baseline_zeroed
+            && (max_abs <= NORMAL_SUM_MIN_MAGNITUDE
+                || max_tail <= NORMAL_SUM_MIN_MAGNITUDE
+                || value.abs() <= NORMAL_SUM_REL_TOL * max_abs)
+        {
+            self.log_residual_sign(smearing, u)
+        } else {
+            ResidualSign::from_value(value)
+        };
         Residual { value, sign }
     }
 
