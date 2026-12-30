@@ -186,9 +186,7 @@ fn kinetic_energy(
     g_map: &GMap,
     slot_id: KsId,
 ) -> f64 {
-    let shape = layout_psi.data().shape();
-    let g_max = shape[0];
-    let band_cap = shape[2];
+    let g_max = layout_psi.data().shape()[0];
     let data = layout_psi.data_slice();
     let local_g = g_map.local_slot(slot_id).unwrap();
     let mut energy = 0.0;
@@ -197,7 +195,7 @@ fn kinetic_energy(
             continue;
         }
         for (row, &global_g) in local_g.iter().enumerate() {
-            let c = data[row + g_max * (band + band_cap * 0)];
+            let c = data[row + g_max * band];
             energy += weight * kinetic[global_g] * c.norm_sqr();
         }
     }
@@ -211,9 +209,7 @@ fn nonlocal_energy(
     weights: &[Vec<f64>],
     p_buf: &mut [Complex64],
 ) -> f64 {
-    let shape = layout_psi.data().shape();
-    let g_max = shape[0];
-    let band_cap = shape[2];
+    let g_max = layout_psi.data().shape()[0];
     let psi = layout_psi.data_slice();
     let mut energy = 0.0;
     let mut source = table.chunks();
@@ -229,7 +225,7 @@ fn nonlocal_energy(
                 }
                 p_buf[..n_basis].fill(Complex64::new(0.0, 0.0));
                 for row in 0..valid {
-                    let psi_val = psi[row + g_max * (band + band_cap * 0)];
+                    let psi_val = psi[row + g_max * band];
                     for i in 0..n_basis {
                         let b = chunk_slice[row + chunk_g_max * (col_offset + i)];
                         p_buf[i] += b.conj() * psi_val;
@@ -457,8 +453,8 @@ fn scf_silicon() {
         let mut rng = 0x5eed_1234u64;
         for band in 0..N_TOTAL {
             let col = start.column_mut(0, band);
-            for row in 0..wf_sphere.len() {
-                col[row] = Complex64::new(lcg(&mut rng), lcg(&mut rng));
+            for value in col.iter_mut().take(wf_sphere.len()) {
+                *value = Complex64::new(lcg(&mut rng), lcg(&mut rng));
             }
         }
     }
