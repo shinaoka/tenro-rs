@@ -40,7 +40,7 @@ parallel, and what must be shown before the next stage starts. If the two differ
 | 0.4 | T0.6 | table from calculations to datasets, including an LDA norm-conserving silicon file **without** core correction for part 2a |
 | 0.5 | T0.2 | build scripts for SIRIUS and QE at pinned versions; every combination of the table is started once in both |
 | 0.6 | T0.2 | driver that writes the component values of SIRIUS; storage format with a small reader in Rust; for the gate of stage 2 a record of **one SCF step**: input density and occupation matrices of the same iteration, settings, D, eigenvalues, occupations, output density and matrices |
-| 0.7 | T0.2 | remaining inputs, isolated atoms, timings and memory on the reference machine |
+| 0.7 | T0.2 | remaining inputs, isolated atoms, energies of the gate cases in both programs; the scripts for timings and memory are kept, the timings themselves are made in step 3.6 |
 | 0.8 | T0.3 | `bench/fft`: common start and end layout, variant (a), exact count of lines |
 | 0.9 | T0.3 | variants (b) and (c), half spheres at Γ |
 | 0.10 | T0.3 | measurements on the reference machine, recommendation |
@@ -50,7 +50,7 @@ parallel, and what must be shown before the next stage starts. If the two differ
 | 0.14 | T0.5 | model of the process grid: a complete Davidson step with restarts and locking, the density and the eigenproblem, for several shapes including G only and bands only. For each communicator: number of messages, bytes of the critical rank, inside a node and on the network, and how often. Largest memory per rank and node: basis blocks, projectors and P, potential copies, FFT and panel buffers, fields and mixer, tiles, eigensolver workspace. Cases: the five target sizes of decision 19, first M, L and XL; for XXL the projectors in chunks or a column over several nodes. Result: default shape and the memory risks |
 
 Order: 0.1 → 0.2 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.2 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; 0.6 and 0.10 → 0.12; 0.10 and 0.12 → 0.13; 0.10 → 0.14 → 2b.7.
-Steps 0.7, 0.10 and the timing of 0.12 wait for the reference machine; everything else can be written and tested on any machine.
+Steps 0.10 and the timing of 0.12 wait for the reference machine; everything else can be written and tested on any machine.
 
 **Gate for part 2a** (one rank). Step 0.13 closed with numbers for one node; the time of H and S meets the target of `performance.md`. If it does
 not, the gate is not passed; the maintainer can go on with a recorded exception that names the reason and the remedy. The maintainer decides whether to go on.
@@ -144,7 +144,7 @@ density and output occupation matrices for one norm-conserving, one ultrasoft an
 | 3.3 | T3.2 | ultrasoft |
 | 3.4 | T3.3 | PAW without spin; energy zero from isolated atoms |
 | 3.5 | T3.3 | collinear spin; Fe; antiferromagnetic cell |
-| 3.6 | T3.8 | first timing of whole SCF runs against SIRIUS and QE; list of what is slow |
+| 3.6 | T3.8 | first timing of whole SCF runs side by side with SIRIUS and QE, with peak memory: on one node, and on several nodes with the MPI steps of 2b; list of what is slow |
 | 3.7a, b, c | T3.4 | forces for NC; for ultrasoft; for PAW. Each with frozen, reconverged and rank tests |
 | 3.8 | T3.5 | stress formulas and numerical check in the **book** |
 | 3.9a, b, c | T3.5 | stress for NC; for ultrasoft; for PAW. The same tests |
@@ -199,6 +199,6 @@ Order: 5.1 → 5.2 → 5.3 → 5.4 → 5.5 → 5.6; 5.5 → 5.7. The CPU stress 
 
 | When | Decision |
 |---|---|
-| before steps 0.7, 0.10, 0.12 | reference machine for the CPU gates (decision 15) |
+| before steps 0.10, 0.12, 3.6 | reference machine for the CPU gates (decision 15) |
 | before step 5.1 | GPU for the gates (decision 15) |
 | at each gate | whether the next stage starts |
