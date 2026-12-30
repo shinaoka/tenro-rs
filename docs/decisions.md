@@ -8,7 +8,7 @@ Status: **decided** (by the maintainer), **proposed** (the working assumption; c
 | 2 | Goal | decided (2026-12-30, owner) | Fast accurate calculations for two uses: many cells of 32 to 128 atoms, and large cells (defects, interfaces) up to about 1,000 atoms, with a design that holds to 4,000; QE-comparable numbers |
 | 3 | One formulation | decided | PAW, ultrasoft and norm-conserving data go through the same equations and the same code path; missing terms are absent, not zero-filled |
 | 4 | QE compatibility | decided | UPF datasets, comparable numbers, a subset of `pw.x` input, files for downstream tools |
-| 5 | Hardware order | decided | CPU, then one GPU. Several GPUs last and only if needed, by GPU support in pencil-rs |
+| 5 | Hardware order | decided (changed 2026-12-30, owner) | First CPU on several nodes, then one GPU, then several GPUs. Several GPUs are a regular target (sizes L and XL), no longer only "if needed" |
 | 6 | Speed | decided | Must not be traded away; gates in [performance.md](performance.md) |
 | 7 | Use of SIRIUS | proposed | Port functions and kernels, not the module structure |
 | 8 | Repository | decided | One workspace; crates may be split off later |
@@ -23,4 +23,3 @@ Status: **decided** (by the maintainer), **proposed** (the working assumption; c
 | 17 | Device kernels | open | tenferro extension points or own CUDA code; decided with the GPU prototype |
 | 18 | Wannier interface | decided (2026-12-29, owner) | `tenro-rs` reads `seedname.nnkp` and writes `seedname.mmn`, `seedname.amn` and `seedname.eig`; an unmodified `wannier90.x` does the rest. The Rust solver already in `tenro-wannier` stays as a tested, independent option (not needed for the complete run), with no new features until there is a question of its own to study, such as another algorithm or speed. Wannier90's library mode is a later option, not the first step: a later binding would use an LGPL version, linked dynamically, as an optional feature. |
 | 19 | Target sizes | decided (2026-12-30, owner); limits open | Five sizes from 32 to 4,096 atoms with bands, k points, nodes and priorities ([performance.md](performance.md#target-sizes)). Open: the limits for a usable rank count (memory per node, time per SCF step, parallel efficiency) |
-| 20 | Several GPUs for L and XL | open | The target sizes ask for 1–16 GPUs with the highest priority; decision 5 puts several GPUs last |

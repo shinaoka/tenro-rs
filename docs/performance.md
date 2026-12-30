@@ -4,13 +4,13 @@
 
 | Order | Target | Parallelism |
 |---|---|---|
-| 1 | CPU, one node and several nodes | threads (threadteam) and MPI |
+| 1 | CPU on several nodes (one node is the special case) | threads (threadteam) and MPI |
 | 2 | One GPU | the whole calculation on one device, one process |
-| Last, if needed | Several GPUs in one calculation | MPI, with GPU support added to pencil-rs |
+| 3 | Several GPUs in one calculation (sizes L and XL) | the same process grid over MPI; needs GPU-aware communication, a distributed eigensolver on GPUs and GPU support in pencil-rs |
 
 Two uses are served (decision 2): many calculations of 32 to 128 atoms, for example as data for machine learning, and large cells with defects or interfaces. For the first, a machine with several GPUs runs one calculation per GPU, which needs no
-communication between devices. Layouts are chosen for the first two targets from the start; kernels are written for the CPU first.
-Large systems on several GPUs come last (decision 5; see the open point below). They reuse the distribution over ranks below, with device buffers in the exchanges.
+communication between devices. Layouts are chosen for all three targets from the start; kernels are written for the CPU first.
+Large systems on several GPUs come third (decision 5). They reuse the distribution over ranks below, with device buffers in the exchanges.
 
 ### Target sizes
 
@@ -26,7 +26,7 @@ Named by the maintainer (decision 19). The main target is 100 to 1,000 atoms; th
 | Priority | high | highest | highest | highest | medium |
 | Use | bulk | materials search | defects, surfaces | interfaces, batteries | large-scale research |
 
-The bands are estimates for 8 valence electrons per atom, no spin polarization and 25 % empty bands. **Open:** several GPUs for L and XL with the highest priority do not agree with decision 5 and stage 5 (one GPU); the maintainer decides.
+The bands are estimates for 8 valence electrons per atom, no spin polarization and 25 % empty bands. The CPU nodes are the first goal; the row of GPUs follows in the order of decision 5.
 
 First estimates (`scripts/size-model.py`): 135 bohr³ per atom, cutoff 50 Ry, 13 projectors per atom, complex f64, subspace of 2 $N_b$ with ψ, Hψ and Sψ, one k point, real Γ for XL and XXL. They leave out the work space and the dense fields. Step 0.14 replaces them.
 
@@ -296,5 +296,5 @@ Checked on 2026-12-28 (tenferro-rs fdb685c1d, tenferro-sci-rs 9f8f3f9, pencil-rs
 | Block Davidson for generalized problems | re-exported but not validated; one process | `tenro-planewave::eigen` |
 | Large distributed subspace eigenproblem | CPU version exists, tuning open ([dlinalg-rs#14](https://github.com/tensor4all/dlinalg-rs/issues/14)) | dlinalg-rs |
 | User-written device kernels | open (decision 17) | T5.0, or the GPU prototype |
-| Distributed FFT on device buffers, GPU-aware MPI | missing; last stage, if needed | pencil-rs, tenferro-mpi |
+| Distributed FFT on device buffers, GPU-aware MPI | missing; needed for several GPUs, after stage 5 | pencil-rs, tenferro-mpi |
 | AMD GPUs | not supported | later |

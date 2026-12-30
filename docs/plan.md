@@ -13,7 +13,8 @@ stage 2  sphere+fft ─► atoms ─► operator ─► eigen           onsite
 stage 3  SCF: norm-conserving ─► ultrasoft ─► PAW ─► forces, stress ─► input, relaxation
 stage 4  bands, PAW overlaps, Wannier90 files (.mmn, .amn, .eig) → wannier90.x
 stage 5  one GPU
-later    spin–orbit, PAW-XML and psp8, DFT+U, hybrids; last, if needed: several GPUs
+later    spin–orbit, PAW-XML and psp8, DFT+U, hybrids
+stage 6  several GPUs for 512 to 1,024 atoms (decision 5); its tasks are written after stage 5
 ```
 
 ## Stage 0: foundation
