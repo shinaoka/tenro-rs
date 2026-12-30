@@ -418,4 +418,59 @@ fn mpi_variant_b_matches_dense_reference_full_and_gamma() {
             "variant b over-bands apply allocated after warm-up at {n_threads} threads"
         );
     }
+    // Parallel pack/unpack and local transpose unpack must match the serial
+    // over-bands path bit for bit.
+    for (sphere, mode) in [
+        (&full, WavefunctionMode::Full),
+        (&half, WavefunctionMode::RealGamma),
+    ] {
+        for n_bands in [4usize, 5] {
+            let layout = GDistributedLayout::new(sphere, n_bands, nranks, rank).unwrap();
+            let psi = match mode {
+                WavefunctionMode::Full => WaveBlockG::synthetic(sphere, &layout, 509),
+                WavefunctionMode::RealGamma => {
+                    WaveBlockG::synthetic_real_gamma(sphere, &layout, 509)
+                }
+            };
+            let mut serial_out = WaveBlockG::zeros(&layout);
+            let mut parallel_out = WaveBlockG::zeros(&layout);
+            let make_cfg = |n_threads| VariantBConfig {
+                threading: ThreadingMode::OverBands,
+                n_threads,
+                batch_size: 1,
+                backend: FftBackendKind::RustFft,
+                mode,
+            };
+            let mut serial_plan =
+                VariantBPlan::new(&world, sphere.clone(), layout.clone(), &v_real, make_cfg(1))
+                    .unwrap();
+            let mut parallel_plan =
+                VariantBPlan::new(&world, sphere.clone(), layout.clone(), &v_real, make_cfg(4))
+                    .unwrap();
+            serial_plan
+                .apply_timed(&comm, &psi, &mut serial_out)
+                .unwrap();
+            parallel_plan
+                .apply_timed(&comm, &psi, &mut parallel_out)
+                .unwrap();
+            assert_eq!(serial_out.as_slice().len(), parallel_out.as_slice().len());
+            for (index, (serial, parallel)) in serial_out
+                .as_slice()
+                .iter()
+                .zip(parallel_out.as_slice())
+                .enumerate()
+            {
+                assert_eq!(
+                    serial.re.to_bits(),
+                    parallel.re.to_bits(),
+                    "mode={mode:?} n_bands={n_bands} index={index}: real part differs between serial and parallel over-bands"
+                );
+                assert_eq!(
+                    serial.im.to_bits(),
+                    parallel.im.to_bits(),
+                    "mode={mode:?} n_bands={n_bands} index={index}: imag part differs between serial and parallel over-bands"
+                );
+            }
+        }
+    }
 }
