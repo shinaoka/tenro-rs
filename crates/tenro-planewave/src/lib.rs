@@ -6,6 +6,7 @@
 //! - [`fft`]: one-rank wavefunction and dense-grid FFTs.
 //! - [`fields`]: dense-grid and G-space fields, map between the coarse and dense boxes.
 //! - [`atoms`]: projector blocks in chunks, `V_loc(G)` and the atomic start density.
+//! - [`operator`]: block application of the norm-conserving Hamiltonian `H`.
 //! - [`density`]: smooth valence density on the coarse and dense boxes.
 //! - [`eigen`]: block Davidson eigensolver and dense test operators.
 
