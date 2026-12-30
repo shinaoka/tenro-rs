@@ -142,8 +142,8 @@ The two fractions are averages for balanced parts, full complex states and a sph
 
 **Small benchmarks choose only:** the number of bands per FFT batch (independent of the ownership), threads per rank, ranks per node, and the FFT variant inside a column. They are no evidence for the shape of the grid over nodes. One host can show that every shape is correct; it cannot show network performance.
 
-The specification book holds the mathematics of the divided operations (which sums cross the division) and their tests, once
-[the chapter](https://github.com/shinaoka/ab-initio-common-rust-substrate/tree/paw-distributed-operations/src/methods/paw/modules/distributed-operations.md) is merged and `SPEC_VERSION` points to it. This document holds the memory layout, the communication, the threads and the tuning.
+The specification book holds the mathematics of the divided operations (which sums cross the division) and their tests in
+[the chapter](https://github.com/shinaoka/ab-initio-common-rust-substrate/tree/main/src/methods/paw/modules/distributed-operations.md); `SPEC_VERSION` points to it. This document holds the memory layout, the communication, the threads and the tuning.
 
 **Sources for the implementation.** Qbox (GPL-2.0-or-later) and ABINIT (GPL-3.0) are precedents from papers and manuals only; their source is not read, and this is an independent implementation. Code may be read and ported, with notices, from SPLA (distributed GEMM), COSTA (change of a matrix division), SpFFT and SIRIUS (all BSD-3-Clause; for SIRIUS with the exceptions in [architecture.md](architecture.md#porting-from-sirius)).
 
