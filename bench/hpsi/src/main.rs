@@ -3,13 +3,13 @@
 //! Runs one of the three gate cases (small cell, slab, large Γ cell) through
 //! the timed H/S plan with variant (a) or (c) of `bench/fft`, on one or more
 //! simulated ranks, and prints the median time by part: FFT, projection,
-//! back-projection and rest, plus the maximum allocation count in one timed
-//! application.
+//! back-projection and rest, plus the maximum process-wide allocation count
+//! per timed iteration across all simulated ranks and worker threads.
 #![allow(unsafe_code)] // A counting global allocator reports steady-state allocations.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tenro_bench_fft::{SerialComm, SkipMode, WaveBlockG};
 use tenro_bench_hpsi::{
@@ -17,15 +17,13 @@ use tenro_bench_hpsi::{
     SphereMode, TimedConfig, TimedHpsiPlan,
 };
 
-thread_local! {
-    static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
-}
+static COUNT_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
+static ALLOCATION_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct CountingAllocator;
 
 // SAFETY: forwards every method to the system allocator unchanged; the
-// thread-local counter only observes calls while armed.
+// process-wide counter only observes calls while armed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
@@ -49,20 +47,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
 }
 
 fn record_allocation() {
-    let _ = COUNT_ALLOCATIONS.try_with(|armed| {
-        if armed.get() {
-            let _ = ALLOCATION_COUNT.try_with(|count| count.set(count.get() + 1));
-        }
-    });
-}
-
-fn measure_allocations<R>(operation: impl FnOnce() -> R) -> (R, usize) {
-    let _ = ALLOCATION_COUNT.try_with(|count| count.set(0));
-    let _ = COUNT_ALLOCATIONS.try_with(|armed| armed.set(true));
-    let output = operation();
-    let _ = COUNT_ALLOCATIONS.try_with(|armed| armed.set(false));
-    let allocations = ALLOCATION_COUNT.try_with(Cell::get).unwrap_or(0);
-    (output, allocations)
+    if COUNT_ALLOCATIONS.load(Ordering::Relaxed) {
+        ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[global_allocator]
@@ -470,15 +457,21 @@ fn run_rank<C: HpsiComm>(
     let mut max_allocations = 0usize;
     for _ in 0..cfg.iters {
         comm.barrier().map_err(|err| err.to_string())?;
-        let (applied, allocations) = measure_allocations(|| {
-            plan.apply_hs(comm, &psi, &mut h, Some(&mut s))
-                .map_err(|err| err.to_string())
-        });
-        let timing = applied?;
-        let allocations = comm
-            .all_reduce_max_f64(allocations as f64)
-            .map_err(|err| err.to_string())? as usize;
-        max_allocations = max_allocations.max(allocations);
+        // Rank zero owns the counter. Barriers keep setup and timing reductions
+        // outside the window and bracket apply_hs on every rank.
+        if comm.rank() == 0 {
+            ALLOCATION_COUNT.store(0, Ordering::Relaxed);
+            COUNT_ALLOCATIONS.store(true, Ordering::Relaxed);
+        }
+        comm.barrier().map_err(|err| err.to_string())?;
+        let applied = plan.apply_hs(comm, &psi, &mut h, Some(&mut s));
+        comm.barrier().map_err(|err| err.to_string())?;
+        if comm.rank() == 0 {
+            COUNT_ALLOCATIONS.store(false, Ordering::Relaxed);
+            max_allocations = max_allocations.max(ALLOCATION_COUNT.load(Ordering::Relaxed));
+        }
+        comm.barrier().map_err(|err| err.to_string())?;
+        let timing = applied.map_err(|err| err.to_string())?;
         let total = comm
             .all_reduce_max_f64(timing.total.as_secs_f64())
             .map_err(|err| err.to_string())?;

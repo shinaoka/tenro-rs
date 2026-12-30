@@ -5,7 +5,7 @@ synthetic projectors on the CPU, checked against a dense matrix, with the
 subspace loop and a timed driver. It lives in `bench/`, no crate depends on it,
 and it is not part of the workspace.
 
-- Specification book: commit `0deab0f02ca6e5bee86a3c7ac820f39708f6acc1`
+- Specification book: commit `369a3120b50ec7470970810affe4ab8739ecd029`
   (`SPEC_VERSION`), section *Hamiltonian and density: Applying H and S*.
 - `bench/fft` (steps 0.8 and 0.9) is reused for the integer G sphere, the
   synthetic potential and coefficient generators, and the FFT variants (a) and
@@ -87,9 +87,9 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   Each printed part is the median over timed iterations of the maximum over
   ranks, so the parts need not add up to the printed total. The FFT
   load-imbalance wait is included in `fft` but is not printed separately. The
-  driver also prints `allocations`, the maximum allocation count in one timed
-  `apply_hs` call over ranks and iterations. The driver is double precision
-  only.
+  driver also prints `allocations=`, the maximum over timed iterations of
+  the process-wide allocation count during `apply_hs`, including all simulated
+  ranks and worker threads. The driver is double precision only.
 - `tests/subspace.rs` checks the subspace step against the Rayleigh–Ritz
   identities at changing sizes, with a lost rank, near the rank cutoff, and
   rejects a negative overlap eigenvalue.
