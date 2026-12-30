@@ -6,12 +6,12 @@ use tenferro_cpu::CpuEngine;
 use tenferro_tensor::Complex;
 
 use crate::eigen::davidson::{DavidsonOptions, DavidsonSolver};
-use crate::eigen::dense::{DenseMetric, DenseOperator, SharedEngine};
+use crate::eigen::dense::{DenseMetric, DenseOperator, ProjectedSolve, SharedEngine};
 use crate::eigen::error::EigenError;
 use crate::eigen::linalg::SubspaceLinalg;
 use crate::eigen::scalar::{RealScalar, c_add, c_conj, c_mul, c_new, c_scale, c_zero};
 use crate::eigen::traits::{BlockMetric, BlockOperator};
-use crate::eigen::types::{GSphere, KsId, SubspaceBlock, Tensor, WaveBlock};
+use crate::eigen::types::{GSphere, KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
 
 fn shared_engine() -> SharedEngine {
     Rc::new(RefCell::new(CpuEngine::serial()))
@@ -1252,5 +1252,269 @@ fn overlap_of_the_operator_is_never_ignored() {
         let s_buffer = (!operator_has_s).then_some(&mut diag_s);
         let err = op.diagonals(&slots, &mut diag_h, s_buffer).unwrap_err();
         assert!(matches!(err, EigenError::InvalidInput { .. }), "{err:?}");
+    }
+}
+
+#[test]
+fn one_generalized_slot_does_not_break_the_standard_batches() {
+    // Slots 0, 1 and 3 have width 2, slot 2 has width 3; only slot 1 has an
+    // overlap that is not the identity.
+    let widths = [2usize, 2, 3, 2];
+    let metric = DenseMetric::<f64>::new(shared_engine());
+    let mut h = SubspaceBlock::<f64>::zeros(4, 3, 3);
+    let mut s = SubspaceBlock::<f64>::zeros(4, 3, 3);
+    let mut z = SubspaceBlock::<f64>::zeros(4, 3, 3);
+    let mut references = Vec::new();
+    for (slot, &p) in widths.iter().enumerate() {
+        let h_mat = hermitian::<f64>(p, 40 + slot as u64, 0.0);
+        let mut s_mat = vec![c_zero(); p * p];
+        for i in 0..p {
+            s_mat[i + p * i] = c_new(1.0, 0.0);
+        }
+        if slot == 1 {
+            s_mat = spd::<f64>(p, 9, 0.5);
+        }
+        for block in [&mut h, &mut s, &mut z] {
+            block.n_rows[slot] = p;
+            block.n_cols[slot] = p;
+        }
+        for col in 0..p {
+            for row in 0..p {
+                h.set(slot, row, col, h_mat[row + p * col]);
+                s.set(slot, row, col, s_mat[row + p * col]);
+            }
+        }
+        references.push(dense_generalized_values(&h_mat, Some(&s_mat), p));
+    }
+    let mut e = RitzValues::new(4, 3);
+    metric.solve(&h, Some(&s), &mut z, &mut e).unwrap();
+    assert_eq!(
+        metric.take_solves(),
+        vec![
+            ProjectedSolve::Standard(vec![0, 3]),
+            ProjectedSolve::Generalized(1),
+            ProjectedSolve::Standard(vec![2]),
+        ]
+    );
+    for (slot, reference) in references.iter().enumerate() {
+        assert_eq!(e.slot_values(slot).len(), widths[slot]);
+        for (&value, &want) in e.slot_values(slot).iter().zip(reference) {
+            assert_close(value, want, 1e-12, "mixed solve");
+        }
+    }
+}
+
+/// How [`SpoilingMetric`] changes the second Ritz vector of a slot.
+#[derive(Clone, Copy)]
+enum Spoil {
+    /// Add this multiple of the first Ritz vector.
+    Tilt(f64),
+    /// Replace it by the first Ritz vector.
+    Duplicate,
+}
+
+/// What [`SpoilingMetric`] saw in one projected solve.
+struct SolveRecord {
+    h: SubspaceBlock<f64>,
+    s: Option<SubspaceBlock<f64>>,
+    e: RitzValues,
+}
+
+/// The dense metric, except that chosen projected solves return Ritz vectors
+/// that are not orthonormal, as an ill-conditioned pencil can. This is the only
+/// way for a test to reach a restart with a bad overlap on purpose.
+struct SpoilingMetric {
+    inner: DenseMetric<f64>,
+    spoil: Spoil,
+    slots: Vec<usize>,
+    calls: Vec<usize>,
+    records: RefCell<Vec<SolveRecord>>,
+}
+
+impl BlockMetric<f64> for SpoilingMetric {
+    fn gram(
+        &self,
+        a: &WaveBlock<f64>,
+        b: &WaveBlock<f64>,
+        out: &mut SubspaceBlock<f64>,
+    ) -> Result<(), EigenError> {
+        self.inner.gram(a, b, out)
+    }
+    fn solve(
+        &self,
+        h: &SubspaceBlock<f64>,
+        s: Option<&SubspaceBlock<f64>>,
+        z: &mut SubspaceBlock<f64>,
+        e: &mut RitzValues,
+    ) -> Result<(), EigenError> {
+        self.inner.solve(h, s, z, e)?;
+        let mut records = self.records.borrow_mut();
+        if self.calls.contains(&records.len()) {
+            for &slot in &self.slots {
+                for row in 0..z.n_rows[slot] {
+                    let first = z.get(slot, row, 0);
+                    let value = match self.spoil {
+                        Spoil::Tilt(t) => c_add(z.get(slot, row, 1), c_scale(first, t)),
+                        Spoil::Duplicate => first,
+                    };
+                    z.set(slot, row, 1, value);
+                }
+            }
+        }
+        records.push(SolveRecord {
+            h: h.clone(),
+            s: s.cloned(),
+            e: e.clone(),
+        });
+        Ok(())
+    }
+    fn rotate(
+        &self,
+        a: &WaveBlock<f64>,
+        z: &SubspaceBlock<f64>,
+        x: &mut WaveBlock<f64>,
+    ) -> Result<(), EigenError> {
+        self.inner.rotate(a, z, x)
+    }
+    fn norms_sq(&self, a: &WaveBlock<f64>, out: &mut Tensor<f64>) -> Result<(), EigenError> {
+        self.inner.norms_sq(a, out)
+    }
+}
+
+/// Three slots of two bands whose basis is full from the second iteration on,
+/// so that each later projected solve follows a restart. Checks the returned
+/// pairs against dense diagonalization and that no restart applied `H` again.
+fn solve_with_spoiled_restarts(
+    has_overlap: bool,
+    spoil: Spoil,
+    spoiled_slots: &[usize],
+    calls: &[usize],
+) -> (usize, SpoilingMetric) {
+    let n = 12usize;
+    let slots: Vec<KsId> = (0..3).map(|k| KsId { k, spin: 0 }).collect();
+    let h: Vec<_> = (0..3).map(|k| dominant_diagonal(n, 60 + k)).collect();
+    let s: Option<Vec<_>> = has_overlap.then(|| {
+        (0..3)
+            .map(|k| {
+                let mut s = spd::<f64>(n, 70 + k, 0.0);
+                for value in &mut s {
+                    *value = c_scale(*value, 0.1);
+                }
+                for i in 0..n {
+                    s[i + n * i] = c_add(s[i + n * i], c_new(1.0, 0.0));
+                }
+                s
+            })
+            .collect()
+    });
+    let columns: Vec<_> = (0..3)
+        .map(|k| random_columns::<f64>(n, 2, 80 + k))
+        .collect();
+    let start = make_start(&slots, n, 1, 2, &columns);
+    let mut options = DavidsonOptions::new(2);
+    options.max_subspace = Some(4);
+    options.max_iter = 300;
+    options.has_overlap = has_overlap;
+    let engine = shared_engine();
+    let metric = SpoilingMetric {
+        inner: DenseMetric::new(Rc::clone(&engine)),
+        spoil,
+        slots: spoiled_slots.to_vec(),
+        calls: calls.to_vec(),
+        records: RefCell::new(Vec::new()),
+    };
+    let mut op = RecordingOperator {
+        inner: DenseOperator::new(slots, vec![n; 3], 1, h.clone(), s.clone()).unwrap(),
+        widths: Vec::new(),
+    };
+    let mut solver = DavidsonSolver::new(options, engine, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    assert!(result.all_converged, "{:?}", result.slots);
+    // One application for the start block and one per expansion block.
+    assert_eq!(op.widths.len(), result.iterations);
+    assert!(op.widths.iter().flatten().all(|&width| width <= 2));
+    for slot in 0..3 {
+        let s_mat = s.as_ref().map(|s| s[slot].as_slice());
+        let reference = dense_generalized_values(&h[slot], s_mat, n);
+        for a in 0..2 {
+            let value = result.slots[slot].bands[a].value;
+            assert_close(value, reference[a], 1e-9, "value after the restarts");
+            for b in 0..2 {
+                let (ca, cb) = (result.ritz.column(slot, a), result.ritz.column(slot, b));
+                let mut sum = c_zero();
+                for i in 0..n {
+                    let sb = match s_mat {
+                        Some(s) => {
+                            (0..n).fold(c_zero(), |acc, j| c_add(acc, c_mul(s[i + n * j], cb[j])))
+                        }
+                        None => cb[i],
+                    };
+                    sum = c_add(sum, c_mul(c_conj(ca[i]), sb));
+                }
+                let want = if a == b { 1.0 } else { 0.0 };
+                assert_close(sum.re, want, 1e-8, "overlap of the returned vectors");
+                assert_close(sum.im, 0.0, 1e-8, "overlap of the returned vectors");
+            }
+        }
+    }
+    (result.dropped_directions, metric)
+}
+
+#[test]
+fn restart_measures_the_overlap_of_the_retained_vectors() {
+    let tilt = 1e-3;
+    for has_overlap in [false, true] {
+        // The second solve is followed by the first restart.
+        let (_, metric) = solve_with_spoiled_restarts(has_overlap, Spoil::Tilt(tilt), &[1], &[1]);
+        let records = metric.records.borrow();
+        assert_eq!(records[2].h.n_rows, vec![4, 4, 4]);
+        let s = records[2].s.as_ref().expect("the overlap was discarded");
+        // <phi0|S|phi1> = tilt and <phi0|H|phi1> = tilt * e0 for the spoiled slot.
+        let e0 = records[1].e.slot_values(1)[0];
+        assert!(e0.abs() > 1e-3, "{e0}");
+        assert_close(s.get(1, 0, 1).re, tilt, 1e-10, "retained overlap");
+        assert_close(s.get(1, 1, 0).re, tilt, 1e-10, "retained overlap");
+        let h = &records[2].h;
+        assert_close(h.get(1, 0, 1).re, tilt * e0, 1e-10, "retained H");
+        assert_close(h.get(1, 1, 0).re, tilt * e0, 1e-10, "retained H");
+        // The retained blocks of the other slots passed the check.
+        for slot in [0, 2] {
+            for (row, col, want) in [(0, 0, 1.0), (0, 1, 0.0), (1, 0, 0.0), (1, 1, 1.0)] {
+                assert_eq!(s.get(slot, row, col), c_new(want, 0.0));
+            }
+        }
+        // Only the spoiled slot leaves the batch, and only for that solve.
+        let solves = metric.inner.take_solves();
+        assert_eq!(
+            solves[..5],
+            [
+                ProjectedSolve::Standard(vec![0, 1, 2]),
+                ProjectedSolve::Standard(vec![0, 1, 2]),
+                ProjectedSolve::Standard(vec![0, 2]),
+                ProjectedSolve::Generalized(1),
+                ProjectedSolve::Standard(vec![0, 1, 2]),
+            ]
+        );
+    }
+}
+
+#[test]
+fn directions_dropped_in_the_projected_solve_are_counted() {
+    for has_overlap in [false, true] {
+        // Two slots restart twice with two equal Ritz vectors. Each time the
+        // next projected solve drops one direction per slot.
+        let (dropped, metric) =
+            solve_with_spoiled_restarts(has_overlap, Spoil::Duplicate, &[0, 2], &[1, 3]);
+        let records = metric.records.borrow();
+        for call in [2, 4] {
+            assert_eq!(records[call].e.dropped, vec![1, 0, 1], "call {call}");
+        }
+        let in_solves: usize = records.iter().flat_map(|r| &r.e.dropped).sum();
+        assert_eq!(in_solves, 4);
+        assert_eq!(dropped, 4);
+        // Without the spoiled restarts nothing is dropped.
+        let (dropped, _) = solve_with_spoiled_restarts(has_overlap, Spoil::Duplicate, &[], &[]);
+        assert_eq!(dropped, 0);
     }
 }

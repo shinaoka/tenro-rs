@@ -13,7 +13,7 @@ use tenferro_cpu::CpuEngine;
 use tenferro_tensor::Complex;
 
 use crate::eigen::error::{EigenError, Result};
-use crate::eigen::linalg::SubspaceLinalg;
+use crate::eigen::linalg::{SubspaceLinalg, is_identity_like};
 use crate::eigen::scalar::{RealScalar, c_add, c_mul, c_zero};
 use crate::eigen::traits::{BlockMetric, BlockOperator};
 use crate::eigen::types::{GSphere, KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
@@ -321,6 +321,16 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
     }
 }
 
+/// One call of a projected eigensolver, recorded for the dispatch tests.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ProjectedSolve {
+    /// Standard problems of these slots in one batch.
+    Standard(Vec<usize>),
+    /// The generalized problem of one slot.
+    Generalized(usize),
+}
+
 struct DenseMetricScratch<T: RealScalar> {
     out_buf: Vec<Complex<T>>,
     a_buf: Vec<Complex<T>>,
@@ -336,7 +346,10 @@ struct DenseMetricScratch<T: RealScalar> {
     eig_vecs: Vec<Complex<T>>,
     group: Vec<usize>,
     marked: Vec<bool>,
+    standard: Vec<bool>,
     linalg: Option<SubspaceLinalg<T>>,
+    #[cfg(test)]
+    solves: Vec<ProjectedSolve>,
 }
 
 impl<T: RealScalar> DenseMetricScratch<T> {
@@ -356,7 +369,10 @@ impl<T: RealScalar> DenseMetricScratch<T> {
             eig_vecs: Vec::new(),
             group: Vec::new(),
             marked: Vec::new(),
+            standard: Vec::new(),
             linalg: None,
+            #[cfg(test)]
+            solves: Vec::new(),
         }
     }
 }
@@ -386,6 +402,12 @@ impl<T: RealScalar> DenseMetric<T> {
             engine,
             scratch: RefCell::new(DenseMetricScratch::new()),
         }
+    }
+
+    /// Take the eigensolver calls recorded since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_solves(&self) -> Vec<ProjectedSolve> {
+        std::mem::take(&mut self.scratch.borrow_mut().solves)
     }
 }
 
@@ -486,6 +508,23 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
         scratch.marked.resize(n_slots, false);
         scratch.marked.fill(false);
         scratch.group.clear();
+        // One slot with a non-identity overlap must not take the others out of
+        // the batches, so the path is chosen per slot.
+        scratch.standard.resize(n_slots, true);
+        scratch.standard.fill(true);
+        if let Some(s_block) = s {
+            for slot in 0..n_slots {
+                let p = h.n_rows[slot];
+                if s_block.n_rows[slot] != p || s_block.n_cols[slot] != p {
+                    return Err(EigenError::DimensionMismatch {
+                        context: "DenseMetric::solve overlap shape",
+                        expected: p,
+                        actual: s_block.n_rows[slot],
+                    });
+                }
+                scratch.standard[slot] = is_identity_like(s_block, slot, p);
+            }
+        }
         for slot in 0..n_slots {
             if scratch.marked[slot] {
                 continue;
@@ -515,15 +554,12 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
                     actual: q,
                 });
             }
-            if let Some(s_block) = s {
-                if s_block.n_rows[slot] != p || s_block.n_cols[slot] != p {
-                    return Err(EigenError::DimensionMismatch {
-                        context: "DenseMetric::solve overlap shape",
-                        expected: p,
-                        actual: s_block.n_rows[slot],
-                    });
-                }
+            if let Some(s_block) = s
+                && !scratch.standard[slot]
+            {
                 // Generalized path, one slot at a time.
+                #[cfg(test)]
+                scratch.solves.push(ProjectedSolve::Generalized(slot));
                 solve_generalized_slot(&mut engine, &mut scratch, h, s_block, slot, p, q, z, e)?;
                 scratch.marked[slot] = true;
                 continue;
@@ -533,13 +569,15 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
             scratch.group.push(slot);
             scratch.marked[slot] = true;
             for other in (slot + 1)..n_slots {
-                if !scratch.marked[other] && h.n_rows[other] == p {
+                if !scratch.marked[other] && scratch.standard[other] && h.n_rows[other] == p {
                     scratch.group.push(other);
                     scratch.marked[other] = true;
                 }
             }
             let batch = scratch.group.len();
             let group = std::mem::take(&mut scratch.group);
+            #[cfg(test)]
+            scratch.solves.push(ProjectedSolve::Standard(group.clone()));
             let pp = p * p;
             ensure_complex(&mut scratch.batch_in, pp * batch);
             ensure_complex(&mut scratch.batch_vecs, pp * batch);

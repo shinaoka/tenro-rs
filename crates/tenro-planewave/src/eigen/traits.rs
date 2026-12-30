@@ -14,8 +14,11 @@ pub trait BlockMetric<T: RealScalar> {
     fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()>;
 
     /// Solve the projected problem in the layout of `h`; `z` stays in that
-    /// layout. `s` is `None` when the basis is orthonormal to the required
-    /// tolerance.
+    /// layout. `s` is `None` when the basis of every slot is orthonormal to the
+    /// required tolerance. Otherwise the slots whose own overlap is the identity
+    /// to that tolerance are still solved as standard problems, in batches of
+    /// equal dimension. `e.dropped` receives the near-zero directions dropped in
+    /// each slot.
     fn solve(
         &self,
         h: &SubspaceBlock<T>,

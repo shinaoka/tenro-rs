@@ -3,7 +3,7 @@
 
 use crate::eigen::dense::SharedEngine;
 use crate::eigen::error::{EigenError, Result};
-use crate::eigen::linalg::SubspaceLinalg;
+use crate::eigen::linalg::{SubspaceLinalg, is_identity_like};
 use crate::eigen::scalar::{RealScalar, c_conj, c_div_real, c_new, c_scale, c_sub, c_zero};
 use crate::eigen::traits::{BlockMetric, BlockOperator};
 use crate::eigen::types::{GSphere, KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
@@ -82,7 +82,9 @@ pub struct DavidsonResult<T: RealScalar> {
     pub slots: Vec<SlotResult>,
     /// Number of Davidson iterations performed.
     pub iterations: usize,
-    /// Total number of near-zero directions dropped during orthonormalization.
+    /// Total number of near-zero directions dropped by the orthonormalizations
+    /// and by the generalized projected solves. A dependent direction that stays
+    /// in the basis is counted in each projected solve that drops it.
     pub dropped_directions: usize,
     /// Whether every slot converged.
     pub all_converged: bool,
@@ -156,6 +158,7 @@ pub struct DavidsonSolver<T: RealScalar> {
     linalg: SubspaceLinalg<T>,
     slot_states: Vec<SlotState>,
     remove_list: Vec<usize>,
+    restart_list: Vec<usize>,
     unconverged_positions: Vec<usize>,
     result: DavidsonResult<T>,
     dropped_total: usize,
@@ -207,6 +210,20 @@ fn copy_columns<T: RealScalar>(
         let s = src.column(src_slot, src_band + col);
         let d = dst.column_mut(dst_slot, dst_band + col);
         d[..rows].copy_from_slice(&s[..rows]);
+    }
+}
+
+/// Copy the leading `q x q` block of one slot.
+fn copy_projected<T: RealScalar>(
+    dst: &mut SubspaceBlock<T>,
+    src: &SubspaceBlock<T>,
+    slot: usize,
+    q: usize,
+) {
+    for col in 0..q {
+        for row in 0..q {
+            dst.set(slot, row, col, src.get(slot, row, col));
+        }
     }
 }
 
@@ -480,6 +497,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
         let mut active_orig = Vec::with_capacity(orig_n_slots);
         active_orig.extend(0..orig_n_slots);
         let remove_list = Vec::with_capacity(orig_n_slots);
+        let restart_list = Vec::with_capacity(orig_n_slots);
         let unconverged_positions = Vec::with_capacity(n_total);
 
         Ok(Self {
@@ -523,6 +541,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
             linalg: SubspaceLinalg::new(max_cap),
             slot_states,
             remove_list,
+            restart_list,
             unconverged_positions,
             result,
             dropped_total: 0,
@@ -983,7 +1002,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
             let mut generalized = false;
             for slot in 0..n_active {
                 let p = self.v.n_band[slot];
-                if !self.linalg.is_identity_like(&self.s_proj, slot, p) {
+                if !is_identity_like(&self.s_proj, slot, p) {
                     generalized = true;
                 }
             }
@@ -1004,6 +1023,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
             } else {
                 metric.solve(&self.h_proj, None, &mut self.z_block, &mut self.ritz_values)?;
             }
+            self.dropped_total += self.ritz_values.dropped[..n_active].iter().sum::<usize>();
             // Sort Ritz pairs ascending by value and keep Z in the same order.
             for slot in 0..n_active {
                 let q = self.z_block.n_cols[slot];
@@ -1214,63 +1234,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
                 break;
             }
 
-            // Per-slot restart when the subspace is full.
-            let n_active = self.active_orig.len();
-            for slot in 0..n_active {
-                let orig = self.active_orig[slot];
-                let state = &self.slot_states[orig];
-                let q = self.n_total;
-                let mut unconverged = 0usize;
-                for band in 0..q {
-                    if !state.converged[band] {
-                        unconverged += 1;
-                    }
-                }
-                let m = self.v.n_band[slot];
-                let max_sub = self.max_subspace_by_orig[orig];
-                let dim = self.original_dims[orig];
-                if m + unconverged > max_sub || m + unconverged > dim {
-                    // Restart with current Psi: replace the basis of this slot by Phi.
-                    let rows = self.v.rows_alloc();
-                    let len = rows * self.n_total;
-                    let phi_base = self.phi.slot_base(slot);
-                    let v_base = self.v.slot_base(slot);
-                    let src_phi = &self.phi.data[phi_base..phi_base + len];
-                    let dst_v = &mut self.v.data[v_base..v_base + len];
-                    dst_v.copy_from_slice(src_phi);
-                    let src_h = &self.hphi.data[phi_base..phi_base + len];
-                    let hv_base = self.hv.slot_base(slot);
-                    let dst_h = &mut self.hv.data[hv_base..hv_base + len];
-                    dst_h.copy_from_slice(src_h);
-                    if let (Some(sv), Some(sphi)) = (self.sv.as_mut(), self.sphi.as_ref()) {
-                        let sv_base = sv.slot_base(slot);
-                        let src_s = &sphi.data[phi_base..phi_base + len];
-                        let dst_s = &mut sv.data[sv_base..sv_base + len];
-                        dst_s.copy_from_slice(src_s);
-                    }
-                    self.v.n_band[slot] = self.n_total;
-                    self.hv.n_band[slot] = self.n_total;
-                    if let Some(sv) = self.sv.as_mut() {
-                        sv.n_band[slot] = self.n_total;
-                    }
-                    zero_subspace_slot(&mut self.h_proj, slot);
-                    zero_subspace_slot(&mut self.s_proj, slot);
-                    self.h_proj.n_rows[slot] = self.n_total;
-                    self.h_proj.n_cols[slot] = self.n_total;
-                    self.s_proj.n_rows[slot] = self.n_total;
-                    self.s_proj.n_cols[slot] = self.n_total;
-                    for band in 0..self.n_total {
-                        self.h_proj.set(
-                            slot,
-                            band,
-                            band,
-                            c_new(T::from_f64(state.values[band]), T::zero()),
-                        );
-                        self.s_proj
-                            .set(slot, band, band, c_new(T::one(), T::zero()));
-                    }
-                }
-            }
+            self.restart_full_slots(metric)?;
 
             // Build the expansion block from preconditioned residuals.
             let mut total_new = 0usize;
@@ -1567,6 +1531,85 @@ impl<T: RealScalar> DavidsonSolver<T> {
         self.result.iterations = self.iterations;
         self.result.dropped_directions = self.dropped_total;
         self.result.all_converged = self.result.slots.iter().all(|slot| slot.converged);
+        Ok(())
+    }
+
+    /// Restart with the current Ritz vectors in every slot whose subspace has no
+    /// room for its corrections. `H` and `S` are not applied again.
+    fn restart_full_slots<M: BlockMetric<T>>(&mut self, metric: &M) -> Result<()> {
+        let n_active = self.active_orig.len();
+        self.restart_list.clear();
+        for slot in 0..n_active {
+            let orig = self.active_orig[slot];
+            let converged = &self.slot_states[orig].converged;
+            let unconverged = converged.iter().filter(|&&done| !done).count();
+            // The maximum subspace never exceeds the dimension.
+            if self.v.n_band[slot] + unconverged > self.max_subspace_by_orig[orig] {
+                self.restart_list.push(slot);
+            }
+        }
+        if self.restart_list.is_empty() {
+            return Ok(());
+        }
+        // The products below are needed only for the slots that restart; a slot
+        // without active columns is skipped by the metric.
+        for slot in 0..n_active {
+            if !self.restart_list.contains(&slot) {
+                self.phi.n_band[slot] = 0;
+            }
+        }
+        // The Ritz vectors are orthonormal only as far as the projected solve
+        // made them so. Measure their overlap from the stored Phi and S Phi, and
+        // replace it by the identity only within the tolerance.
+        let s_ref = self.sphi.as_ref().unwrap_or(&self.phi);
+        metric.gram(&self.phi, s_ref, &mut self.gram_tmp)?;
+        let mut any_generalized = false;
+        for &slot in &self.restart_list {
+            let q = self.phi.n_band[slot];
+            let state = &self.slot_states[self.active_orig[slot]];
+            let identity = is_identity_like(&self.gram_tmp, slot, q);
+            any_generalized |= !identity;
+            for block in [&mut self.h_proj, &mut self.s_proj] {
+                zero_subspace_slot(block, slot);
+                block.n_rows[slot] = q;
+                block.n_cols[slot] = q;
+            }
+            if identity {
+                for band in 0..q {
+                    let value = c_new(T::from_f64(state.values[band]), T::zero());
+                    self.h_proj.set(slot, band, band, value);
+                    let one = c_new(T::one(), T::zero());
+                    self.s_proj.set(slot, band, band, one);
+                }
+            } else {
+                copy_projected(&mut self.s_proj, &self.gram_tmp, slot, q);
+            }
+        }
+        if any_generalized {
+            // Without orthonormality the projected H is not diagonal either.
+            metric.gram(&self.phi, &self.hphi, &mut self.gram_tmp)?;
+            for &slot in &self.restart_list {
+                let q = self.phi.n_band[slot];
+                if !is_identity_like(&self.s_proj, slot, q) {
+                    copy_projected(&mut self.h_proj, &self.gram_tmp, slot, q);
+                }
+            }
+        }
+        for slot in 0..n_active {
+            self.phi.n_band[slot] = self.z_block.n_cols[slot];
+        }
+        // Replace the basis by Phi, H Phi and S Phi.
+        for &slot in &self.restart_list {
+            let q = self.phi.n_band[slot];
+            copy_columns(&mut self.v, slot, 0, &self.phi, slot, 0, q);
+            copy_columns(&mut self.hv, slot, 0, &self.hphi, slot, 0, q);
+            self.v.n_band[slot] = q;
+            self.hv.n_band[slot] = q;
+            if let (Some(sv), Some(sphi)) = (self.sv.as_mut(), self.sphi.as_ref()) {
+                copy_columns(sv, slot, 0, sphi, slot, 0, q);
+                sv.n_band[slot] = q;
+            }
+        }
         Ok(())
     }
 

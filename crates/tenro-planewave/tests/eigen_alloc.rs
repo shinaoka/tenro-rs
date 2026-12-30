@@ -106,10 +106,12 @@ fn davidson_has_no_allocation_after_warmup() {
     let without_overlap = run_case(false, None, 4);
     let with_overlap = run_case(true, None, 4);
     let with_restart = run_case(false, Some(4), 6);
+    let with_both = run_case(true, Some(4), 6);
     println!(
-        "steady-state allocations: S=1 {without_overlap}, S!=1 {with_overlap}, restart {with_restart}"
+        "steady-state allocations: S=1 {without_overlap}, S!=1 {with_overlap}, restart {with_restart}, both {with_both}"
     );
     assert_eq!(without_overlap, 0, "S=1 solver allocated after warm-up");
     assert_eq!(with_overlap, 0, "S!=1 solver allocated after warm-up");
     assert_eq!(with_restart, 0, "restart solver allocated after warm-up");
+    assert_eq!(with_both, 0, "S!=1 restart solver allocated after warm-up");
 }

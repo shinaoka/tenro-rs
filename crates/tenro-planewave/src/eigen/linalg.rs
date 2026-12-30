@@ -56,6 +56,31 @@ fn dot_into<T: RealScalar>(
     })
 }
 
+/// Whether the active `p x p` block of `s` is the identity to the
+/// orthonormalization tolerance. The solver and the metric share this check.
+pub(crate) fn is_identity_like<T: RealScalar>(s: &SubspaceBlock<T>, slot: usize, p: usize) -> bool {
+    if p == 0 {
+        return true;
+    }
+    let tol = tol_rel::<T>(1e-9);
+    for col in 0..p {
+        for row in 0..p {
+            let value = s.get(slot, row, col);
+            let want = if row == col {
+                Complex::new(T::one(), T::zero())
+            } else {
+                c_zero()
+            };
+            let diff = c_sub(value, want);
+            let mag = diff.re.abs() + diff.im.abs();
+            if mag > tol || !mag.is_finite() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Reusable buffers for the subspace factorizations. The engine is an argument
 /// of the operations: this type never creates one.
 pub(crate) struct SubspaceLinalg<T: RealScalar> {
@@ -94,31 +119,6 @@ impl<T: RealScalar> SubspaceLinalg<T> {
     /// Maximum matrix size of this scratch.
     pub fn max_m(&self) -> usize {
         self.max_m
-    }
-
-    /// Whether the active `p x p` block of `s` is the identity to the
-    /// orthonormalization tolerance.
-    pub fn is_identity_like(&self, s: &SubspaceBlock<T>, slot: usize, p: usize) -> bool {
-        if p == 0 {
-            return true;
-        }
-        let tol = tol_rel::<T>(1e-9);
-        for col in 0..p {
-            for row in 0..p {
-                let value = s.get(slot, row, col);
-                let want = if row == col {
-                    Complex::new(T::one(), T::zero())
-                } else {
-                    c_zero()
-                };
-                let diff = c_sub(value, want);
-                let mag = diff.re.abs() + diff.im.abs();
-                if mag > tol || !mag.is_finite() {
-                    return false;
-                }
-            }
-        }
-        true
     }
 
     /// Orthonormalize the compact `p x p` Hermitian overlap matrix `s` into
