@@ -17,6 +17,7 @@ tenro-atomdata = { path = "../tenro-atomdata" }
 tenro-crystal = { path = "../tenro-crystal" }
 tenferro-cpu = { workspace = true, features = ["dtype-c64", "dtype-f64", "dtype-c32", "dtype-f32"] }
 tenferro-fft = { workspace = true, features = ["dtype-c64", "dtype-f64", "dtype-c32", "dtype-f32"] }
+tenferro-linalg = { workspace = true, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32"] }
 tenferro-tensor = { workspace = true }
 threadteam = { workspace = true }
 

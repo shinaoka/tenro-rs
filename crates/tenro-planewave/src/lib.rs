@@ -5,8 +5,10 @@
 //! - [`sphere`]: G and k+G spheres, FFT boxes, ownership maps, wavefunction blocks.
 //! - [`fft`]: one-rank wavefunction and dense-grid FFTs.
 //! - [`fields`]: dense-grid and G-space fields, map between the coarse and dense boxes.
+//! - [`eigen`]: block Davidson eigensolver and dense test operators.
 
 pub mod comm;
+pub mod eigen;
 pub mod error;
 pub mod fft;
 pub mod fields;

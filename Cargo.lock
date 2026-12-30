@@ -1606,6 +1606,7 @@ version = "0.1.0"
 dependencies = [
  "tenferro-cpu",
  "tenferro-fft",
+ "tenferro-linalg",
  "tenferro-tensor",
  "tenro-atomdata",
  "tenro-crystal",
