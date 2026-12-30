@@ -433,8 +433,7 @@ impl Potential {
         let mut local = 0.0;
         let mut xc_integral = 0.0;
         let mut effective_integral = 0.0;
-        for index in 0..rho.len() {
-            let n = rho[index];
+        for (index, &n) in rho.iter().enumerate() {
             hartree_integral += n * fields.v_hartree.data_slice()[index];
             local += n * fields.v_local.data_slice()[index];
             xc_integral += n * fields.v_xc.data_slice()[index];
