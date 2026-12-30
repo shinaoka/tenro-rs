@@ -3,6 +3,7 @@
 use std::fmt;
 
 use tenro_atomdata::{BesselError, HarmonicError, SplineError};
+use xcx::XcError;
 
 use crate::sphere::{GSphere, KsId};
 
@@ -197,6 +198,8 @@ pub enum PlanewaveError {
     },
     /// A thread-team dispatch failed.
     ThreadPool(threadteam::Error),
+    /// An underlying xcx functional evaluation error.
+    Xc(XcError),
     /// An underlying tenferro error.
     Tensor(tenferro_tensor::Error),
 }
@@ -330,6 +333,7 @@ impl fmt::Display for PlanewaveError {
             ),
             Self::Comm { what } => write!(f, "communicator error: {what}"),
             Self::ThreadPool(error) => write!(f, "thread team error: {error}"),
+            Self::Xc(error) => write!(f, "exchange-correlation functional error: {error}"),
             Self::Tensor(error) => write!(f, "tensor error: {error}"),
         }
     }
@@ -342,6 +346,7 @@ impl std::error::Error for PlanewaveError {
             Self::Spline(error) => Some(error),
             Self::Harmonic(error) => Some(error),
             Self::ThreadPool(error) => Some(error),
+            Self::Xc(error) => Some(error),
             Self::Tensor(error) => Some(error),
             _ => None,
         }
@@ -367,6 +372,12 @@ impl From<SplineError> for PlanewaveError {
 impl From<HarmonicError> for PlanewaveError {
     fn from(error: HarmonicError) -> Self {
         Self::Harmonic(error)
+    }
+}
+
+impl From<XcError> for PlanewaveError {
+    fn from(error: XcError) -> Self {
+        Self::Xc(error)
     }
 }
 

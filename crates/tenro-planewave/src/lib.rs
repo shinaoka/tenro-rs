@@ -16,6 +16,7 @@ pub mod eigen;
 pub mod error;
 pub mod fft;
 pub mod fields;
+pub mod potential;
 mod scalar;
 pub mod sphere;
 
@@ -28,6 +29,7 @@ pub use density::Density;
 pub use error::PlanewaveError;
 pub use fft::{DenseFft, DenseLayout, WavefunctionFft};
 pub use fields::{BoxMap, GField, RealField, g_to_real, real_to_g};
+pub use potential::{Potential, PotentialEnergies, PotentialFields, XcFunctional, vloc_sum};
 pub use scalar::WaveScalar;
 pub use sphere::{
     BandEntry, BandMap, FftBox, GMap, GSphere, KsId, Sphere, SphereBoxMap, WaveBlock,

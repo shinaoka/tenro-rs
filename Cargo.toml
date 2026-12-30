@@ -27,6 +27,7 @@ tenferro-fft = "0.19.0"
 tsci-specials = { git = "https://github.com/tensor4all/tenferro-sci-rs", rev = "94f7792ee71bd8315b56fb2b3d619568f45a7374" }
 moyo = "0.23.0"
 threadteam = "0.7.5"
+xcx = "0.3.1"
 
 [workspace.lints.rust]
 # A crate that needs unsafe relaxes this in its own manifest with a comment giving the reason.
