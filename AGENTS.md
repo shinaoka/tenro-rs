@@ -8,7 +8,7 @@
 | SIRIUS, SpFFT, SPLA, COSTA (BSD-3-Clause) | may be read and ported; keep the notice, name file and commit. **Not ported:** parts whose comments name QE or another GPL code as their source ([list](docs/architecture.md#porting-from-sirius)) |
 | DFTK.jl, Wannier.jl (MIT) | may be read and ported; keep the notice |
 | NWChem (ECL-2.0) | may be read; do not port without a licence decision |
-| Quantum ESPRESSO, ABINIT, GPAW, libPAW, atompaw (GPL) | do **not** read, search or quote the source; manuals, papers and black-box runs only |
+| Quantum ESPRESSO, ABINIT, Qbox, GPAW, libPAW, atompaw (GPL) | do **not** read, search or quote the source; manuals, papers and black-box runs only |
 | Wannier90 (LGPL-2.1) | the same as GPL codes; its documented file formats may be implemented |
 | VASP, WIEN2k | published results only |
 
