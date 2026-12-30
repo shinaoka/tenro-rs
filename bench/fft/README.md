@@ -64,7 +64,8 @@ iterations (r1t16) and 2 + 100 (t1).
 | diag-b48-t1-long | 9565 | 56.541 | 55.668..57.276 | 47.736 | 4.193 | 0.001 | 2000.0 |
 
 The 192³ cells are pending a repeat with more iterations and will be added
-separately.
+separately. Their layout is decided by the wider-packing test in
+https://github.com/tensor4all/tenferro-sci-rs/issues/394.
 
 For the variant (b) rows, `fft ms` + `transpose ms` falls short of the total
 because of the internal transpose (`fft_tr_med_ms`): at b48-ob-r1t16 they sum
@@ -91,9 +92,13 @@ b48 r1t16 11.668 vs 11.703 ms (+0.3 %) and b48 t1 57.078 vs 56.541 ms
   clear (34.107 vs 57.078 ms). At r1t16 it is a small lead: 11.376 vs
   11.668 ms (2.5 %), smaller than the 9 % run-to-run agreement quoted above;
   variant (c) also led at `735e75d2` (11.326 vs 11.771 ms).
-- Many ranks (96³): at 16 threads, 4 bound ranks × 4 threads beats 1 rank ×
-  16 threads for both variants: for c96, r4t4-bound is 31.437 ms vs 82.029 ms
-  at r1t16; for b96, r4t4-bound is 86.145 ms vs 107.730 ms at r1t16. The
-  recommended setup for 96³ on this node is variant (c) with 4 bound ranks ×
-  4 threads (31.437 ms). Variant (c) beats variant (b) in every listed cell,
-  including r1t4 (122.959 vs 230.051 ms).
+- Many ranks (96³): on this node, variant (c) is faster in every listed
+  cell. At 16 threads, 4 bound ranks × 4 threads beats 1 rank × 16 threads
+  for both variants: c96-if-r4t4-bound 31.437 ms vs c96-if-r1t16 82.029 ms;
+  b96-ob-r4t4-bound 86.145 ms vs b96-ob-r1t16 107.730 ms. Variant (c) also
+  beats variant (b) in every listed cell, including r1t4 (122.959 vs
+  230.051 ms).
+- Large cells (192³ and beyond): the choice of variant is open until the
+  wider-packing test in
+  https://github.com/tensor4all/tenferro-sci-rs/issues/394 has its result; no
+  recommendation is made for large cells.
