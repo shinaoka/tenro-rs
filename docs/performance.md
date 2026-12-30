@@ -26,21 +26,21 @@ Named by the maintainer (decision 19). The main target is 100 to 1,000 atoms; th
 | Priority | high | highest | highest | highest | medium |
 | Use | bulk | materials search | defects, surfaces | interfaces, batteries | large-scale research |
 
-The bands are estimates for 8 valence electrons per atom, no spin polarization and 25 % empty bands. The CPU nodes are the first goal; the row of GPUs follows in the order of decision 5.
+The bands are estimates for 8 valence electrons per atom, no spin polarization and 25 % empty bands. 25 % is relative to the occupied bands. The CPU nodes are the first goal. The row of GPUs follows in the order of decision 5: one device for L is a comparison, several devices are the target for L and XL, and the range for XXL is exploratory.
 
-First estimates (`scripts/size-model.py`): 135 bohr³ per atom, cutoff 50 Ry, 13 projectors per atom, complex f64, subspace of 2 $N_b$ with ψ, Hψ and Sψ, one k point, real Γ for XL and XXL. They leave out the work space and the dense fields. Step 0.14 replaces them.
+First estimates (`scripts/size-model.py`): 135 bohr³ per atom, cutoff 50 Ry, 13 projectors per atom, complex f64, subspace of 2 $N_b$ with ψ, Hψ and Sψ, for **one** k point held in memory. XL and XXL are taken as real Γ; a shifted k point or spinors double the basis, the projectors and the matrix. Work space, padding and dense fields are left out. Step 0.14 replaces the numbers.
 
-| | plane waves | FFT box | basis block in the solver | projectors | one subspace matrix |
+| | plane waves, full sphere | edge of a cubic box | basis block in the solver | stored projectors, one copy | one subspace matrix |
 |---|---|---|---|---|---|
-| S | 2.6e+04 | 73³ | 0.396 GB | 0.172 GB | 0.0016 GB |
-| M | 1.0e+05 | 116³ | 6.34 GB | 2.75 GB | 0.026 GB |
-| L | 4.1e+05 | 185³ | 101 GB | 43.9 GB | 0.42 GB |
-| XL | 8.3e+05 | 233³ | 203 GB | 87.9 GB | 0.84 GB |
-| XXL | 3.3e+06 | 369³ | 3.25e+03 GB | 1.41e+03 GB | 13 GB |
+| S | 2.6e+04 | 73 | 0.396 GB | 0.172 GB | 0.0016 GB |
+| M | 1.0e+05 | 116 | 6.34 GB | 2.75 GB | 0.026 GB |
+| L | 4.1e+05 | 185 | 101 GB | 43.9 GB | 0.42 GB |
+| XL | 8.3e+05 | 233 | 203 GB | 87.9 GB | 0.84 GB |
+| XXL | 3.3e+06 | 369 | 3.25e+03 GB | 1.41e+03 GB | 13 GB |
 
-- **XXL: a column inside one node cannot hold stored projectors** (1.4 TB for the column, hence for the node, whatever the number of nodes). There, the projectors are generated in chunks, or a column spans several nodes and the FFT layout inside it keeps the FFTs local where possible. Both are compared in step 0.14. For XL the 88 GB per column are near the limit of a node.
-- **XXL: subspace matrices are never replicated** (13 GB each). XL can still replicate them only with few ranks per node.
-- **S and M** fit in one node or one GPU; there the k points, threads and batches decide, not the process grid.
+- **Condition for stored projectors.** Every column of the process grid holds one copy. If a column lies inside one node, that node needs the whole copy for each of its columns, plus everything else that is live; more nodes do not help. Where the usable memory of a node is smaller, the projectors are generated in chunks or the column spans several nodes. For XXL (1.4 TB) this is expected on ordinary nodes; for XL (88 GB) it depends on the node.
+- A column over several nodes puts the redistribution before the FFTs, or the exchange inside them, and the projector sums on the network, even if the FFTs themselves are local.
+- Whether S and M fit on one GPU and up to which size subspace matrices may be replicated is decided with the peak memory of 0.14. For XXL they are kept in tiles.
 
 ## Where the time goes
 
@@ -120,9 +120,9 @@ A k group has $P = P_G P_b$ ranks. The ranks with the same bands form a **column
 |---|---|---|
 | Local part, density: FFT | none for $P_G = 1$. Otherwise one of two temporary layouts: bands of a batch dealt out as whole bands inside the column ($0.065\,(1-1/P_G)$ of the FFT box per band and direction), or sphere columns with one exchange inside the FFT ($0.20\,(1-1/P_G)$) | column |
 | Projections $P=\beta^\dagger\psi$ | sum of $N_p \times$ local bands $\times$ components | column |
-| Density, smooth part | sum of the partial densities | row, then k groups |
-| Gram matrices $A^\dagger B$ | panels of local bands (up to $N_G N_b/P_G$ coefficients received per rank), then sum into the tiles | row, then column |
-| Rotations $\psi Z$, also of Hψ and Sψ | panels of bands or partial sums (same order), and panels of $Z$ | row; from the solver grid |
+| Density, smooth part | partial densities brought to matching planes inside the column, then summed; or sent directly to the owners of the dense grid. The potential takes the reverse way | column, row, k groups |
+| Gram matrices $A^\dagger B$ | panels of the bands of B: a rank receives $G_{\mathrm{local}} \times$ components $\times (B_{\mathrm{global}}-B_{\mathrm{local}})$ coefficients, with the actual widths of A and B (active, locked, trial vectors); then one sum over G per tile and its way to the tile owner | row, then column, then solver grid |
+| Rotations $\psi Z$, also of Hψ and Sψ | panels of the input bands or partial sums of the output bands, for each of the three sets, and the matching panels of $Z$ | row; from the solver grid |
 | Norms, residuals | one number per local band | column |
 
 The two fractions are averages for balanced parts, full complex states and a sphere radius of 1/4 of the box edge. The volume of the critical rank is counted from the ownership maps, and traffic inside a node separately from that on the network.
@@ -131,10 +131,10 @@ The two fractions are averages for balanced parts, full complex states and a sph
 
 - Where the memory allows it, a column inside one node keeps FFTs and projector sums off the network. In exchange, Gram matrices and rotations move panels of bands between nodes. For a division over G only it is the other way round. The best shape depends on the size; it is a run parameter with a default from the model of step 0.14.
 - **Projectors are copied along a row:** a rank stores $N_G N_p/P_G$ coefficients, whatever $P_b$ is. This can be the largest part of the memory for small $P_G$. They are held in chunks of atoms and regenerated where memory requires it.
-- **Locked bands** leave columns with unequal work if bands are divided in contiguous parts. Bands are therefore divided block-cyclically; when a block is compacted, its bands are divided again and the cost of that is counted.
+- **Locked bands** leave columns with unequal work if bands are divided in contiguous parts. Bands are therefore divided block-cyclically. Locking and compaction are collective: every band keeps a global identity, all ranks of a k group use the same list of active and locked bands, and ψ, Hψ, Sψ and the band data move together when the bands are divided again. That cost is counted. Locked bands stay available for overlaps, rotations and the density. Block-cyclic division does not guarantee work for every column; the actual ownership is checked.
 - **Balance over G** is by weight, with whole FFT columns kept together where the FFT layout needs them. The largest and smallest load per rank and node are reported, also for skewed cells and the half sphere at Γ.
 
-**Limits.** Useful work on every rank needs $P_b \le$ bands active in the phase (band pairs at Γ: half of them, rounded up; the two bands of a pair stay on one rank), and for FFTs shared by a column $P_G \le$ usable columns and planes. The active bands are fewer in late Davidson steps than for the density. Empty ranks must still give correct results. The two components of a spinor stay together and do not double the number of bands. The largest useful $P$ is set by these limits, the memory and the measured communication together.
+**Limits.** Useful work on every rank needs $P_b \le$ bands active in the phase (band pairs at Γ: half of them, rounded up; the two bands of a pair belong to the same column, and to the same rank when they are transformed as whole bands; if locking breaks a pair, the pairs are formed again in a fixed order, or the single band is transformed alone), and for FFTs shared by a column $P_G \le$ usable columns and planes. The active bands are fewer in late Davidson steps than for the density. Empty ranks must still give correct results. The two components of a spinor stay together and do not double the number of bands. The largest useful $P$ is set by these limits, the memory and the measured communication together.
 
 **Eigenproblem.** The size that counts is the largest Davidson dimension $n$ (retained and expansion vectors), not the number of bands. One complex f64 matrix with $n=10^4$ takes 1.6 GB; H, S, the Ritz vectors and the workspace are separate. Large matrices are reduced panel by panel, in a fixed order, to the tiles of the solver ranks, without a full copy on any rank; the Ritz vectors return in panels. The solver grid may be smaller than the k group.
 
@@ -166,7 +166,8 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 | Data | Owner | Read-only copies |
 |---|---|---|
 | Coefficients $c_{G n}$ of a block | in the group, one rank per G vector and band (process grid). For $P_G > 1$ a batch is moved to a temporary FFT layout inside the column and back | — |
-| Ritz values, band norms | result of a sum over the column; Ritz values from the solver grid | identical on all ranks of the group |
+| Band norms, residual norms | result of a sum over the column, stored by band identity | the ranks of the column; gathered over the row where the group decides (convergence, locking) |
+| Ritz values | the solver grid | all ranks of the group |
 | Subspace matrices | small: result of a sum over the group. Large: one rank per tile, reduced directly to it; solved by dlinalg-rs on the solver grid, and the rotation goes back to the process grid panel by panel | small: all ranks of the group. Large: none |
 | Projector amplitudes $P=\beta^\dagger\psi$ of a band | result of a sum over the column that owns the band | identical on all ranks of the column |
 | Occupations, chemical potential | one global calculation from all eigenvalues | all ranks |
@@ -203,7 +204,7 @@ stored. This is a different rule from that of the Γ mode of wavefunctions. Test
 | | products of complete P only | one rank per (k, spin, band, atom), as for $\rho^a_{ij}$ |
 | | on-site terms | the owner of the atom |
 | | total | one global sum over these contributions; then forces and stress are symmetrized with the group of the k reduction |
-| Wannier overlaps | $M(\mathbf k,\mathbf b)$ | the group of k owns the link. It receives the coefficients of k + b, matched by the identity of G **including the shift** by a reciprocal vector, never by row number, and the amplitudes P of k + b. Smooth part: sum over the group; atom part: one rank per atom |
+| Wannier overlaps | $M(\mathbf k,\mathbf b)$ | the group of k owns the link. It receives the coefficients of k + b, matched by the identity of G **including the shift** by a reciprocal vector, never by row number, and the amplitudes P of k + b. Overlaps between bands of different columns need panels along the row, as for Gram matrices; the result is owned by the pair of band identities. Smooth part: sum over the group; atom part: one rank per atom |
 | | $A(\mathbf k)$ | SCDM points: selected once per spin in one group and sent to all; the rest is inside the group of k: smooth part summed over the group, atom part from one rank per atom |
 | | localization | M, A and eigenvalues to all ranks or to one; first version: one process |
 

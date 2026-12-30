@@ -47,7 +47,7 @@ parallel, and what must be shown before the next stage starts. If the two differ
 | 0.11 | T0.4 | `bench/hpsi`: local part, projectors, comparison with a dense matrix |
 | 0.12 | T0.4 | subspace loop with a count of allocations; the two best variants of 0.10 in H and S for the small cell, the slab and the large Γ cell; timing against SIRIUS |
 | 0.13 | T0.5 | local parameters (FFT variant inside a column, threads, batches); block and interfaces with explicit G and band ownership; final signatures and task issues of part 2a |
-| 0.14 | T0.5 | model of the process grid: a complete Davidson step with restarts and locking, the density and the eigenproblem, for several shapes including G only and bands only. For each communicator: number of messages, bytes of the critical rank, inside a node and on the network, and how often. Largest memory per rank and node: basis blocks, projectors and P, potential copies, FFT and panel buffers, fields and mixer, tiles, eigensolver workspace. Cases: the five target sizes of decision 19, first M, L and XL; for XXL the projectors in chunks or a column over several nodes. Result: default shape and the memory risks |
+| 0.14 | T0.5 | model of the process grid: a complete Davidson step with restarts and locking, the density and the eigenproblem, for several shapes including G only and bands only. For each communicator: number of messages, bytes of the critical rank, inside a node and on the network, and how often. Peak memory per rank and node from the padded parts and all k points held at the same time, compared with a stated capacity: basis blocks, projectors and P, potential copies, FFT and panel buffers, fields and mixer, tiles, eigensolver workspace. Cases: the five target sizes of decision 19, first M, L and XL; for XXL the projectors in chunks or a column over several nodes. Result: a provisional default shape and the memory risks |
 
 Order: 0.1 → 0.2 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.2 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; 0.6 and 0.10 → 0.12; 0.10 and 0.12 → 0.13; 0.10 → 0.14 → 2b.7.
 Steps 0.10 and the timing of 0.12 wait for the reference machine; everything else can be written and tested on any machine.
@@ -119,8 +119,8 @@ Part 2b widens the kernels. The lanes are independent after 2a.
 | 2b.6 | T2.4 | S-metric, soft locking, loss of rank, warm start after a level crossing |
 | 2b.7 | T2.1 | MPI: process grid G × bands with ownership maps and collectives of rows and columns, spheres, FFT and box map |
 | 2b.8 | T2.2, T2.3 | MPI: projector blocks, H and S |
-| 2b.9 | T2.4 | MPI: overlaps and rotations across band columns; Davidson with replicated subspace matrices; block-cyclic bands with locking |
-| 2b.10 | T2.5, T2.6 | MPI: density, augmentation, potentials |
+| 2b.9 | T2.4 | MPI: overlaps and rotations across band columns, tested on 2 × 2 and an uneven grid with nonzero off-diagonal tiles and a rotation that mixes columns; a pair broken by locking and a column without active bands; Davidson with replicated subspace matrices; block-cyclic bands with locking |
+| 2b.10 | T2.5, T2.6 | MPI: density with matching planes before the row sum, augmentation, potentials and their way back |
 | 2b.11 | T2.4 | distributed subspace problem on its own grid |
 | 2b.12 | T2.7 | `onsite`: Coulomb tensors, against stored values |
 | 2b.13 | T2.7 | `onsite`: LDA, then GGA on the angular grid |
@@ -144,7 +144,7 @@ density and output occupation matrices for one norm-conserving, one ultrasoft an
 | 3.3 | T3.2 | ultrasoft |
 | 3.4 | T3.3 | PAW without spin; energy zero from isolated atoms |
 | 3.5 | T3.3 | collinear spin; Fe; antiferromagnetic cell |
-| 3.6 | T3.8 | first timing of whole SCF runs side by side with SIRIUS and QE, with peak memory: on one node, and on several nodes with the MPI steps of 2b; list of what is slow |
+| 3.6 | T3.8 | first timing of whole SCF runs against separate runs of SIRIUS and QE on the same nodes, with peak memory: on one node, and on several nodes with the MPI steps of 2b; list of what is slow |
 | 3.7a, b, c | T3.4 | forces for NC; for ultrasoft; for PAW. Each with frozen, reconverged and rank tests |
 | 3.8 | T3.5 | stress formulas and numerical check in the **book** |
 | 3.9a, b, c | T3.5 | stress for NC; for ultrasoft; for PAW. The same tests |
@@ -194,6 +194,8 @@ Order: 4.1 → 4.2 → 4.3; 4.1 → 4.4; 4.1 → 4.5; 4.2 and 4.4 → 4.6 → 4.
 Order: 5.1 → 5.2 → 5.3 → 5.4 → 5.5 → 5.6; 5.5 → 5.7. The CPU stress (3.9c) → 5.6.
 
 **Gate.** Same results as the CPU; the GPU gates of `performance.md` for H, SCF time and peak memory.
+
+Stage 6 (several GPUs, sizes L and XL) follows. Its tasks are written after stage 5; the gate above is for one device. The prototype T5.0 may run earlier. Scaling of the CPU version on several nodes (2b.16) is shown before stage 5 is accepted.
 
 ## What needs the maintainer
 
