@@ -6,7 +6,7 @@
 //! layout types are carried locally with the signatures of
 //! `docs/architecture.md` until the T0.5 types land on `main`.
 //!
-//! Specification book: commit `369a3120b50ec7470970810affe4ab8739ecd029`
+//! Specification book: commit `f48f8f6a72d37e251842fdb51e85fc624b3d71b4`
 //! (`SPEC_VERSION`), chapter "Eigensolver and SCF", section "Block Davidson",
 //! and "Operations on divided wavefunctions".
 
@@ -21,7 +21,7 @@ pub mod types;
 pub use davidson::{
     BandResult, DavidsonOptions, DavidsonResult, DavidsonSolver, SlotResult, davidson,
 };
-pub use dense::{DenseMetric, DenseOperator};
+pub use dense::{DenseMetric, DenseOperator, SharedEngine};
 pub use error::{EigenError, Result};
 pub use scalar::RealScalar;
 pub use traits::{BlockMetric, BlockOperator};

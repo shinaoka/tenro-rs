@@ -7,6 +7,7 @@
 //! independent of the real plane-wave operator (2a.4).
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use tenferro_cpu::CpuEngine;
 use tenferro_tensor::Complex;
@@ -15,7 +16,24 @@ use crate::eigen::error::{EigenError, Result};
 use crate::eigen::linalg::SubspaceLinalg;
 use crate::eigen::scalar::{RealScalar, c_add, c_mul, c_zero};
 use crate::eigen::traits::{BlockMetric, BlockOperator};
-use crate::eigen::types::{KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
+use crate::eigen::types::{GSphere, KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
+
+/// The caller's engine, shared by the metric and the solver so that all dense
+/// algebra of a solve runs on one thread team. Each operation borrows it only
+/// while it runs.
+pub type SharedEngine = Rc<RefCell<CpuEngine>>;
+
+fn reject_real_gamma(sphere: GSphere, context: &'static str) -> Result<()> {
+    // The half sphere needs the weighted real inner product (step 2b.2); the
+    // plain complex product of the stored rows would be silently wrong.
+    match sphere {
+        GSphere::Full => Ok(()),
+        GSphere::RealGamma => Err(EigenError::Unsupported {
+            context,
+            feature: "real wavefunctions on the half sphere (GSphere::RealGamma)",
+        }),
+    }
+}
 
 fn zero_slot<T: RealScalar>(block: &mut SubspaceBlock<T>, slot: usize) {
     for col in 0..block.max_cols {
@@ -166,6 +184,13 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
         h: &mut WaveBlock<T>,
         mut s: Option<&mut WaveBlock<T>>,
     ) -> Result<()> {
+        reject_real_gamma(psi.sphere, "DenseOperator::apply")?;
+        if s.is_none() && self.s.is_some() {
+            return Err(EigenError::InvalidInput {
+                context: "DenseOperator::apply",
+                message: "the operator has S != 1 but no S buffer was supplied".to_string(),
+            });
+        }
         if psi.n_spinor != self.n_spinor {
             return Err(EigenError::DimensionMismatch {
                 context: "DenseOperator::apply spinor",
@@ -173,7 +198,11 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
                 actual: psi.n_spinor,
             });
         }
-        if h.slots != psi.slots || h.n_g != psi.n_g || h.n_spinor != psi.n_spinor {
+        if h.slots != psi.slots
+            || h.n_g != psi.n_g
+            || h.n_g_max() != psi.n_g_max()
+            || h.n_spinor != psi.n_spinor
+        {
             return Err(EigenError::DimensionMismatch {
                 context: "DenseOperator::apply output layout",
                 expected: psi.slots.len(),
@@ -191,6 +220,7 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
             }
             if s_block.slots != psi.slots
                 || s_block.n_g != psi.n_g
+                || s_block.n_g_max() != psi.n_g_max()
                 || s_block.n_spinor != psi.n_spinor
             {
                 return Err(EigenError::DimensionMismatch {
@@ -242,6 +272,13 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
                 actual: n_slots,
             });
         }
+        if s.is_some() != self.s.is_some() {
+            return Err(EigenError::InvalidInput {
+                context: "DenseOperator::diagonals",
+                message: "an S buffer must be supplied exactly when the operator has S != 1"
+                    .to_string(),
+            });
+        }
         h.data.fill(T::zero());
         if let Some(ref mut s_tensor) = s {
             if s_tensor.shape != h.shape {
@@ -285,7 +322,6 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
 }
 
 struct DenseMetricScratch<T: RealScalar> {
-    engine: CpuEngine,
     out_buf: Vec<Complex<T>>,
     a_buf: Vec<Complex<T>>,
     norms_buf: Vec<Complex<T>>,
@@ -306,7 +342,6 @@ struct DenseMetricScratch<T: RealScalar> {
 impl<T: RealScalar> DenseMetricScratch<T> {
     fn new() -> Self {
         Self {
-            engine: CpuEngine::serial(),
             out_buf: Vec::new(),
             a_buf: Vec::new(),
             norms_buf: Vec::new(),
@@ -340,19 +375,15 @@ fn ensure_complex<T: RealScalar>(buf: &mut Vec<Complex<T>>, len: usize) {
 
 /// One-rank metric with replicated subspace matrices, backed by tenferro.
 pub struct DenseMetric<T: RealScalar> {
+    engine: SharedEngine,
     scratch: RefCell<DenseMetricScratch<T>>,
 }
 
-impl<T: RealScalar> Default for DenseMetric<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<T: RealScalar> DenseMetric<T> {
-    /// Create a metric with empty scratch buffers.
-    pub fn new() -> Self {
+    /// Create a metric with empty scratch buffers on the caller's engine.
+    pub fn new(engine: SharedEngine) -> Self {
         Self {
+            engine,
             scratch: RefCell::new(DenseMetricScratch::new()),
         }
     }
@@ -360,7 +391,13 @@ impl<T: RealScalar> DenseMetric<T> {
 
 impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
     fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()> {
-        if a.slots != b.slots || a.n_spinor != b.n_spinor || a.n_g_max() != b.n_g_max() {
+        reject_real_gamma(a.sphere, "DenseMetric::gram")?;
+        reject_real_gamma(b.sphere, "DenseMetric::gram")?;
+        if a.slots != b.slots
+            || a.n_g != b.n_g
+            || a.n_spinor != b.n_spinor
+            || a.n_g_max() != b.n_g_max()
+        {
             return Err(EigenError::DimensionMismatch {
                 context: "DenseMetric::gram layout",
                 expected: a.slots.len(),
@@ -375,10 +412,9 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
             });
         }
         let rows = a.rows_alloc();
+        let mut engine = self.engine.borrow_mut();
         let mut scratch = self.scratch.borrow_mut();
-        let DenseMetricScratch {
-            engine, out_buf, ..
-        } = &mut *scratch;
+        let out_buf = &mut scratch.out_buf;
         for slot in 0..a.n_slots() {
             let p = a.n_band[slot];
             let q = b.n_band[slot];
@@ -401,7 +437,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
             let a_slice = &a.data[a_base..a_base + rows * p];
             let b_slice = &b.data[b_base..b_base + rows * q];
             dot_into(
-                engine,
+                &mut engine,
                 [rows, p],
                 [rows, q],
                 [p, q],
@@ -445,6 +481,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
                 actual: s_block.n_slots(),
             });
         }
+        let mut engine = self.engine.borrow_mut();
         let mut scratch = self.scratch.borrow_mut();
         scratch.marked.resize(n_slots, false);
         scratch.marked.fill(false);
@@ -487,7 +524,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
                     });
                 }
                 // Generalized path, one slot at a time.
-                solve_generalized_slot(&mut scratch, h, s_block, slot, p, q, z, e)?;
+                solve_generalized_slot(&mut engine, &mut scratch, h, s_block, slot, p, q, z, e)?;
                 scratch.marked[slot] = true;
                 continue;
             }
@@ -517,7 +554,6 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
             }
             {
                 let DenseMetricScratch {
-                    engine,
                     batch_in,
                     batch_vecs,
                     batch_vals,
@@ -529,7 +565,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
                     &batch_in[..pp * batch],
                     &mut batch_vals[..p * batch],
                     &mut batch_vecs[..pp * batch],
-                    engine,
+                    &mut engine,
                 )
                 .map_err(|source| EigenError::LinearAlgebra {
                     operation: "eigh_batch",
@@ -559,8 +595,11 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
     }
 
     fn rotate(&self, a: &WaveBlock<T>, z: &SubspaceBlock<T>, x: &mut WaveBlock<T>) -> Result<()> {
+        reject_real_gamma(a.sphere, "DenseMetric::rotate")?;
+        reject_real_gamma(x.sphere, "DenseMetric::rotate")?;
         if a.slots != x.slots
             || a.n_g != x.n_g
+            || a.n_g_max() != x.n_g_max()
             || a.n_spinor != x.n_spinor
             || a.n_slots() != z.n_slots()
         {
@@ -571,6 +610,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
             });
         }
         let rows = a.rows_alloc();
+        let mut engine = self.engine.borrow_mut();
         let mut scratch = self.scratch.borrow_mut();
         for slot in 0..a.n_slots() {
             let p = a.n_band[slot];
@@ -611,14 +651,9 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
             }
             let a_base = a.slot_base(slot);
             let a_slice = &a.data[a_base..a_base + rows * p];
-            let DenseMetricScratch {
-                engine,
-                a_buf,
-                out_buf,
-                ..
-            } = &mut *scratch;
+            let DenseMetricScratch { a_buf, out_buf, .. } = &mut *scratch;
             dot_into(
-                engine,
+                &mut engine,
                 [rows, p],
                 [p, q],
                 [rows, q],
@@ -637,6 +672,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
     }
 
     fn norms_sq(&self, a: &WaveBlock<T>, out: &mut Tensor<T>) -> Result<()> {
+        reject_real_gamma(a.sphere, "DenseMetric::norms_sq")?;
         let max_active = a.n_band.iter().copied().max().unwrap_or(0);
         if out.shape.len() != 2 || out.shape[1] < a.n_slots() || out.shape[0] < max_active {
             return Err(EigenError::DimensionMismatch {
@@ -646,6 +682,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
             });
         }
         let rows = a.rows_alloc();
+        let mut engine = self.engine.borrow_mut();
         let mut scratch = self.scratch.borrow_mut();
         for slot in 0..a.n_slots() {
             let p = a.n_band[slot];
@@ -659,11 +696,9 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
             ensure_complex(&mut scratch.norms_buf, p * p);
             let a_base = a.slot_base(slot);
             let a_slice = &a.data[a_base..a_base + rows * p];
-            let DenseMetricScratch {
-                engine, norms_buf, ..
-            } = &mut *scratch;
+            let norms_buf = &mut scratch.norms_buf;
             dot_into(
-                engine,
+                &mut engine,
                 [rows, p],
                 [rows, p],
                 [p, p],
@@ -684,6 +719,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
 
 #[allow(clippy::too_many_arguments)]
 fn solve_generalized_slot<T: RealScalar>(
+    engine: &mut CpuEngine,
     scratch: &mut DenseMetricScratch<T>,
     h: &SubspaceBlock<T>,
     s: &SubspaceBlock<T>,
@@ -715,6 +751,7 @@ fn solve_generalized_slot<T: RealScalar>(
         let DenseMetricScratch { linalg, work2, .. } = &mut *scratch;
         let linalg = linalg.as_mut().unwrap();
         linalg.orthonormalize_raw(
+            engine,
             p,
             &s_local[..pp],
             &mut work2[..pp],
@@ -742,12 +779,7 @@ fn solve_generalized_slot<T: RealScalar>(
     // work1 = H * C, shapes [p,p] * [p,kept].
     let mut h_local = std::mem::take(&mut scratch.work1);
     {
-        let DenseMetricScratch {
-            engine,
-            work2,
-            work3,
-            ..
-        } = &mut *scratch;
+        let DenseMetricScratch { work2, work3, .. } = &mut *scratch;
         dot_into(
             engine,
             [p, p],
@@ -765,7 +797,6 @@ fn solve_generalized_slot<T: RealScalar>(
     // work4 = C^H (H C), shapes [p,kept]^H [p,kept] -> [kept,kept].
     {
         let DenseMetricScratch {
-            engine,
             work1,
             work2,
             work4,
@@ -787,7 +818,6 @@ fn solve_generalized_slot<T: RealScalar>(
     scratch.work1[..kept * kept].copy_from_slice(&scratch.work4[..kept * kept]);
     {
         let DenseMetricScratch {
-            engine,
             work1,
             eig_vals,
             eig_vecs,
@@ -808,7 +838,6 @@ fn solve_generalized_slot<T: RealScalar>(
     // work1 = C * Y (p x kept * kept x q_out).
     {
         let DenseMetricScratch {
-            engine,
             work1,
             work2,
             eig_vecs,

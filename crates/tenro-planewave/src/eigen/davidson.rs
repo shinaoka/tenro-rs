@@ -1,11 +1,12 @@
 #![allow(clippy::needless_range_loop)]
 //! Block Davidson over the T0.5 traits.
 
+use crate::eigen::dense::SharedEngine;
 use crate::eigen::error::{EigenError, Result};
 use crate::eigen::linalg::SubspaceLinalg;
 use crate::eigen::scalar::{RealScalar, c_conj, c_div_real, c_new, c_scale, c_sub, c_zero};
 use crate::eigen::traits::{BlockMetric, BlockOperator};
-use crate::eigen::types::{KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
+use crate::eigen::types::{GSphere, KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
 
 /// Options of one Davidson solve.
 #[derive(Clone, Debug)]
@@ -21,7 +22,8 @@ pub struct DavidsonOptions {
     /// Maximum number of Davidson iterations.
     pub max_iter: usize,
     /// Maximum subspace width including added bands and expansion vectors.
-    /// `None` uses `min(2 * (n_band + n_added), dimension)` per slot.
+    /// `None` uses `min(2 * (n_band + n_added), dimension)` per slot, which is
+    /// also the smallest accepted value: one block of residuals must fit.
     pub max_subspace: Option<usize>,
     /// Deterministic seed for the random start vectors that fill a short basis.
     pub seed: u64,
@@ -119,7 +121,7 @@ pub struct DavidsonSolver<T: RealScalar> {
     original_n_g: Vec<usize>,
     original_dims: Vec<usize>,
     n_spinor: usize,
-    sphere: crate::eigen::types::GSphere,
+    sphere: GSphere,
     orig_n_slots: usize,
     max_cap: usize,
     max_subspace_by_orig: Vec<usize>,
@@ -150,6 +152,7 @@ pub struct DavidsonSolver<T: RealScalar> {
     norms_tensor: Tensor<T>,
     diag_h: Tensor<T>,
     diag_s: Option<Tensor<T>>,
+    engine: SharedEngine,
     linalg: SubspaceLinalg<T>,
     slot_states: Vec<SlotState>,
     remove_list: Vec<usize>,
@@ -207,6 +210,27 @@ fn copy_columns<T: RealScalar>(
     }
 }
 
+/// Copy the valid rows of the caller's columns and zero the padding. The two
+/// blocks may be allocated with different row spacing.
+fn copy_start_columns<T: RealScalar>(
+    dst: &mut WaveBlock<T>,
+    start: &WaveBlock<T>,
+    slot: usize,
+    n_cols: usize,
+) {
+    let n_g = start.n_g[slot];
+    let (dst_stride, src_stride) = (dst.n_g_max(), start.n_g_max());
+    for band in 0..n_cols {
+        let src = start.column(slot, band);
+        let out = dst.column_mut(slot, band);
+        out.fill(c_zero());
+        for spinor in 0..start.n_spinor {
+            let (d, s) = (dst_stride * spinor, src_stride * spinor);
+            out[d..d + n_g].copy_from_slice(&src[s..s + n_g]);
+        }
+    }
+}
+
 fn compact_norms_column<T: RealScalar>(tensor: &mut Tensor<T>, index: usize) {
     let n_band = tensor.shape[0];
     let n_slots = tensor.shape[1];
@@ -255,7 +279,27 @@ fn random_unit<T: RealScalar>(
 
 impl<T: RealScalar> DavidsonSolver<T> {
     /// Allocate the solver and its workspaces for `start` and `options`.
-    pub fn new(options: DavidsonOptions, start: &WaveBlock<T>) -> Result<Self> {
+    ///
+    /// The subspace algebra runs on the caller's `engine`; pass the handle the
+    /// metric uses, so that both share one thread team.
+    ///
+    /// # Errors
+    ///
+    /// [`EigenError::Unsupported`] for a half-sphere block,
+    /// [`EigenError::TooManyBands`] for more bands than the dimension of a
+    /// slot, [`EigenError::SubspaceTooSmall`] when no residual block fits, and
+    /// [`EigenError::InvalidInput`] for other invalid options.
+    pub fn new(
+        options: DavidsonOptions,
+        engine: SharedEngine,
+        start: &WaveBlock<T>,
+    ) -> Result<Self> {
+        if start.sphere == GSphere::RealGamma {
+            return Err(EigenError::Unsupported {
+                context: "DavidsonSolver::new",
+                feature: "real wavefunctions on the half sphere (GSphere::RealGamma)",
+            });
+        }
         if start.n_slots() == 0 {
             return Err(EigenError::InvalidInput {
                 context: "DavidsonOptions",
@@ -304,22 +348,14 @@ impl<T: RealScalar> DavidsonSolver<T> {
                     dimension: dim,
                 });
             }
-            let max_sub = match options.max_subspace {
-                Some(ms) => {
-                    if ms < n_total {
-                        return Err(EigenError::InvalidInput {
-                            context: "DavidsonOptions::max_subspace",
-                            message: "maximum subspace is smaller than the band count".to_string(),
-                        });
-                    }
-                    ms.min(dim)
-                }
-                None => (2 * n_total).min(dim),
-            };
-            if max_sub < n_total {
-                return Err(EigenError::InvalidInput {
-                    context: "DavidsonOptions::max_subspace",
-                    message: "maximum subspace is smaller than the band count".to_string(),
+            // One block of residuals must fit, up to the dimension.
+            let required = (2 * n_total).min(dim);
+            let max_sub = options.max_subspace.unwrap_or(required).min(dim);
+            if max_sub < required {
+                return Err(EigenError::SubspaceTooSmall {
+                    slot: start.slots[slot],
+                    max_subspace: max_sub,
+                    required,
                 });
             }
             if start.n_band[slot] > max_sub {
@@ -483,6 +519,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
             norms_tensor,
             diag_h,
             diag_s,
+            engine,
             linalg: SubspaceLinalg::new(max_cap),
             slot_states,
             remove_list,
@@ -674,7 +711,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
             if let Some(ref mut sv) = self.sv {
                 sv.n_band[slot] = active;
             }
-            copy_columns(&mut self.v, slot, 0, start, slot, 0, active);
+            copy_start_columns(&mut self.v, start, slot, active);
         }
         self.v.zero_unused_columns();
         // Apply H and S to the start columns.
@@ -699,6 +736,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
                 scratch_sv,
                 gram_tmp,
                 c_block,
+                engine,
                 linalg,
                 dropped_total,
                 active_orig,
@@ -716,7 +754,15 @@ impl<T: RealScalar> DavidsonSolver<T> {
                 }
                 let ks = v.slots[slot];
                 let mut dropped_here = 0usize;
-                linalg.orthonormalize_slot(gram_tmp, slot, p, ks, c_block, &mut dropped_here)?;
+                linalg.orthonormalize_slot(
+                    &mut engine.borrow_mut(),
+                    gram_tmp,
+                    slot,
+                    p,
+                    ks,
+                    c_block,
+                    &mut dropped_here,
+                )?;
                 *dropped_total += dropped_here;
             }
             // Rotate the three sets with the same orthonormalization transform.
@@ -751,7 +797,9 @@ impl<T: RealScalar> DavidsonSolver<T> {
                 break;
             }
             if fill_round >= 16 * self.max_cap.max(1) {
-                let slot = 0usize;
+                let slot = (0..n_active)
+                    .find(|&slot| self.v.n_band[slot] < self.n_total)
+                    .unwrap_or(0);
                 let orig = self.active_orig[slot];
                 return Err(EigenError::RankDeficientStart {
                     slot: self.original_slots[orig],
@@ -774,6 +822,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
                     scratch_sv,
                     gram_tmp,
                     c_block,
+                    engine,
                     linalg,
                     dropped_total,
                     active_orig,
@@ -846,6 +895,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
                     let p = new_v.n_band[slot];
                     let mut dropped_here = 0usize;
                     linalg.orthonormalize_slot(
+                        &mut engine.borrow_mut(),
                         gram_tmp,
                         slot,
                         p,
@@ -1288,6 +1338,28 @@ impl<T: RealScalar> DavidsonSolver<T> {
             if total_new == 0 {
                 break;
             }
+            // Normalize each correction (book, step 4). The orthonormalization
+            // drops directions relative to the largest one, so without this a
+            // correction much smaller than another would be lost.
+            metric.norms_sq(&self.new_v, &mut self.norms_tensor)?;
+            for slot in 0..self.active_orig.len() {
+                for band in 0..self.new_v.n_band[slot] {
+                    let norm_sq = self.norms_tensor.data[band + self.n_total * slot];
+                    if !norm_sq.is_finite() {
+                        return Err(EigenError::Backend {
+                            operation: "norms_sq",
+                            message: "non-finite norm of a correction".to_string(),
+                        });
+                    }
+                    // A zero correction stays zero and is dropped and counted.
+                    if norm_sq > T::zero() {
+                        let inv = T::one() / norm_sq.sqrt();
+                        for value in self.new_v.column_mut(slot, band) {
+                            *value = c_scale(*value, inv);
+                        }
+                    }
+                }
+            }
             // Project out the current basis in the S metric.
             {
                 let Self {
@@ -1335,6 +1407,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
                     scratch_sv,
                     gram_tmp,
                     c_block,
+                    engine,
                     linalg,
                     dropped_total,
                     active_orig,
@@ -1348,6 +1421,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
                     let p = new_v.n_band[slot];
                     let mut dropped_here = 0usize;
                     linalg.orthonormalize_slot(
+                        &mut engine.borrow_mut(),
                         gram_tmp,
                         slot,
                         p,
@@ -1537,11 +1611,12 @@ impl<T: RealScalar> DavidsonSolver<T> {
 /// result. For a steady-state allocation-free loop, reuse [`DavidsonSolver`].
 pub fn davidson<T: RealScalar, M: BlockMetric<T>, O: BlockOperator<T>>(
     options: DavidsonOptions,
+    engine: SharedEngine,
     metric: &M,
     operator: &mut O,
     start: &WaveBlock<T>,
 ) -> Result<DavidsonResult<T>> {
-    let mut solver = DavidsonSolver::new(options, start)?;
+    let mut solver = DavidsonSolver::new(options, engine, start)?;
     solver.solve(metric, operator, start)?;
     Ok(solver.result().clone())
 }

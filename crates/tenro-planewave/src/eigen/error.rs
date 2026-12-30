@@ -38,6 +38,22 @@ pub enum EigenError {
         /// Threshold below which the eigenvalue is clearly negative.
         threshold: f64,
     },
+    /// The maximum subspace leaves no room for one block of residuals.
+    SubspaceTooSmall {
+        /// Slot for which the subspace is too small.
+        slot: KsId,
+        /// Maximum subspace asked for.
+        max_subspace: usize,
+        /// Smallest accepted value, `min(2 * (n_band + n_added), dimension)`.
+        required: usize,
+    },
+    /// The operation is not implemented for this kind of block.
+    Unsupported {
+        /// Operation that was called.
+        context: &'static str,
+        /// What is not supported.
+        feature: &'static str,
+    },
     /// An option or a supplied buffer has an invalid value.
     InvalidInput {
         /// What was rejected.
@@ -99,6 +115,18 @@ impl fmt::Display for EigenError {
                 "slot (k={}, spin={}) overlap has a clearly negative eigenvalue {eigenvalue:e} below {threshold:e}",
                 slot.k, slot.spin
             ),
+            Self::SubspaceTooSmall {
+                slot,
+                max_subspace,
+                required,
+            } => write!(
+                f,
+                "slot (k={}, spin={}) needs a maximum subspace of at least {required}, got {max_subspace}",
+                slot.k, slot.spin
+            ),
+            Self::Unsupported { context, feature } => {
+                write!(f, "{context} does not support {feature}")
+            }
             Self::InvalidInput { context, message } => {
                 write!(f, "invalid {context}: {message}")
             }

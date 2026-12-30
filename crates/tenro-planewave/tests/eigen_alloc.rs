@@ -4,8 +4,11 @@
 #![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use tenferro_cpu::CpuEngine;
 use tenferro_tensor::Complex64;
 use tenro_planewave::eigen::{
     DavidsonOptions, DavidsonSolver, DenseMetric, DenseOperator, GSphere, KsId, WaveBlock,
@@ -86,9 +89,10 @@ fn run_case(has_overlap: bool, max_subspace: Option<usize>, n: usize) -> usize {
     options.max_iter = 50;
     options.max_subspace = max_subspace;
     options.has_overlap = has_overlap;
-    let metric = DenseMetric::<f64>::new();
+    let engine = Rc::new(RefCell::new(CpuEngine::serial()));
+    let metric = DenseMetric::<f64>::new(Rc::clone(&engine));
     let mut op = DenseOperator::new(slots, vec![n], 1, vec![h], s.map(|m| vec![m])).unwrap();
-    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    let mut solver = DavidsonSolver::new(options, engine, &start).unwrap();
     // Warm up the solver, metric and tenferro plan caches.
     solver.solve(&metric, &mut op, &start).unwrap();
     assert!(solver.result().all_converged);
@@ -101,7 +105,7 @@ fn run_case(has_overlap: bool, max_subspace: Option<usize>, n: usize) -> usize {
 fn davidson_has_no_allocation_after_warmup() {
     let without_overlap = run_case(false, None, 4);
     let with_overlap = run_case(true, None, 4);
-    let with_restart = run_case(false, Some(3), 6);
+    let with_restart = run_case(false, Some(4), 6);
     println!(
         "steady-state allocations: S=1 {without_overlap}, S!=1 {with_overlap}, restart {with_restart}"
     );

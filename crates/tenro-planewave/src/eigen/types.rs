@@ -87,6 +87,9 @@ pub struct WaveBlock<T: RealScalar> {
     pub dim: Vec<usize>,
     /// Sphere mode.
     pub sphere: GSphere,
+    /// Allocated G rows per spinor component. Fixed at allocation: removing
+    /// the slot with the most G rows must not change the spacing of the data.
+    g_stride: usize,
 }
 
 impl<T: RealScalar> WaveBlock<T> {
@@ -114,12 +117,14 @@ impl<T: RealScalar> WaveBlock<T> {
             slots,
             dim,
             sphere,
+            g_stride: n_g_max,
         }
     }
 
-    /// Maximum G rows among the slots.
+    /// Allocated G rows per spinor component: the maximum over the slots the
+    /// block was allocated with, also after a slot was removed.
     pub fn n_g_max(&self) -> usize {
-        self.n_g.iter().copied().max().unwrap_or(0)
+        self.g_stride
     }
 
     /// Number of rows of one band column (including padding rows).

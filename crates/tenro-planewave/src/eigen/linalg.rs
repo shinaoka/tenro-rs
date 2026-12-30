@@ -56,9 +56,9 @@ fn dot_into<T: RealScalar>(
     })
 }
 
-/// Reusable buffers and the tenferro engine for the subspace factorizations.
+/// Reusable buffers for the subspace factorizations. The engine is an argument
+/// of the operations: this type never creates one.
 pub(crate) struct SubspaceLinalg<T: RealScalar> {
-    pub engine: CpuEngine,
     s_copy: Vec<Complex<T>>,
     l_buf: Vec<Complex<T>>,
     y_buf: Vec<Complex<T>>,
@@ -78,7 +78,6 @@ impl<T: RealScalar> SubspaceLinalg<T> {
         let mut data = Vec::with_capacity(mm);
         data.resize(mm, c_zero());
         Self {
-            engine: CpuEngine::serial(),
             s_copy: data.clone(),
             l_buf: data.clone(),
             y_buf: data.clone(),
@@ -124,8 +123,10 @@ impl<T: RealScalar> SubspaceLinalg<T> {
 
     /// Orthonormalize the compact `p x p` Hermitian overlap matrix `s` into
     /// `c` (column-major, at least `p x p` capacity), returning the kept count.
+    #[allow(clippy::too_many_arguments)]
     pub fn orthonormalize_raw(
         &mut self,
+        engine: &mut CpuEngine,
         p: usize,
         s: &[Complex<T>],
         c: &mut [Complex<T>],
@@ -143,7 +144,7 @@ impl<T: RealScalar> SubspaceLinalg<T> {
         let neg_tol = tol_rel::<T>(1e-10);
 
         // First attempt: Cholesky of S = L L^H, C = L^{-H}.
-        if T::linalg_cholesky_lower(p, s, &mut self.l_buf[..pp], &mut self.engine).is_ok() {
+        if T::linalg_cholesky_lower(p, s, &mut self.l_buf[..pp], engine).is_ok() {
             let mut pivot_min = T::from_f64(f64::INFINITY);
             let mut pivot_max = T::zero();
             let mut pivots_finite = true;
@@ -171,7 +172,7 @@ impl<T: RealScalar> SubspaceLinalg<T> {
                     &self.l_buf[..pp],
                     &self.ident_buf[..pp],
                     &mut self.y_buf[..pp],
-                    &mut self.engine,
+                    engine,
                 );
                 if solved.is_ok() {
                     // C = Y^H where Y = L^{-1}.
@@ -183,10 +184,7 @@ impl<T: RealScalar> SubspaceLinalg<T> {
                     // Check C^H S C against the identity.
                     let check_ok = {
                         let SubspaceLinalg {
-                            engine,
-                            tmp_mat,
-                            check_buf,
-                            ..
+                            tmp_mat, check_buf, ..
                         } = self;
                         dot_into(
                             engine,
@@ -247,7 +245,7 @@ impl<T: RealScalar> SubspaceLinalg<T> {
             s,
             &mut self.eig_vals[..p],
             &mut self.eig_vecs[..pp],
-            &mut self.engine,
+            engine,
         )
         .map_err(|source| EigenError::LinearAlgebra {
             operation: "eigh(overlap)",
@@ -300,6 +298,7 @@ impl<T: RealScalar> SubspaceLinalg<T> {
     #[allow(clippy::too_many_arguments)]
     pub fn orthonormalize_slot(
         &mut self,
+        engine: &mut CpuEngine,
         s_proj: &SubspaceBlock<T>,
         slot: usize,
         p: usize,
@@ -322,7 +321,8 @@ impl<T: RealScalar> SubspaceLinalg<T> {
         // Swap the compact buffers out to avoid aliasing `self` in
         // `orthonormalize_raw`; no allocation takes place.
         let mut c_local = std::mem::take(&mut self.c_buf);
-        let result = self.orthonormalize_raw(p, &s_local[..pp], &mut c_local[..pp], ks, dropped);
+        let result =
+            self.orthonormalize_raw(engine, p, &s_local[..pp], &mut c_local[..pp], ks, dropped);
         self.s_copy = s_local;
         self.c_buf = c_local;
         let kept = result?;
