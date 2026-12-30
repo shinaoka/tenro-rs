@@ -216,6 +216,12 @@ impl ProjectorChunk {
 /// and the caller cannot tell which one it received.
 pub trait ProjectorChunkSource {
     /// Next chunk, or `None` after the last one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PlanewaveError`] if a chunk cannot be produced (for example
+    /// when a generated source fails to evaluate radial tables or allocate
+    /// within its budget).
     fn next_chunk(&mut self) -> Result<Option<&ProjectorChunk>, PlanewaveError>;
 
     /// Start again from the first chunk.
@@ -270,6 +276,20 @@ impl ProjectorTable {
     /// `atom_chunk_size` atoms. Within an atom, columns follow the species
     /// projector channels in dataset order and, for each channel, the real
     /// harmonics in the book's order (`S_{l,mu}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanewaveError::InvalidBlockSize`] if `atom_chunk_size == 0`,
+    /// [`PlanewaveError::InvalidQRange`] if `q_max` is not finite and
+    /// positive, [`PlanewaveError::IncompatibleBlocks`],
+    /// [`PlanewaveError::MissingKsId`], or [`PlanewaveError::ShapeMismatch`]
+    /// if `g_owner`, `grid`, and `spheres` disagree,
+    /// [`PlanewaveError::Unsupported`] for `GSphere::RealGamma`,
+    /// [`PlanewaveError::InvalidAtomSpecies`] for an out-of-range species
+    /// index, [`PlanewaveError::QOutOfRange`] if any `|k + G|` exceeds
+    /// `q_max`, [`PlanewaveError::InvalidData`] or
+    /// [`PlanewaveError::BoxOverflow`] for invalid indices or sizes, and
+    /// propagates radial Bessel or spherical-harmonic errors.
     pub fn new(
         cell: &Cell,
         species: &[Species],

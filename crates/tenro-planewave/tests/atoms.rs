@@ -240,20 +240,36 @@ fn projector_chunks_match_formula_and_s_p_harmonic_order_and_signs() {
     }
 }
 
-fn reference_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("TENRO_REFERENCE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join("work/tenro-ref/p68.3"))
-        })?;
-    if base.is_dir() { Some(base) } else { None }
+fn reference_dir() -> Option<(PathBuf, bool)> {
+    if let Some(dir) = std::env::var_os("TENRO_REFERENCE_DIR") {
+        let base = PathBuf::from(dir);
+        assert!(
+            base.is_dir(),
+            "TENRO_REFERENCE_DIR is set to {}, which is not a directory",
+            base.display()
+        );
+        return Some((base, true));
+    }
+    let base =
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("work/tenro-ref/p68.3"))?;
+    if base.is_dir() {
+        Some((base, false))
+    } else {
+        None
+    }
 }
 
 fn stored_reference(case: &str) -> Option<ReferenceFile> {
-    let path = reference_dir()?
+    let (dir, required) = reference_dir()?;
+    let path = dir
         .join(format!("stage2-gate-{case}-lda"))
         .join(format!("stage2-gate-{case}-lda.ref"));
     if !path.is_file() {
+        assert!(
+            !required,
+            "TENRO_REFERENCE_DIR is set, but stored reference {} is missing",
+            path.display()
+        );
         eprintln!("skipping: stored reference {} is missing", path.display());
         return None;
     }
@@ -556,9 +572,29 @@ fn vloc_tables_match_stored_sirius_records() {
             table.zero_bracket(),
             zero_ref
         );
+        let num_gvec = record.integer("num_gvec").unwrap() as usize;
+        let gvec_cart = record
+            .expect_f64_shape("gvec_cartesian", &[num_gvec, 3])
+            .unwrap();
+        let q_first_shell = (0..num_gvec)
+            .map(|i| {
+                let g = &gvec_cart[3 * i..3 * i + 3];
+                (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt()
+            })
+            .filter(|&q| q > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        assert!(q_first_shell.is_finite() && q_first_shell > 0.0);
         let q_values = record.f64_array("vloc_type_0_q_nonzero").unwrap().1;
         let values = record.f64_array("vloc_type_0_value_nonzero").unwrap().1;
-        let max_abs = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
+        // Take the field-rule scale only over q >= the first G shell so the
+        // small-q Coulomb singularity does not inflate the tolerance.
+        let max_abs = q_values
+            .iter()
+            .zip(values)
+            .filter(|&(&q, _)| q >= q_first_shell)
+            .map(|(_, &value)| value.abs())
+            .fold(0.0, f64::max);
+        assert!(max_abs > 0.0);
         let tolerance = 1.0e-6 * max_abs;
         let mut max_diff = 0.0f64;
         for (&q, &expected) in q_values.iter().zip(values) {
@@ -597,7 +633,7 @@ fn vloc_direct_quadrature_translation_and_permutation() {
         });
         zero_values.push(r * r * v + z * r);
     }
-    let q_max = 3.0;
+    let q_max = 5.0;
     let table = VlocTable::new(&species, q_max).unwrap();
     assert_eq!(table.q_max(), q_max);
     let zero_direct = radial_bessel_transform(&grid, &short_values, 0, 0.0).unwrap() + z / 4.0;
@@ -611,14 +647,25 @@ fn vloc_direct_quadrature_translation_and_permutation() {
         .integrate(0)
         .unwrap();
     assert!((table.zero_bracket() - zero_spline).abs() < 1e-12);
-    for q in [1.0e-4, 0.01357, 0.34567, 1.23456, 2.71, 3.0] {
+    for q in [1.0e-4, 0.01357, 0.34567, 1.23456, 2.71, 3.0, 4.321, 5.0] {
         let transform = radial_bessel_transform(&grid, &short_values, 0, q).unwrap();
-        let expected = transform - z * (-q * q / 4.0).exp() / (q * q);
+        let coulomb = z * (-q * q / 4.0).exp() / (q * q);
+        let expected = transform - coulomb;
         let actual = table.radial_bracket(q).unwrap();
-        assert!(
-            (actual - expected).abs() < 1e-9 * expected.abs().max(1.0),
-            "V_loc bracket at q={q}: actual {actual:e}, direct {expected:e}"
-        );
+        if q < 0.1 {
+            // Absolute bound on the regular short-range part so the 1/q^2
+            // Coulomb term at small q cannot mask errors.
+            let actual_short = actual + coulomb;
+            assert!(
+                (actual_short - transform).abs() < 1.0e-6,
+                "V_loc short-range part at q={q}: actual {actual_short:e}, direct {transform:e}"
+            );
+        } else {
+            assert!(
+                (actual - expected).abs() < 1.0e-9 * expected.abs().max(1.0),
+                "V_loc bracket at q={q}: actual {actual:e}, direct {expected:e}"
+            );
+        }
     }
     let err = table.radial_bracket(q_max + 1.0e-4).unwrap_err();
     assert!(matches!(err, PlanewaveError::QOutOfRange { .. }));

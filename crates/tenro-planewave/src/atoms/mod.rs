@@ -1,13 +1,14 @@
 //! Atomic quantities on the plane-wave layout: projector blocks, `V_loc(G)`
 //! and the atomic start density.
 //!
-//! The formulas are those of the specification book at the commit in
-//! `SPEC_VERSION` (Hamiltonian and density: "Atomic quantities in reciprocal
-//! space", "Start density"). Projector and local-potential conventions follow
-//! SIRIUS `src/beta_projectors` and `src/radial/radial_integrals.cpp` at commit
+//! The formulas are those of the specification book
+//! (`ab-initio-common-rust-substrate` at `SPEC_VERSION`
+//! `f48f8f6a72d37e251842fdb51e85fc624b3d71b4`, Hamiltonian and density:
+//! "Atomic quantities in reciprocal space", "Start density"). The local
+//! potential `V_loc(G)` is implemented solely from that book specification.
+//! Projector layout conventions follow SIRIUS `src/beta_projectors` at commit
 //! `035af6f177f761aa2eb9fdb94b30921f9c0a6b2e` (BSD-3-Clause); no code was
-//! copied, and the local-potential integral of that file is written from the
-//! book's published formula instead.
+//! copied.
 
 mod projectors;
 mod start_density;

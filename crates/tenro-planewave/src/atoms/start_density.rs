@@ -100,6 +100,19 @@ impl StartDensity {
 /// `z_valence` over the cell's atoms and pass `neutral = true`. A missing
 /// atomic density is a typed error. The warning for `|c - 1| > 0.05` is
 /// returned for neutral cells; nothing is printed inside the library.
+///
+/// # Errors
+///
+/// Returns [`PlanewaveError::InvalidElectronNumber`] if `electron_number` is
+/// negative or not finite, [`PlanewaveError::ModeMismatch`] if `dense_fft`'s
+/// sphere is not [`GSphere::Full`], [`PlanewaveError::InvalidAtomSpecies`] for
+/// an out-of-range species index, [`PlanewaveError::MissingAtomicDensity`] if
+/// any species has no `PP_RHOATOM` data, [`PlanewaveError::ShapeMismatch`] if
+/// the atomic density length disagrees with the radial grid,
+/// [`PlanewaveError::ZeroAtomicDensity`] if the total atomic charge is not
+/// positive and finite, [`PlanewaveError::InvalidData`] if the density sphere
+/// has no `G = 0` or the electron-number check fails, and propagates radial
+/// Bessel and FFT errors.
 pub fn start_density(
     engine: &mut CpuEngine,
     dense_fft: &mut DenseFft,

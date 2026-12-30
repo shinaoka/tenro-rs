@@ -28,6 +28,15 @@ use crate::fields::GField;
 use crate::sphere::{GSphere, Sphere};
 
 /// Radial transform table of one species for `V_loc(G)`.
+///
+/// # Radial cutoff
+///
+/// `VlocTable` integrates over the species' whole radial grid, whereas SIRIUS
+/// cuts the local-potential grid at `pseudo_grid_cutoff` (10 bohr by default).
+/// For the stored Si datasets this changes `B(0)` by about `7.8e-10` for
+/// norm-conserving (`nc`), and by about `6e-4` (`5.9e-4` for `us`, `6.2e-4`
+/// for `paw`). The radial cutoff for ultrasoft and PAW energy comparisons is
+/// settled before those energies are compared.
 #[derive(Clone, Debug)]
 pub struct VlocTable {
     short_range: BesselTransformTable,
@@ -42,6 +51,14 @@ impl VlocTable {
     /// `q_max` is the upper end of the table; pass
     /// [`tenro_atomdata::bessel::extended_q_max`] of the cell's maximum `|G|`
     /// to leave the documented room for strain. No extrapolation is done.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanewaveError::InvalidQRange`] if `q_max` is not finite and
+    /// positive, [`PlanewaveError::InvalidData`] if `species.z_valence` is not
+    /// finite, [`PlanewaveError::ShapeMismatch`] if the local potential length
+    /// does not match the radial grid, and propagates radial Bessel or spline
+    /// errors.
     pub fn new(species: &Species, q_max: f64) -> Result<Self, PlanewaveError> {
         if !q_max.is_finite() || q_max <= 0.0 {
             return Err(PlanewaveError::InvalidQRange { q_max });
@@ -99,6 +116,12 @@ impl VlocTable {
     /// At `q = 0` this is the special value [`Self::zero_bracket`]. For
     /// `q > 0` it is the regular short-range transform minus the Coulomb
     /// term. A `q` outside `[0, q_max]` is a typed error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanewaveError::InvalidData`] if `q` is negative or not
+    /// finite, [`PlanewaveError::QOutOfRange`] if `q > q_max`, and propagates
+    /// radial table lookup errors.
     pub fn radial_bracket(&self, q: f64) -> Result<f64, PlanewaveError> {
         if !q.is_finite() || q < 0.0 {
             return Err(PlanewaveError::InvalidData {
@@ -134,6 +157,12 @@ impl VlocSum {
     /// Build one radial table per species of the cell.
     ///
     /// `q_max` is the upper end of each per-species table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanewaveError::InvalidAtomSpecies`] if an atom references an
+    /// out-of-range species index, and propagates any [`VlocTable::new`]
+    /// error.
     pub fn new(cell: &Cell, species: &[Species], q_max: f64) -> Result<Self, PlanewaveError> {
         let mut tables = Vec::with_capacity(species.len());
         for item in species {
@@ -177,6 +206,15 @@ impl VlocSum {
     /// The sphere must be a full density sphere and `out` must have the same
     /// sphere and one component. Allocations happen only when the caller
     /// creates the output; this call allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanewaveError::ModeMismatch`] if `sphere` is not
+    /// [`GSphere::Full`], [`PlanewaveError::InvalidComponentCount`] if
+    /// `out.ncomp() != 1`, [`PlanewaveError::IncompatibleBlocks`] if `out` is
+    /// on a different sphere, [`PlanewaveError::QOutOfRange`] if any `|G|`
+    /// exceeds the table range, or [`PlanewaveError::InvalidData`] for
+    /// non-finite coordinates.
     pub fn evaluate_into(
         &self,
         sphere: &Arc<Sphere>,
@@ -228,6 +266,10 @@ impl VlocSum {
     }
 
     /// Convenience wrapper returning a new [`GField`] on `sphere`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`GField::zeros`] and [`Self::evaluate_into`].
     pub fn evaluate(&self, sphere: Arc<Sphere>) -> Result<GField, PlanewaveError> {
         let mut field = GField::zeros(Arc::clone(&sphere), 1)?;
         self.evaluate_into(&sphere, &mut field)?;
