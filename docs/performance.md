@@ -60,19 +60,19 @@ FFTs dominate small cells, GEMM and the eigensolver large ones. Everything else 
 
 ## Layouts
 
-- Wavefunctions: `[G, spinor, band]`, column-major, complex; one block per k point and spin. The spinor axis has length 1 or 2.
+- Wavefunctions: `[G, spinor, band]`, column-major, complex; on CPUs normally one block per k point and spin. The general block has a last axis of slots, one slot for each k point and spin (Batches over k points). The spinor axis has length 1 or 2.
 - Projectors: `[G, projector]` in chunks of atoms, as in SIRIUS (decision 22). The caller gets a chunk with its valid rows and returns it before the next one; it cannot tell whether the chunk was stored or generated. Chunks alone do not reduce the memory while everything is stored.
 - Dense-grid fields: real; distributed over ranks as a pencil-rs array in MPI runs.
 - On-site data: `[pair, component, atom]`, grouped by species, so that all atoms of a species form one batch.
 
 ### Full sphere and Γ
 
-Two modes, chosen once per calculation and part of the type of a wavefunction block:
+Two modes, chosen once per calculation and recorded in every wavefunction block (field `sphere`); blocks of different modes are never combined, and the attempt is an error:
 
 - **Full**: complex coefficients on the whole sphere; ordinary complex inner products. Always valid.
 - **Real Γ**: only for k = 0, collinear or unpolarized, with a real Hamiltonian. Half of the sphere is stored for real orbitals. The inner product is real:
   $\langle a|b\rangle = 2\,\mathrm{Re}\sum_{G>0}a_G^*b_G + a_0b_0$, where the sum runs over one of each pair ±G and $a_0$ is real. GEMMs are real GEMMs on the
-  coefficients as pairs of reals, with a correction for G = 0. Two bands share one complex FFT; an odd last band goes alone. Spinors and overlaps for Wannier functions never use this mode; runs for Wannier functions use the full sphere also at Γ.
+  coefficients as pairs of reals, with a correction for G = 0. Two bands share one complex FFT; an odd last band goes alone. (The book leaves this open; it is the choice of tenro.) Spinors and overlaps for Wannier functions never use this mode; runs for Wannier functions use the full sphere also at Γ.
 
 Projections, overlaps, H, S, residual norms and densities of the Γ mode are tested against the full mode.
 
@@ -82,7 +82,7 @@ For small cells one k point does not fill a GPU. The number of plane waves diffe
 Therefore blocks of several k points use padded arrays `[G_max, spinor, band, k]`, with the true length of each k point kept beside them:
 
 - FFT: any set of (band, k) pairs forms one batch. Each k point has its own map from the sphere to the box.
-- GEMM: rows beyond the true length are zero, so inner products are unchanged. The padding costs the spread of the sphere sizes.
+- GEMM: a kernel that treats several slots as one array of equal length needs zeros beyond the true length of each slot, and writes them itself before it starts. Everywhere else the content of these rows is undefined and is never read; tests fill them with NaN. The padding costs the spread of the sphere sizes.
 - Every block carries an ordered list of k and spin identities. The operator looks up its FFT maps, kinetic energies and projectors by identity, never by
   position or length.
 - Davidson: the k points of a block advance together, but lock bands at different rates. The number of new vectors per k point is kept beside the block; unused columns
@@ -109,7 +109,7 @@ The ranks are divided into **k groups**. Each k point and spin belongs to one gr
 Direction decided by the maintainer (decision 14): **the wavefunctions are distributed over G and over bands from the start.** The layout over ranks is chosen for
 large parallel runs. Timings of small boxes or of one node set only local parameters (end of this section).
 
-A k group has $P = P_G P_b$ ranks. The ranks with the same bands form a **column** of $P_G$ ranks, the ranks with the same G vectors a **row** of $P_b$ ranks.
+A k group has $P = P_G P_b$ ranks. The ranks with the same bands form a **process column** (here short: column; never used for a band) of $P_G$ ranks, the ranks with the same G vectors a **row** of $P_b$ ranks.
 
 - A rank holds one permanent block `[G_local_max, spinor, band_local, slot]`: $1/P_G$ of the G vectors of $1/P_b$ of the bands. The global index of every local G vector and band is recorded explicitly.
 - $P_b = 1$ gives a division over G only, $P_G = 1$ whole bands on each rank. Both are shapes of the same grid, not other storage backends. $P_b > 1$ is part of the first distributed version.
@@ -176,7 +176,7 @@ Every quantity that is summed or updated has exactly one owner. Copies are read-
 | $\rho^a_{ij}$, D, on-site energies of atom a | one rank per atom, among all ranks | D: all ranks that hold projectors of a, in all groups. $\rho^a_{ij}$: where the augmentation charge is formed |
 | Mixer history | with the owners of the dense fields and of the atoms | coefficients of the mixing on all of them, from globally summed inner products |
 
-**Weights.** `scf-tools` returns two arrays with different types: the occupation of the level $f_{nk}$ and the integration weight $F_{nk}=w_kf_{nk}$. $F$ is the $f_n$ of the book and is the only one used in density,
+**Weights.** `scf-tools` returns two arrays with different types: the occupation of the level $f_{nk}$ and the integration weight $F_{nk}=w_kf_{nk}$. $f_{nk}$ contains the spin degeneracy (2 without spin polarization), so the sum of $F$ over all levels is the electron number. $F$ is the $f_n$ of the book and is the only one used in density,
 $\rho_{ij}$, band sum and derivatives. The weight $w_k$ appears nowhere else, except once in the entropy.
 
 **Half spectra.** A partner that is not stored contributes the complex conjugate: a pair gives 2 Re z. This holds also for D, whose sum is real (test: a sine potential and an even Q give zero). If the dense grid uses real-to-complex FFTs, sums over G in the table need the weights of that layout: 2 inside, 1 on the planes 0 and N/2 of the compressed axis, where both partners are
@@ -216,6 +216,8 @@ The two boxes differ if `ecutrho` > 4 `ecutwfc`. The sum over P in every applica
   the wavefunction box.
 - $\rho^a_{ij}$, augmented density, D, forces, stress and every energy term by itself (including the entropy) of two groups of two ranks agree with a serial SCF: once norm-conserving, once ultrasoft and once PAW, the last two with unequal boxes,
   with bands and G vectors on both ranks of a group, projectors nonzero on both, and atoms owned by ranks of different groups.
+
+**Boxes.** The wavefunction box holds products of two wavefunctions strictly inside, and the dense box holds the density sphere strictly inside. No retained component lies in a Nyquist plane of its box; a box that is too small is rejected.
 
 ## Distributed FFT: pencil-rs
 

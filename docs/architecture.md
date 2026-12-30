@@ -112,18 +112,18 @@ pub struct WaveBlock<T> {
 /// component = 1 (unpolarized), 2 (collinear), 4 (spinor: charge and three magnetization parts).
 pub struct OnsiteBatch { species: SpeciesId, data: Tensor<Complex64> /* f64 where real */ }
 
-/// Inner products over all plane waves of a k group: weights of the sphere mode and the sum over ranks
-/// and bands are inside. `eigen` never forms a product, a norm or a decision from local rows or local bands.
+/// Inner products over all plane waves of a k group: weights of the sphere mode, the sum over G vectors and spinor
+/// components on all ranks, and the delivery of bands that other process columns own are inside. `eigen` never forms a product, a norm or a decision from local rows or local bands.
 pub trait BlockMetric<T> {
     /// A^† B per slot. `out` is either replicated on the group (small problems) or distributed in
     /// tiles (large ones); then no rank ever holds the whole matrix.
     fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()>;
-    /// [band, slot], on the device of the block.
     /// Solves the projected problem in the layout of `h`; `z` stays in that layout.
     fn solve(&self, h: &SubspaceBlock<T>, s: Option<&SubspaceBlock<T>>, z: &mut SubspaceBlock<T>, e: &mut RitzValues) -> Result<()>;
     /// x = a Z for psi, H psi and S psi. Collective: a rank owns rows of some bands of `a`, and only tiles of `z`.
     /// Workspace is bounded; no rank gathers all of `z` in the distributed layout.
     fn rotate(&self, a: &WaveBlock<T>, z: &SubspaceBlock<T>, x: &mut WaveBlock<T>) -> Result<()>;
+    /// `out` is [band_local, slot], on the device of the block.
     fn norms_sq(&self, a: &WaveBlock<T>, out: &mut Tensor<T>) -> Result<()>;
 }
 
@@ -131,7 +131,7 @@ pub trait BlockOperator<T> {
     /// Writes H psi and S psi for a block. `s` is None when S = 1 for all species.
     /// The k points and spins are those of `psi.slots`; the outputs must have the same slots.
     fn apply(&mut self, psi: &WaveBlock<T>, h: &mut WaveBlock<T>, s: Option<&mut WaveBlock<T>>) -> Result<()>;
-    /// Diagonals of H and S for the preconditioner (at Γ with real wavefunctions one common value for cosine and sine) for the slots of `slots`, [G_max, spinor, slot], on the device of the block.
+    /// Diagonals of H and S for the preconditioner (at Γ with real wavefunctions one common value for cosine and sine) for the slots of `slots`, [G_local_max, spinor, slot]: the rows of this rank, on the device of the block.
     /// Written into buffers of the caller; needed again only when the slots or the potential change.
     fn diagonals(&self, slots: &[KsId], h: &mut Tensor<T>, s: Option<&mut Tensor<T>>) -> Result<()>;
 }
@@ -199,6 +199,7 @@ impl Scf<'_> {
 }
 ```
 
+- `waves` is f64 at the end of every step. If an early step runs in f32, the conversion happens inside the step.
 - A caller can run single steps, change the mixing, stop, write the state and continue. A restart gives the same result as an uninterrupted run.
 - `step` takes the state by value and returns it; buffers are moved, not copied.
 - `bands` belongs to `waves`. Forces and stress use it, and non-self-consistent runs take the reference energy from it.

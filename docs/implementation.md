@@ -104,7 +104,20 @@ blocks and k slots from the start, so that nothing has to be rewritten for 2b.
 | 2a.7 | T2.6 | Hartree and LDA |
 | 2a.8 | T3.1 | smallest SCF loop as a serial test driver, without input file: random start vectors plus atomic density, fixed occupations, simple mixing, Ewald energy, energy terms; silicon |
 
-Order: 2a.1 → 2a.2 → 2a.3 → 2a.4 → 2a.8; 2a.2 → 2a.6 and 2a.7 → 2a.8; 2a.5 → 2a.8.
+Order: 2a.1 → 2a.2 → 2a.3 → 2a.4 → 2a.8; 2a.2 → 2a.6 → 2a.8; 2a.2 → 2a.7 → 2a.8; 2a.5 → 2a.8. Steps 2a.6 and 2a.7 do not need each other.
+Step 2a.7 also needs 2a.3: Hartree and LDA can be written and tested before it, the sum with $V_{loc}(\mathbf G)$ cannot. Steps 2a.3 and 2a.8 start only after `SPEC_VERSION` names a revision of the book with the section "Start density".
+
+What part 2a contains and what it leaves to 2b:
+
+- **Ranks.** The physics runs on one rank. Only the ownership maps and layout types of 2a.1 are tested on simulated ranks. MPI starts at 2b.7.
+- **H and S.** 2a.4 applies H for norm-conserving data. The argument for S exists from the start and is `None`. S, augmentation and the time gate of H **and** S belong to 2b.2; 2a.4 records the time of H.
+- **Real Γ.** 2a.1 has the half sphere in the types and the ownership tests. Transforms, H and densities with it come in 2b.2; in 2a they return an error.
+- **V_loc.** `atoms` computes the sum over atoms $V_{loc}(\mathbf G)$ on the dense sphere (2a.3). `potential` adds it to Hartree and XC and brings the sum to the wavefunction box (2a.7); this is what "local" means in T2.6.
+- **Projectors.** The interface with chunks exists, and the blocks are stored. The generation on demand is not written in 2a.
+- **Start.** 2a.8 uses random start vectors with a fixed seed and the start density of the book (Hamiltonian and density). Atomic orbitals as start states come in 3.1.
+- **Locking.** 2a.5 locks softly: a converged band gets no corrections and stays in the Rayleigh–Ritz step, the added bands included. 2b.6 adds the S-metric, the loss of rank and warm starts.
+- **The driver** of 2a.8 is an integration test of the crate `tenro`. Its loop is not public API.
+- **FFT.** Whole bands on one rank with threads over bands (variant (a)). The batch size is a parameter. Its default is open until step 0.10 has measured variant (a) with threads over bands; until then the default is one band per thread, and no result of 2a depends on it.
 **Checkpoint.** Silicon agrees with QE within the tolerance of `testing.md`. The signatures are looked at once more; a change is cheap here.
 
 Part 2b widens the kernels. The lanes are independent after 2a.
@@ -116,7 +129,7 @@ Part 2b widens the kernels. The lanes are independent after 2a.
 | 2b.3 | T2.5 | occupation matrices, augmentation charge and its adjoint |
 | 2b.4 | T2.5 | symmetrization of density and occupation matrices |
 | 2b.5 | T2.6 | GGA, collinear spin, core correction, cut of negative densities |
-| 2b.6 | T2.4 | S-metric, soft locking, loss of rank, warm start after a level crossing |
+| 2b.6 | T2.4 | S-metric, also in the soft locking of 2a.5, loss of rank, warm start after a level crossing |
 | 2b.7 | T2.1 | MPI: process grid G × bands with ownership maps and collectives of rows and columns, spheres, FFT and box map |
 | 2b.8 | T2.2, T2.3 | MPI: projector chunks with a memory budget checked before allocation, H and S |
 | 2b.9 | T2.4 | MPI: overlaps and rotations across band columns, tested on 2 × 2 and an uneven grid with nonzero off-diagonal tiles and a rotation that mixes columns, against the result of one rank; a pair broken by locking and a column without active bands; adapter to the products of dlinalg-rs (panels); grids 1 × 1, 1 × P, P × 1, 2 × 2 and 2 × 3; Davidson with replicated subspace matrices; block-cyclic bands with locking |
