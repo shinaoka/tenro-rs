@@ -20,17 +20,12 @@ repository = "https://github.com/shinaoka/tenro-rs"
 
 [workspace.dependencies]
 # tenferro has no facade crate; these are the current crates.io releases (0.19.0).
-tenferro-runtime = "0.19.0"
 tenferro-cpu = { version = "0.19.0", default-features = false }
 tenferro-tensor = "0.19.0"
 tenferro-linalg = { version = "0.19.0", default-features = false }
 tenferro-fft = "0.19.0"
 tsci-specials = { git = "https://github.com/tensor4all/tenferro-sci-rs", rev = "94f7792ee71bd8315b56fb2b3d619568f45a7374" }
-tenferro-mpi = "0.19.0"
 moyo = "0.23.0"
-xcx = "0.3.1"
-pencil-array = { git = "https://github.com/tensor4all/pencil-rs", rev = "be9dd36df29a22c35e19bc916a1289044abe0457" }
-pencil-fft = { git = "https://github.com/tensor4all/pencil-rs", rev = "be9dd36df29a22c35e19bc916a1289044abe0457" }
 threadteam = "0.7.5"
 
 [workspace.lints.rust]
