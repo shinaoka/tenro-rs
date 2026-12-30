@@ -1,5 +1,6 @@
 //! Wavefunction and dense-grid FFTs (one-rank paths of part 2a).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use tenferro_cpu::CpuEngine;
@@ -53,10 +54,10 @@ struct WorkerSlot<T: WaveScalar> {
 }
 
 impl<T: WaveScalar> WorkerSlot<T> {
-    fn new() -> Self {
+    fn new(box_capacity: usize, density_capacity: usize) -> Self {
         Self {
-            box_buf: Vec::new(),
-            density_buf: Vec::new(),
+            box_buf: Vec::with_capacity(box_capacity),
+            density_buf: Vec::with_capacity(density_capacity),
             executor: FftExecutor::default(),
             engine: CpuEngine::serial(),
             err: None,
@@ -71,8 +72,9 @@ pub struct WavefunctionFft<T: WaveScalar> {
     grid: Arc<ProcessGrid>,
     slots: Vec<KsId>,
     g_map: Arc<GMap>,
-    maps: Vec<Arc<SphereBoxMap>>,
+    maps: BTreeMap<KsId, Arc<SphereBoxMap>>,
     batch_size: usize,
+    threads: usize,
     opts: FftnOptions,
     workers: Vec<WorkerSlot<T>>,
     batches: Vec<BatchDesc>,
@@ -80,9 +82,15 @@ pub struct WavefunctionFft<T: WaveScalar> {
 }
 
 impl<T: WaveScalar> WavefunctionFft<T> {
-    /// Build a plan. Returns a typed unsupported error for `P_G > 1` until 2b.7.
+    /// Build a plan from the caller's engine and maps. Returns a typed
+    /// unsupported error for `P_G > 1` until 2b.7.
+    ///
+    /// The engine's thread width is fixed at planning: per-worker buffers are
+    /// sized here and first touched by the workers that use them. A later call
+    /// with an engine of a different width returns a typed error.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        engine: &mut CpuEngine,
         coarse: FftBox,
         grid: Arc<ProcessGrid>,
         slots: Vec<KsId>,
@@ -101,22 +109,21 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         if slots.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(PlanewaveError::InvalidSlots);
         }
-        if g_map.n_slots() != slots.len() {
-            return Err(PlanewaveError::ShapeMismatch {
-                what: "GMap slots",
-                expected: slots.len(),
-                actual: g_map.n_slots(),
-            });
-        }
         if g_map.pg() != grid.pg() || g_map.rank_g() != grid.rank_g() {
             return Err(PlanewaveError::IncompatibleBlocks { what: "GMap grid" });
         }
-        let mut slot_maps = Vec::with_capacity(slots.len());
-        for slot in &slots {
-            let map = maps
-                .iter()
-                .find(|(id, _)| id == slot)
-                .map(|(_, map)| Arc::clone(map))
+        let mut map_table = BTreeMap::new();
+        for (id, map) in maps {
+            if map_table.insert(id, map).is_some() {
+                return Err(PlanewaveError::InvalidData {
+                    what: "duplicate SphereBoxMap for a slot",
+                });
+            }
+        }
+        for id in &slots {
+            let map = map_table
+                .get(id)
+                .cloned()
                 .ok_or(PlanewaveError::InvalidData {
                     what: "missing SphereBoxMap for a slot",
                 })?;
@@ -127,33 +134,43 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                     actual: map.box_().len(),
                 });
             }
-            let slot_index = slots
-                .iter()
-                .position(|id| id == slot)
-                .expect("slot came from slots");
-            if map.sphere().len() != g_map.owner_slot(slot_index).len() {
+            let owner_len = g_map.owner_slot(*id)?.len();
+            if map.sphere().len() != owner_len {
                 return Err(PlanewaveError::ShapeMismatch {
                     what: "SphereBoxMap sphere",
-                    expected: g_map.owner_slot(slot_index).len(),
+                    expected: owner_len,
                     actual: map.sphere().len(),
                 });
             }
-            slot_maps.push(map);
         }
         let opts = FftnOptions::default()
             .axes(vec![0, 1, 2])
             .norm(FftNorm::Forward);
+        let threads = engine.num_threads().max(1);
+        let box_capacity = coarse
+            .len()
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(batch_size))
+            .ok_or(PlanewaveError::BoxOverflow)?;
+        let density_capacity = coarse
+            .len()
+            .checked_mul(4)
+            .ok_or(PlanewaveError::BoxOverflow)?;
+        let workers = (0..threads)
+            .map(|_| WorkerSlot::new(box_capacity, density_capacity))
+            .collect();
         Ok(Self {
             coarse,
             grid,
             slots,
             g_map,
-            maps: slot_maps,
+            maps: map_table,
             batch_size,
+            threads,
             opts,
-            workers: Vec::new(),
+            workers,
             batches: Vec::new(),
-            shares: Vec::new(),
+            shares: vec![1usize; threads],
         })
     }
 
@@ -177,10 +194,15 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         self.batch_size
     }
 
-    fn ensure_workers(&mut self, needed: usize) {
-        while self.workers.len() < needed {
-            self.workers.push(WorkerSlot::new());
+    fn check_engine_width(&self, engine: &CpuEngine) -> Result<(), PlanewaveError> {
+        let width = engine.num_threads().max(1);
+        if width != self.threads {
+            return Err(PlanewaveError::EngineWidthMismatch {
+                expected: self.threads,
+                actual: width,
+            });
         }
+        Ok(())
     }
 
     fn validate_block(&self, block: &WaveBlock<T>) -> Result<(), PlanewaveError> {
@@ -189,8 +211,27 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                 what: "RealGamma wavefunction transform (step 2b.2)",
             });
         }
-        if block.slots() != self.slots.as_slice() {
-            return Err(PlanewaveError::IncompatibleBlocks { what: "slots" });
+        for id in block.slots() {
+            if self.slots.binary_search(id).is_err() {
+                return Err(PlanewaveError::IncompatibleBlocks { what: "slots" });
+            }
+            let map = self
+                .maps
+                .get(id)
+                .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+            if map.sphere().mode() != block.sphere() {
+                return Err(PlanewaveError::ModeMismatch {
+                    expected: block.sphere(),
+                    found: map.sphere().mode(),
+                });
+            }
+            if block.g_owner().local_slot(*id)? != self.g_map.local_slot(*id)?
+                || block.g_owner().owner_slot(*id)? != self.g_map.owner_slot(*id)?
+            {
+                return Err(PlanewaveError::IncompatibleBlocks {
+                    what: "G ownership",
+                });
+            }
         }
         if block.grid().pg() != self.grid.pg()
             || block.grid().pb() != self.grid.pb()
@@ -201,27 +242,12 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                 what: "process grid",
             });
         }
-        if block.g_owner().local() != self.g_map.local()
-            || block.g_owner().owner() != self.g_map.owner()
-        {
-            return Err(PlanewaveError::IncompatibleBlocks {
-                what: "G ownership",
-            });
-        }
-        for slot in 0..self.slots.len() {
-            if self.maps[slot].sphere().mode() != block.sphere() {
-                return Err(PlanewaveError::ModeMismatch {
-                    expected: block.sphere(),
-                    found: self.maps[slot].sphere().mode(),
-                });
-            }
-        }
         Ok(())
     }
 
     fn build_batches(&mut self, block: &WaveBlock<T>) {
         self.batches.clear();
-        for slot in 0..self.slots.len() {
+        for slot in 0..block.slots().len() {
             let local_bands = block.band_local(slot);
             let mut start = 0usize;
             while start < local_bands {
@@ -263,16 +289,8 @@ impl<T: WaveScalar> WavefunctionFft<T> {
             if spinor == 2 && !matches!(ncomp, 1 | 4) {
                 return Err(PlanewaveError::InvalidComponentCount { ncomp });
             }
-            if spinor == 1 {
-                for slot in &self.slots {
-                    if slot.spin >= ncomp {
-                        return Err(PlanewaveError::ShapeMismatch {
-                            what: "potential spin component",
-                            expected: ncomp,
-                            actual: slot.spin + 1,
-                        });
-                    }
-                }
+            if spinor == 1 && !matches!(ncomp, 1 | 2) {
+                return Err(PlanewaveError::InvalidComponentCount { ncomp });
             }
         }
         Ok(())
@@ -284,6 +302,13 @@ impl<T: WaveScalar> WavefunctionFft<T> {
     /// Normalization: the forward transform is the plain sum `e^{+iG·r}` and
     /// the backward transform carries `1/N`. The caller applies `1/√Ω` in
     /// physical quantities such as the density.
+    ///
+    /// Potential components: a rank-3 tensor or a rank-4 tensor with one
+    /// component is a scalar potential. For `spinor == 1` with two components,
+    /// the components are `(up, down)` and a slot uses the component selected by
+    /// `KsId.spin`. For `spinor == 2` with four components, the order is
+    /// `(charge, m_x, m_y, m_z)` and the local operator is
+    /// `V = v_0 I + v_x σ_x + v_y σ_y + v_z σ_z`.
     pub fn apply_local(
         &mut self,
         engine: &mut CpuEngine,
@@ -291,32 +316,45 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         psi: &WaveBlock<T>,
         out: &mut WaveBlock<T>,
     ) -> Result<(), PlanewaveError> {
+        self.check_engine_width(engine)?;
         self.validate_block(psi)?;
         self.validate_block(out)?;
         psi.ensure_compatible(out)?;
         let spinor = psi.spinor();
         self.check_potential(v, spinor)?;
+        let v_shape_slice = v.shape();
+        let v_rank = v_shape_slice.len();
+        let v_ncomp = if v_rank == 3 { 1 } else { v_shape_slice[3] };
+        if spinor == 1 && v_ncomp == 2 {
+            for id in psi.slots() {
+                if id.spin >= 2 {
+                    return Err(PlanewaveError::ShapeMismatch {
+                        what: "potential spin component",
+                        expected: 2,
+                        actual: id.spin + 1,
+                    });
+                }
+            }
+        }
         self.build_batches(psi);
         if self.batches.is_empty() {
             return Ok(());
         }
-        let n_threads = engine.num_threads().max(1);
-        let tasks = self.batches.len().min(n_threads);
-        self.ensure_workers(tasks);
-        self.shares.clear();
-        self.shares.resize(tasks, 1);
+        let tasks = self.batches.len().min(self.threads);
+        for worker in self.workers[..tasks].iter_mut() {
+            worker.err = None;
+        }
 
-        let v_shape_slice = v.shape();
         let mut v_shape = [0usize; 4];
         for (i, &d) in v_shape_slice.iter().enumerate() {
             v_shape[i] = d;
         }
-        let v_rank = v_shape_slice.len();
         let v_data = v
             .as_slice()
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         let psi_data = psi.data_slice();
         let n_g = psi.n_g();
+        let block_slots = psi.slots();
         let out_shape = [
             out.data().shape()[0],
             out.data().shape()[1],
@@ -328,7 +366,6 @@ impl<T: WaveScalar> WavefunctionFft<T> {
 
         let Self {
             coarse,
-            slots,
             g_map,
             maps,
             opts,
@@ -340,14 +377,13 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         let box_len = coarse.len();
         let dims = coarse.dims();
         let batch_total = batches.len();
-        let shares_ref: &[usize] = shares;
+        let shares_ref: &[usize] = &shares[..tasks];
         let worker_slots = &mut workers[..tasks];
-        let maps_ref: &[Arc<SphereBoxMap>] = maps;
+        let maps_ref: &BTreeMap<KsId, Arc<SphereBoxMap>> = maps;
         let batches_ref: &[BatchDesc] = batches;
-        let slots_ref: &[KsId] = slots;
+        let block_slots_ref: &[KsId] = block_slots;
         let g_map_ref: &GMap = g_map.as_ref();
         let v_scalar = v_rank == 3;
-        let v_ncomp = if v_scalar { 1 } else { v_shape[3] };
 
         let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
             let token = exec.token();
@@ -358,8 +394,11 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                         let end = (task + 1) * batch_total / tasks;
                         for batch in &batches_ref[start..end] {
                             let slot_index = batch.slot;
-                            let map = maps_ref[slot_index].as_ref();
-                            let spin = slots_ref[slot_index].spin;
+                            let id = block_slots_ref[slot_index];
+                            let map = maps_ref
+                                .get(&id)
+                                .ok_or(PlanewaveError::MissingKsId { id })?;
+                            let spin = id.spin;
                             let n_g_local = n_g[slot_index];
                             let count = batch.count;
                             let needed = box_len * spinor * count;
@@ -368,7 +407,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                     .resize(needed, Complex::new(T::zero(), T::zero()));
                             }
                             slot.box_buf[..needed].fill(Complex::new(T::zero(), T::zero()));
-                            let g_local = g_map_ref.local_slot(slot_index);
+                            let g_local = g_map_ref.local_slot(id)?;
                             for b in 0..count {
                                 for spin_axis in 0..spinor {
                                     for (row, &global_g) in
@@ -476,10 +515,10 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                         slot.err = Some(error);
                     }
                 })
-                .map_err(|error| PlanewaveError::ThreadPool(error.to_string()))?;
+                .map_err(PlanewaveError::ThreadPool)?;
             Ok(())
         });
-        result.map_err(|error| PlanewaveError::Tensor(error.to_string()))??;
+        result.map_err(PlanewaveError::Tensor)??;
         for worker in self.workers[..tasks].iter_mut() {
             if let Some(error) = worker.err.take() {
                 return Err(error);
@@ -502,16 +541,17 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         weights: &[Vec<T>],
         rho: &mut TypedTensor<T>,
     ) -> Result<(), PlanewaveError> {
+        self.check_engine_width(engine)?;
         self.validate_block(psi)?;
         let spinor = psi.spinor();
-        if weights.len() != self.slots.len() {
+        if weights.len() != psi.slots().len() {
             return Err(PlanewaveError::ShapeMismatch {
                 what: "density weights slots",
-                expected: self.slots.len(),
+                expected: psi.slots().len(),
                 actual: weights.len(),
             });
         }
-        for (slot, slot_weights) in weights.iter().enumerate().take(self.slots.len()) {
+        for (slot, slot_weights) in weights.iter().enumerate() {
             let expected = psi.band_local(slot);
             if slot_weights.len() != expected {
                 return Err(PlanewaveError::ShapeMismatch {
@@ -547,11 +587,10 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         if self.batches.is_empty() {
             return Ok(());
         }
-        let n_threads = engine.num_threads().max(1);
-        let tasks = self.batches.len().min(n_threads);
-        self.ensure_workers(tasks);
-        self.shares.clear();
-        self.shares.resize(tasks, 1);
+        let tasks = self.batches.len().min(self.threads);
+        for worker in self.workers[..tasks].iter_mut() {
+            worker.err = None;
+        }
 
         let psi_data = psi.data_slice();
         let psi_shape = [
@@ -561,18 +600,12 @@ impl<T: WaveScalar> WavefunctionFft<T> {
             psi.data().shape()[3],
         ];
         let n_g = psi.n_g();
+        let block_slots = psi.slots();
         let box_len = self.coarse.len();
         let needed_density = box_len * ncomp;
-        for worker in self.workers[..tasks].iter_mut() {
-            if worker.density_buf.len() < needed_density {
-                worker.density_buf.resize(needed_density, T::zero());
-            }
-            worker.density_buf[..needed_density].fill(T::zero());
-        }
 
         let Self {
             coarse,
-            slots,
             g_map,
             maps,
             opts,
@@ -583,23 +616,30 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         } = self;
         let dims = coarse.dims();
         let batch_total = batches.len();
-        let shares_ref: &[usize] = shares;
+        let shares_ref: &[usize] = &shares[..tasks];
         let worker_slots = &mut workers[..tasks];
-        let maps_ref: &[Arc<SphereBoxMap>] = maps;
+        let maps_ref: &BTreeMap<KsId, Arc<SphereBoxMap>> = maps;
         let batches_ref: &[BatchDesc] = batches;
+        let block_slots_ref: &[KsId] = block_slots;
         let g_map_ref: &GMap = g_map.as_ref();
-        let _ = slots;
 
         let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
             let token = exec.token();
             token
                 .fork_sized_slots(shares_ref, worker_slots, |task, slot, _child| {
                     let outcome = (|| -> Result<(), PlanewaveError> {
+                        if slot.density_buf.len() < needed_density {
+                            slot.density_buf.resize(needed_density, T::zero());
+                        }
+                        slot.density_buf[..needed_density].fill(T::zero());
                         let start = task * batch_total / tasks;
                         let end = (task + 1) * batch_total / tasks;
                         for batch in &batches_ref[start..end] {
                             let slot_index = batch.slot;
-                            let map = maps_ref[slot_index].as_ref();
+                            let id = block_slots_ref[slot_index];
+                            let map = maps_ref
+                                .get(&id)
+                                .ok_or(PlanewaveError::MissingKsId { id })?;
                             let n_g_local = n_g[slot_index];
                             let count = batch.count;
                             let needed = box_len * spinor * count;
@@ -608,7 +648,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                     .resize(needed, Complex::new(T::zero(), T::zero()));
                             }
                             slot.box_buf[..needed].fill(Complex::new(T::zero(), T::zero()));
-                            let g_local = g_map_ref.local_slot(slot_index);
+                            let g_local = g_map_ref.local_slot(id)?;
                             for b in 0..count {
                                 for spin_axis in 0..spinor {
                                     for (row, &global_g) in
@@ -678,18 +718,16 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                         slot.err = Some(error);
                     }
                 })
-                .map_err(|error| PlanewaveError::ThreadPool(error.to_string()))?;
+                .map_err(PlanewaveError::ThreadPool)?;
             Ok(())
         });
-        result.map_err(|error| PlanewaveError::Tensor(error.to_string()))??;
+        result.map_err(PlanewaveError::Tensor)??;
         for worker in self.workers[..tasks].iter_mut() {
             if let Some(error) = worker.err.take() {
                 return Err(error);
             }
         }
-        let rho_data = rho
-            .host_data_mut()
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+        let rho_data = rho.host_data_mut().map_err(PlanewaveError::Tensor)?;
         for (idx, value) in rho_data[..needed_density].iter_mut().enumerate() {
             let mut sum = T::zero();
             for worker in self.workers[..tasks].iter() {
@@ -708,6 +746,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         block: &WaveBlock<T>,
         out: &mut TypedTensor<Complex<T>>,
     ) -> Result<(), PlanewaveError> {
+        self.check_engine_width(engine)?;
         self.validate_block(block)?;
         let spinor = block.spinor();
         let dims = self.coarse.dims();
@@ -719,33 +758,34 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         }
         let shape_len = shape_slice.len();
         let band_max = block.data().shape()[2];
+        let n_slots = block.slots().len();
         if shape_len != 6
             || shape[0] != dims[0]
             || shape[1] != dims[1]
             || shape[2] != dims[2]
             || shape[3] != spinor
             || shape[4] < band_max
-            || shape[5] != self.slots.len()
+            || shape[5] != n_slots
         {
             return Err(PlanewaveError::ShapeMismatch {
                 what: "expand_block output shape",
-                expected: dims[0] * dims[1] * dims[2] * spinor * band_max * self.slots.len(),
+                expected: dims[0] * dims[1] * dims[2] * spinor * band_max * n_slots,
                 actual: out.n_elements(),
             });
         }
-        let out_data = out
-            .host_data_mut()
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+        let out_data = out.host_data_mut().map_err(PlanewaveError::Tensor)?;
         out_data.fill(Complex::new(T::zero(), T::zero()));
-        self.ensure_workers(1);
         let worker = &mut self.workers[0];
         let psi_data = block.data_slice();
         let g_max = block.data().shape()[0];
         let band_local_max = block.data().shape()[2];
         let band_out = shape[4];
-        for slot_index in 0..self.slots.len() {
-            let map = self.maps[slot_index].as_ref();
-            let g_local = block.g_owner().local_slot(slot_index);
+        for (slot_index, id) in block.slots().iter().enumerate() {
+            let map = self
+                .maps
+                .get(id)
+                .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+            let g_local = block.g_owner().local_slot(*id)?;
             let n_g_local = block.n_g()[slot_index];
             for band in 0..block.band_local(slot_index) {
                 let needed = box_len * spinor;
@@ -791,37 +831,40 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         input: &TypedTensor<Complex<T>>,
         block: &mut WaveBlock<T>,
     ) -> Result<(), PlanewaveError> {
+        self.check_engine_width(engine)?;
         self.validate_block(block)?;
         let spinor = block.spinor();
         let dims = self.coarse.dims();
         let box_len = self.coarse.len();
         let shape = input.shape();
         let band_max = block.data().shape()[2];
+        let n_slots = block.slots().len();
         if shape.len() != 6
             || shape[0] != dims[0]
             || shape[1] != dims[1]
             || shape[2] != dims[2]
             || shape[3] != spinor
             || shape[4] < band_max
-            || shape[5] != self.slots.len()
+            || shape[5] != n_slots
         {
             return Err(PlanewaveError::ShapeMismatch {
                 what: "gather_block input shape",
-                expected: dims[0] * dims[1] * dims[2] * spinor * band_max * self.slots.len(),
+                expected: dims[0] * dims[1] * dims[2] * spinor * band_max * n_slots,
                 actual: input.n_elements(),
             });
         }
-        let input_data = input
-            .as_slice()
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
-        self.ensure_workers(1);
+        let input_data = input.as_slice().map_err(PlanewaveError::Tensor)?;
         let worker = &mut self.workers[0];
         let band_out = shape[4];
         let g_max = block.data().shape()[0];
         let band_local_max = block.data().shape()[2];
-        for slot_index in 0..self.slots.len() {
-            let map = self.maps[slot_index].as_ref();
-            let g_local = block.g_owner().local_slot(slot_index).to_vec();
+        let block_slots = block.slots().to_vec();
+        for (slot_index, id) in block_slots.iter().enumerate() {
+            let map = self
+                .maps
+                .get(id)
+                .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+            let g_local = block.g_owner().local_slot(*id)?.to_vec();
             let n_g_local = block.n_g()[slot_index];
             for band in 0..block.band_local(slot_index) {
                 let needed = box_len * spinor;
@@ -871,7 +914,7 @@ pub(crate) fn tensor_write_c64<'a>(
         stride *= extent as isize;
     }
     let view = TypedTensorViewMut::<Complex64>::from_slice(shape, &strides[..shape.len()], 0, data)
-        .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+        .map_err(PlanewaveError::Tensor)?;
     Ok(TensorWrite::from_view(TensorViewMut::C64(view)))
 }
 
@@ -992,10 +1035,10 @@ impl DenseFft {
         let box_len = self.box_.len();
         let g_data = g
             .as_slice()
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         let r_data = r
             .host_data_mut()
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         let needed = box_len * ncomp;
         self.buf[..needed].fill(Complex64::new(0.0, 0.0));
         let n_g = self.map.sphere().len();
@@ -1010,7 +1053,7 @@ impl DenseFft {
         let write = tensor_write_c64(&shape, &mut self.buf[..needed])?;
         self.executor
             .ifftn_in_place(write, &self.inv, engine)
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         for (index, value) in r_data[..needed].iter_mut().enumerate() {
             *value = self.buf[index].re;
         }
@@ -1028,10 +1071,10 @@ impl DenseFft {
         let box_len = self.box_.len();
         let r_data = r
             .as_slice()
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         let g_data = g
             .host_data_mut()
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         let needed = box_len * ncomp;
         for (index, &value) in r_data[..needed].iter().enumerate() {
             self.buf[index] = Complex64::new(value, 0.0);
@@ -1041,7 +1084,7 @@ impl DenseFft {
         let write = tensor_write_c64(&shape, &mut self.buf[..needed])?;
         self.executor
             .fftn_in_place(write, &self.fwd, engine)
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         let n_g = self.map.sphere().len();
         for row in 0..n_g {
             let box_index = self.map.box_index(row);

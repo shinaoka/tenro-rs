@@ -99,7 +99,7 @@ impl FftBox {
 }
 
 /// Integer G sphere (or k+G sphere) stored in canonical `(g2, g1, g0)` order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sphere {
     k_frac: [f64; 3],
     mode: GSphere,
@@ -260,13 +260,19 @@ pub struct SphereBoxMap {
 
 impl SphereBoxMap {
     /// Coarse-box map: every difference of two retained wavefunction components
-    /// must be strictly inside the box. For RealGamma the difference is taken
-    /// over the full ±G set.
+    /// must be strictly inside the box. A Full sphere retains only its stored
+    /// `k + G` set; a RealGamma sphere stands for the full ±G set, so its
+    /// partners are included in the difference rule.
     pub fn coarse(sphere: Arc<Sphere>, box_: FftBox) -> Result<Self, PlanewaveError> {
         let mut min = [i32::MAX; 3];
         let mut max = [i32::MIN; 3];
+        let signs: &[i32] = if sphere.mode() == GSphere::RealGamma {
+            &[1, -1]
+        } else {
+            &[1]
+        };
         for &g in sphere.g_vecs() {
-            for sign in [1i32, -1] {
+            for &sign in signs {
                 for axis in 0..3 {
                     let value = sign * g[axis];
                     min[axis] = min[axis].min(value);
@@ -369,25 +375,41 @@ impl SphereBoxMap {
     }
 }
 
-/// Explicit G ownership map per slot.
+/// Explicit G ownership map, indexed by [`KsId`] rather than slot position.
+///
+/// One map can serve every block of a k group, including a block that holds only
+/// a subset of its slots.
 #[derive(Clone, Debug)]
 pub struct GMap {
+    slots: Vec<KsId>,
     local: Vec<Vec<usize>>,
     owner: Vec<Vec<usize>>,
+    index: BTreeMap<KsId, usize>,
     pg: usize,
     rank_g: usize,
 }
 
 impl GMap {
-    /// Partition each slot's G vectors over the `P_G` process columns.
+    /// Partition each `(KsId, sphere)` entry's G vectors over the `P_G` process
+    /// columns.
     ///
     /// Whole sticks (fixed `(g1, g2)`) are balanced by weight, deterministically.
-    pub fn partition(spheres: &[Arc<Sphere>], grid: &ProcessGrid) -> Result<Self, PlanewaveError> {
+    pub fn partition(
+        slots: &[(KsId, Arc<Sphere>)],
+        grid: &ProcessGrid,
+    ) -> Result<Self, PlanewaveError> {
         let pg = grid.pg();
         let rank_g = grid.rank_g();
-        let mut local = Vec::with_capacity(spheres.len());
-        let mut owner = Vec::with_capacity(spheres.len());
-        for sphere in spheres {
+        let mut ids = Vec::with_capacity(slots.len());
+        let mut locals = Vec::with_capacity(slots.len());
+        let mut owners = Vec::with_capacity(slots.len());
+        let mut index = BTreeMap::new();
+        for (id, sphere) in slots {
+            if index.insert(*id, ids.len()).is_some() {
+                return Err(PlanewaveError::InvalidData {
+                    what: "duplicate KsId in GMap",
+                });
+            }
             let mut sticks: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
             for (global, &g) in sphere.g_vecs().iter().enumerate() {
                 sticks.entry((g[2], g[1])).or_default().push(global);
@@ -419,40 +441,55 @@ impl GMap {
             for list in per_rank.iter_mut() {
                 list.sort_unstable();
             }
-            local.push(per_rank[rank_g].clone());
-            owner.push(slot_owner);
+            ids.push(*id);
+            locals.push(per_rank[rank_g].clone());
+            owners.push(slot_owner);
         }
         Ok(Self {
-            local,
-            owner,
+            slots: ids,
+            local: locals,
+            owner: owners,
+            index,
             pg,
             rank_g,
         })
     }
 
-    /// Local row to global G index per slot on this rank.
-    pub fn local(&self) -> &[Vec<usize>] {
-        &self.local
+    /// Slot identities stored in this map, in partition order.
+    pub fn slots(&self) -> &[KsId] {
+        &self.slots
     }
 
-    /// Global G index to process-column owner per slot (same on all ranks).
-    pub fn owner(&self) -> &[Vec<usize>] {
-        &self.owner
+    /// Local row to global G index for `id`, or `None` when absent.
+    pub fn local(&self, id: KsId) -> Option<&[usize]> {
+        self.index.get(&id).map(|&slot| self.local[slot].as_slice())
     }
 
-    /// Local list for one slot.
-    pub fn local_slot(&self, slot: usize) -> &[usize] {
-        &self.local[slot]
+    /// Global G index to process-column owner for `id`, or `None` when absent.
+    pub fn owner(&self, id: KsId) -> Option<&[usize]> {
+        self.index
+            .get(&id)
+            .map(|&slot| self.owner[slot].as_slice())
     }
 
-    /// Owner table for one slot.
-    pub fn owner_slot(&self, slot: usize) -> &[usize] {
-        &self.owner[slot]
+    /// Local list for one slot identity.
+    pub fn local_slot(&self, id: KsId) -> Result<&[usize], PlanewaveError> {
+        self.local(id).ok_or(PlanewaveError::MissingKsId { id })
     }
 
-    /// Number of slots.
+    /// Owner table for one slot identity.
+    pub fn owner_slot(&self, id: KsId) -> Result<&[usize], PlanewaveError> {
+        self.owner(id).ok_or(PlanewaveError::MissingKsId { id })
+    }
+
+    /// Whether the map contains `id`.
+    pub fn contains(&self, id: KsId) -> bool {
+        self.index.contains_key(&id)
+    }
+
+    /// Number of stored slot identities.
     pub fn n_slots(&self) -> usize {
-        self.local.len()
+        self.slots.len()
     }
 
     /// Number of process columns along G.
@@ -476,6 +513,9 @@ pub struct BandEntry {
 }
 
 /// Explicit block-cyclic band ownership map per slot.
+///
+/// Global band ids are stable column indices. For a basis block the global
+/// band id is the basis column index.
 #[derive(Clone, Debug)]
 pub struct BandMap {
     global: Vec<Vec<BandEntry>>,
@@ -598,6 +638,54 @@ impl BandMap {
         Ok(())
     }
 
+    /// Append `count` new global band columns to a slot.
+    ///
+    /// New global band ids continue from the current table length; their owners
+    /// follow the stored block-cyclic division. For a basis block the global
+    /// band id is the basis column index.
+    pub fn append(&mut self, slot: usize, count: usize) -> Result<(), PlanewaveError> {
+        let pb = self.pb;
+        let rank_b = self.rank_b;
+        let block_size = self.block_size;
+        let n_slots = self.global.len();
+        let entries = self
+            .global
+            .get_mut(slot)
+            .ok_or(PlanewaveError::InvalidSlot { slot, slots: n_slots })?;
+        let start = entries.len();
+        let local = &mut self.local[slot];
+        for offset in 0..count {
+            let band = start + offset;
+            let owner = (band / block_size) % pb;
+            entries.push(BandEntry {
+                owner,
+                locked: false,
+            });
+            if owner == rank_b {
+                local.push(band);
+            }
+        }
+        Ok(())
+    }
+
+    /// Release the lock of one global band.
+    pub fn unlock(&mut self, slot: usize, band: usize) -> Result<(), PlanewaveError> {
+        self.lock(slot, band, false)
+    }
+
+    /// Remove one slot from the map, shifting later slots down.
+    pub fn remove_slot(&mut self, slot: usize) -> Result<(), PlanewaveError> {
+        if slot >= self.global.len() {
+            return Err(PlanewaveError::InvalidSlot {
+                slot,
+                slots: self.global.len(),
+            });
+        }
+        self.global.remove(slot);
+        self.local.remove(slot);
+        Ok(())
+    }
+
     /// Compact the local list of a slot to the kept global band ids owned by
     /// this column. Global ids and the global table are preserved.
     pub fn compact(&mut self, slot: usize, keep: &[usize]) -> Result<(), PlanewaveError> {
@@ -661,7 +749,7 @@ impl<T: WaveScalar> WaveBlock<T> {
             .ok_or(PlanewaveError::BoxOverflow)?;
         let zero = Complex::new(T::zero(), T::zero());
         let data = TypedTensor::from_vec_col_major(shape, vec![zero; len])
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         Self::from_data(data, slots, sphere, spinor, grid, g_owner, band_owner)
     }
 
@@ -721,19 +809,16 @@ impl<T: WaveScalar> WaveBlock<T> {
         let mut dim = Vec::with_capacity(slots.len());
         let mut n_band = Vec::with_capacity(slots.len());
         for slot in 0..slots.len() {
-            let local_g = g_owner.local_slot(slot).len();
-            let global_g = g_owner.owner_slot(slot).len();
+            let id = slots[slot];
+            let local_g = g_owner.local_slot(id)?.len();
+            let global_g = g_owner.owner_slot(id)?.len();
             let local_bands = band_owner.local_slot(slot);
-            let active = local_bands
-                .iter()
-                .filter(|&&band| !band_owner.global_slot(slot)[band].locked)
-                .count();
             n_g.push(local_g);
             dim.push(match sphere {
                 GSphere::Full => global_g * spinor,
                 GSphere::RealGamma => 2 * global_g - 1,
             });
-            n_band.push(active);
+            n_band.push(local_bands.len());
         }
         Ok(Self {
             data,
@@ -803,9 +888,19 @@ impl<T: WaveScalar> WaveBlock<T> {
         &self.dim
     }
 
-    /// Number of active (unlocked) local bands per slot.
+    /// Number of valid local band columns per slot, including locked columns.
     pub fn n_band(&self) -> &[usize] {
         &self.n_band
+    }
+
+    /// Number of unlocked local band columns of one slot, from the lock table.
+    pub fn n_unlocked(&self, slot: usize) -> usize {
+        let entries = self.band_owner.global_slot(slot);
+        self.band_owner
+            .local_slot(slot)
+            .iter()
+            .filter(|&&band| !entries[band].locked)
+            .count()
     }
 
     /// Spinor axis length (1 or 2).
@@ -813,9 +908,139 @@ impl<T: WaveScalar> WaveBlock<T> {
         self.spinor
     }
 
+    /// Fixed band capacity of the data tensor (the band axis length).
+    pub fn band_capacity(&self) -> usize {
+        self.data.shape()[2]
+    }
+
     /// Number of valid local band columns per slot (active plus locked).
     pub fn band_local(&self, slot: usize) -> usize {
         self.band_owner.local_slot(slot).len()
+    }
+
+    /// Replace the band map in place, checking that every local band width fits
+    /// the fixed band capacity. The data tensor is not reallocated or moved.
+    pub fn set_band_map(&mut self, band_owner: BandMap) -> Result<(), PlanewaveError> {
+        if band_owner.n_slots() != self.slots.len() {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "BandMap slots",
+                expected: self.slots.len(),
+                actual: band_owner.n_slots(),
+            });
+        }
+        if band_owner.gamma_pairs() != (self.sphere == GSphere::RealGamma) {
+            return Err(PlanewaveError::IncompatibleBlocks {
+                what: "band_owner gamma_pairs does not match sphere mode",
+            });
+        }
+        if band_owner.pb() != self.grid.pb() || band_owner.rank_b() != self.grid.rank_b() {
+            return Err(PlanewaveError::IncompatibleBlocks {
+                what: "BandMap grid",
+            });
+        }
+        let capacity = self.band_capacity();
+        for slot in 0..self.slots.len() {
+            let entries = band_owner.global_slot(slot);
+            let local = band_owner.local_slot(slot);
+            for &band in local {
+                if band >= entries.len() {
+                    return Err(PlanewaveError::InvalidBandId {
+                        slot,
+                        band,
+                        n_bands: entries.len(),
+                    });
+                }
+                if entries[band].owner != band_owner.rank_b() {
+                    return Err(PlanewaveError::IncompatibleBlocks {
+                        what: "BandMap local band is owned by another column",
+                    });
+                }
+            }
+            if local.len() > capacity {
+                return Err(PlanewaveError::BandCapacityExceeded {
+                    slot,
+                    needed: local.len(),
+                    capacity,
+                });
+            }
+        }
+        self.n_band = (0..self.slots.len())
+            .map(|slot| band_owner.local_slot(slot).len())
+            .collect();
+        self.band_owner = band_owner;
+        Ok(())
+    }
+
+    /// Checked in-place change of one slot's local band width.
+    ///
+    /// The width may not exceed the fixed band capacity or the slot's current
+    /// local band list. The local list keeps its first `width` global ids; use
+    /// [`Self::set_band_map`] with [`BandMap::compact`] or [`BandMap::append`]
+    /// to change which bands are local.
+    pub fn set_band_width(&mut self, slot: usize, width: usize) -> Result<(), PlanewaveError> {
+        if slot >= self.slots.len() {
+            return Err(PlanewaveError::InvalidSlot {
+                slot,
+                slots: self.slots.len(),
+            });
+        }
+        let capacity = self.band_capacity();
+        if width > capacity {
+            return Err(PlanewaveError::BandCapacityExceeded {
+                slot,
+                needed: width,
+                capacity,
+            });
+        }
+        let local_len = self.band_owner.local_slot(slot).len();
+        if width > local_len {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "WaveBlock local band width",
+                expected: local_len,
+                actual: width,
+            });
+        }
+        self.band_owner.local[slot].truncate(width);
+        self.n_band[slot] = width;
+        Ok(())
+    }
+
+    /// Remove one slot in place, shifting later slots down. The fixed G, spinor
+    /// and band axes of the data tensor stay unchanged.
+    pub fn remove_slot(&mut self, index: usize) -> Result<(), PlanewaveError> {
+        let n_slots = self.slots.len();
+        if index >= n_slots {
+            return Err(PlanewaveError::InvalidSlot {
+                slot: index,
+                slots: n_slots,
+            });
+        }
+        let shape = self.data.shape();
+        let g_max = shape[0];
+        let spinor = shape[1];
+        let band_cap = shape[2];
+        let stride = g_max * spinor * band_cap;
+        let empty = TypedTensor::from_vec_col_major([0usize; 4], Vec::new())
+            .map_err(|error| PlanewaveError::Tensor(error))?;
+        let old = std::mem::replace(&mut self.data, empty);
+        let (_, mut values) = old
+            .into_vec_col_major()
+            .map_err(|failure| PlanewaveError::Tensor(failure.into_parts().1))?;
+        if index + 1 < n_slots {
+            let start = (index + 1) * stride;
+            let end = n_slots * stride;
+            values.copy_within(start..end, index * stride);
+        }
+        values.truncate((n_slots - 1) * stride);
+        self.data =
+            TypedTensor::from_vec_col_major([g_max, spinor, band_cap, n_slots - 1], values)
+                .map_err(PlanewaveError::Tensor)?;
+        self.slots.remove(index);
+        self.n_g.remove(index);
+        self.dim.remove(index);
+        self.n_band.remove(index);
+        self.band_owner.remove_slot(index)?;
+        Ok(())
     }
 
     /// Check that two blocks can be combined (same sphere mode, spinor, slots,
@@ -844,10 +1069,14 @@ impl<T: WaveScalar> WaveBlock<T> {
                 what: "process grid",
             });
         }
-        if self.g_owner.local != other.g_owner.local || self.g_owner.owner != other.g_owner.owner {
-            return Err(PlanewaveError::IncompatibleBlocks {
-                what: "G ownership",
-            });
+        for id in &self.slots {
+            if self.g_owner.local_slot(*id)? != other.g_owner.local_slot(*id)?
+                || self.g_owner.owner_slot(*id)? != other.g_owner.owner_slot(*id)?
+            {
+                return Err(PlanewaveError::IncompatibleBlocks {
+                    what: "G ownership",
+                });
+            }
         }
         if self.band_owner.global != other.band_owner.global
             || self.band_owner.local != other.band_owner.local
@@ -894,12 +1123,10 @@ fn validate_metadata(
     if slots.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(PlanewaveError::InvalidSlots);
     }
-    if g_owner.n_slots() != slots.len() {
-        return Err(PlanewaveError::ShapeMismatch {
-            what: "GMap slots",
-            expected: slots.len(),
-            actual: g_owner.n_slots(),
-        });
+    for id in slots {
+        if !g_owner.contains(*id) {
+            return Err(PlanewaveError::MissingKsId { id: *id });
+        }
     }
     if band_owner.n_slots() != slots.len() {
         return Err(PlanewaveError::ShapeMismatch {
@@ -918,8 +1145,8 @@ fn validate_metadata(
     }
     let mut max_g = 0usize;
     let mut max_band = 0usize;
-    for slot in 0..slots.len() {
-        max_g = max_g.max(g_owner.local_slot(slot).len());
+    for (slot, id) in slots.iter().enumerate() {
+        max_g = max_g.max(g_owner.local_slot(*id)?.len());
         max_band = max_band.max(band_owner.local_slot(slot).len());
     }
     Ok((max_g, max_band))

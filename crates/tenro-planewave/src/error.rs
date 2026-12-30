@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use crate::sphere::GSphere;
+use crate::sphere::{GSphere, KsId};
 
 /// Error returned by the communicator, sphere, FFT and field modules.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum PlanewaveError {
     /// An FFT box dimension is smaller than two.
@@ -125,15 +125,36 @@ pub enum PlanewaveError {
         /// What was checked.
         what: &'static str,
     },
+    /// A slot identity has no entry in a map.
+    MissingKsId {
+        /// Missing slot identity.
+        id: KsId,
+    },
+    /// A band map needs more local band columns than the block's fixed capacity.
+    BandCapacityExceeded {
+        /// Slot index.
+        slot: usize,
+        /// Required local band columns.
+        needed: usize,
+        /// Fixed band capacity of the block.
+        capacity: usize,
+    },
+    /// A later call used an engine with a different thread-team width than the plan.
+    EngineWidthMismatch {
+        /// Width the plan was built with.
+        expected: usize,
+        /// Width of the engine supplied to the call.
+        actual: usize,
+    },
     /// A collective was called with mismatched counts or displacements.
     Comm {
         /// What is wrong.
         what: &'static str,
     },
     /// A thread-team dispatch failed.
-    ThreadPool(String),
+    ThreadPool(threadteam::Error),
     /// An underlying tenferro error.
-    Tensor(String),
+    Tensor(tenferro_tensor::Error),
 }
 
 impl fmt::Display for PlanewaveError {
@@ -210,17 +231,46 @@ impl fmt::Display for PlanewaveError {
                 write!(f, "component count must be 1, 2 or 4, got {ncomp}")
             }
             Self::InvalidData { what } => write!(f, "invalid data: {what}"),
+            Self::MissingKsId { id } => {
+                write!(f, "no entry for slot k={} spin={}", id.k, id.spin)
+            }
+            Self::BandCapacityExceeded {
+                slot,
+                needed,
+                capacity,
+            } => write!(
+                f,
+                "slot {slot} needs {needed} local band columns, capacity is {capacity}"
+            ),
+            Self::EngineWidthMismatch { expected, actual } => write!(
+                f,
+                "engine thread width {actual} differs from the plan width {expected}"
+            ),
             Self::Comm { what } => write!(f, "communicator error: {what}"),
-            Self::ThreadPool(message) => write!(f, "thread team error: {message}"),
-            Self::Tensor(message) => write!(f, "tensor error: {message}"),
+            Self::ThreadPool(error) => write!(f, "thread team error: {error}"),
+            Self::Tensor(error) => write!(f, "tensor error: {error}"),
         }
     }
 }
 
-impl std::error::Error for PlanewaveError {}
+impl std::error::Error for PlanewaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ThreadPool(error) => Some(error),
+            Self::Tensor(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<tenferro_tensor::Error> for PlanewaveError {
     fn from(error: tenferro_tensor::Error) -> Self {
-        Self::Tensor(error.to_string())
+        Self::Tensor(error)
+    }
+}
+
+impl From<threadteam::Error> for PlanewaveError {
+    fn from(error: threadteam::Error) -> Self {
+        Self::ThreadPool(error)
     }
 }

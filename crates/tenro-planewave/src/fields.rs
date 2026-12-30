@@ -54,7 +54,7 @@ impl RealField {
         let dims = box_.dims();
         let shape = [dims[0], dims[1], dims[2], ncomp];
         let data = TypedTensor::from_vec_col_major(shape, vec![0.0f64; box_.len() * ncomp])
-            .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+            .map_err(PlanewaveError::Tensor)?;
         Ok(Self { box_, data })
     }
 
@@ -133,7 +133,7 @@ impl GField {
             [sphere.len(), ncomp],
             vec![Complex64::new(0.0, 0.0); sphere.len() * ncomp],
         )
-        .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+        .map_err(PlanewaveError::Tensor)?;
         Ok(Self { sphere, data })
     }
 
@@ -183,12 +183,8 @@ pub fn g_to_real(
             actual: r.box_().len(),
         });
     }
-    if g.sphere().len() != fft.sphere().len() {
-        return Err(PlanewaveError::ShapeMismatch {
-            what: "GField sphere",
-            expected: fft.sphere().len(),
-            actual: g.sphere().len(),
-        });
+    if g.sphere().as_ref() != fft.sphere().as_ref() {
+        return Err(PlanewaveError::IncompatibleBlocks { what: "GField sphere" });
     }
     if g.ncomp() != r.ncomp() {
         return Err(PlanewaveError::ShapeMismatch {
@@ -214,12 +210,8 @@ pub fn real_to_g(
             actual: r.box_().len(),
         });
     }
-    if g.sphere().len() != fft.sphere().len() {
-        return Err(PlanewaveError::ShapeMismatch {
-            what: "GField sphere",
-            expected: fft.sphere().len(),
-            actual: g.sphere().len(),
-        });
+    if g.sphere().as_ref() != fft.sphere().as_ref() {
+        return Err(PlanewaveError::IncompatibleBlocks { what: "GField sphere" });
     }
     if g.ncomp() != r.ncomp() {
         return Err(PlanewaveError::ShapeMismatch {
@@ -390,7 +382,7 @@ impl BoxMap {
             let write = tensor_write_c64(&coarse_shape, &mut self.coarse_buf)?;
             self.executor
                 .fftn_in_place(write, &self.fwd, engine)
-                .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+                .map_err(PlanewaveError::Tensor)?;
             self.dense_buf.fill(Complex64::new(0.0, 0.0));
             for &(coarse_flat, dense_flat) in &self.pairs {
                 self.dense_buf[dense_flat] = self.coarse_buf[coarse_flat];
@@ -399,7 +391,7 @@ impl BoxMap {
             let write = tensor_write_c64(&dense_shape, &mut self.dense_buf)?;
             self.executor
                 .ifftn_in_place(write, &self.inv, engine)
-                .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+                .map_err(PlanewaveError::Tensor)?;
             for flat in 0..dense_len {
                 dense_data[flat + dense_len * comp] = self.dense_buf[flat].re;
             }
@@ -429,7 +421,7 @@ impl BoxMap {
             let write = tensor_write_c64(&dense_shape, &mut self.dense_buf)?;
             self.executor
                 .fftn_in_place(write, &self.fwd, engine)
-                .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+                .map_err(PlanewaveError::Tensor)?;
             self.coarse_buf.fill(Complex64::new(0.0, 0.0));
             for &(coarse_flat, dense_flat) in &self.pairs {
                 self.coarse_buf[coarse_flat] = self.dense_buf[dense_flat];
@@ -438,7 +430,7 @@ impl BoxMap {
             let write = tensor_write_c64(&coarse_shape, &mut self.coarse_buf)?;
             self.executor
                 .ifftn_in_place(write, &self.inv, engine)
-                .map_err(|error| PlanewaveError::Tensor(error.to_string()))?;
+                .map_err(PlanewaveError::Tensor)?;
             for flat in 0..coarse_len {
                 coarse_data[flat + coarse_len * comp] = self.coarse_buf[flat].re;
             }

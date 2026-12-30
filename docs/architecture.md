@@ -99,13 +99,14 @@ pub struct WaveBlock<T> {
     data: Tensor<Complex<T>>, sphere: GSphere,
     slots: Vec<KsId>,        // which k and spin each slot holds
     grid: Arc<ProcessGrid>,  // row and column communicators; 1 x 1 in a serial run
-    g_owner: Arc<GMap>,      // global index of each local row, per slot
+    g_owner: Arc<GMap>,      // global index of each local row, indexed by KsId (not slot position)
     band_owner: BandMap,     // global identity of each local band, per slot (block-cyclic). The table of all bands with
                              // owner and lock state is the same on all ranks of the k group; the list of local bands
-                             // only within a column. `apply` keeps the map, `rotate` takes the map of its output
+                             // only within a column. `apply` keeps the map, `rotate` takes the map of its output.
+                             // For a basis block the global band id is the basis column index.
     n_g: Vec<usize>,         // rows on this rank per slot; the rest is padding
     dim: Vec<usize>,         // independent coefficients over all ranks per slot
-    n_band: Vec<usize>,      // active bands on this rank per slot
+    n_band: Vec<usize>,      // valid local band columns per slot, including locked ones; unlocked count is n_unlocked(s)
 }
 
 /// On-site matrices of all atoms of one species: [pair, component, atom], pairs packed (i <= j).

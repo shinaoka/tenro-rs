@@ -194,6 +194,7 @@ struct SimulatedGroup {
     mailboxes_c64: Vec<Vec<Mutex<Vec<Complex64>>>>,
     mailboxes_f64: Vec<Vec<Mutex<Vec<f64>>>>,
     reduce_sum: Mutex<Vec<Vec<f64>>>,
+    reduce_sum_len: Mutex<Vec<Option<usize>>>,
     reduce_max: Mutex<Vec<f64>>,
 }
 
@@ -217,6 +218,7 @@ impl SimulatedGroup {
             mailboxes_c64,
             mailboxes_f64,
             reduce_sum: Mutex::new(vec![Vec::new(); size]),
+            reduce_sum_len: Mutex::new(vec![None; size]),
             reduce_max: Mutex::new(vec![f64::NEG_INFINITY; size]),
         })
     }
@@ -368,6 +370,66 @@ impl Comm for SimulatedComm {
     }
 
     fn all_reduce_sum_f64(&self, data: &mut [f64]) -> Result<(), PlanewaveError> {
+        // Announce this rank's length first, so all ranks agree on whether the
+        // call is well formed before touching the shared slots.
+        {
+            let mut lengths = self
+                .group
+                .reduce_sum_len
+                .lock()
+                .map_err(|_| PlanewaveError::Comm {
+                    what: "simulated reduce mutex poisoned",
+                })?;
+            lengths[self.rank] = Some(data.len());
+        }
+        self.group.barrier.wait();
+        let agreed = {
+            let lengths = self
+                .group
+                .reduce_sum_len
+                .lock()
+                .map_err(|_| PlanewaveError::Comm {
+                    what: "simulated reduce mutex poisoned",
+                })?;
+            let first = lengths[0];
+            if first.is_some() && lengths.iter().all(|&len| len == first) {
+                first
+            } else {
+                None
+            }
+        };
+        if agreed != Some(data.len()) {
+            return Err(PlanewaveError::Comm {
+                what: "all_reduce_sum_f64 length differs between ranks",
+            });
+        }
+        // Drop stale slots from a previous call of a different length. All ranks
+        // clear before the next barrier, so no rank can overwrite a fresh slot.
+        let stale = {
+            let slots = self
+                .group
+                .reduce_sum
+                .lock()
+                .map_err(|_| PlanewaveError::Comm {
+                    what: "simulated reduce mutex poisoned",
+                })?;
+            slots
+                .iter()
+                .any(|slot| !slot.is_empty() && slot.len() != data.len())
+        };
+        if stale {
+            let mut slots = self
+                .group
+                .reduce_sum
+                .lock()
+                .map_err(|_| PlanewaveError::Comm {
+                    what: "simulated reduce mutex poisoned",
+                })?;
+            for slot in slots.iter_mut() {
+                slot.clear();
+            }
+        }
+        self.group.barrier.wait();
         {
             let mut slots = self
                 .group
@@ -376,23 +438,10 @@ impl Comm for SimulatedComm {
                 .map_err(|_| PlanewaveError::Comm {
                     what: "simulated reduce mutex poisoned",
                 })?;
-            if slots
-                .iter()
-                .any(|slot| !slot.is_empty() && slot.len() != data.len())
-            {
-                return Err(PlanewaveError::Comm {
-                    what: "all_reduce_sum_f64 length differs between ranks",
-                });
-            }
             if slots[self.rank].len() != data.len() {
                 slots[self.rank] = data.to_vec();
             } else {
                 slots[self.rank].copy_from_slice(data);
-            }
-            for slot in slots.iter_mut() {
-                if slot.is_empty() && data.is_empty() {
-                    // nothing to do
-                }
             }
         }
         self.group.barrier.wait();
