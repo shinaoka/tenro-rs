@@ -1571,6 +1571,8 @@ dependencies = [
 name = "tenro"
 version = "0.1.0"
 dependencies = [
+ "tenferro-cpu",
+ "tenferro-tensor",
  "tenro-atomdata",
  "tenro-crystal",
  "tenro-onsite",

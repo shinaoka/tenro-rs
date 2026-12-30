@@ -18,9 +18,9 @@ mod scalar;
 pub mod sphere;
 
 pub use comm::{Comm, ProcessGrid, SerialComm, SimulatedComm};
+pub use density::Density;
 pub use error::PlanewaveError;
 pub use fft::{DenseFft, DenseLayout, WavefunctionFft};
-pub use density::Density;
 pub use fields::{BoxMap, GField, RealField, g_to_real, real_to_g};
 pub use scalar::WaveScalar;
 pub use sphere::{

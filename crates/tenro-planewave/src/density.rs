@@ -45,8 +45,8 @@ struct GatherState<T: WaveScalar> {
 }
 
 enum Kernel<T: WaveScalar> {
-    Direct(WavefunctionFft<T>),
-    Gather(GatherState<T>),
+    Direct(Box<WavefunctionFft<T>>),
+    Gather(Box<GatherState<T>>),
 }
 
 /// Smooth valence density plan on the coarse and dense boxes.
@@ -102,7 +102,7 @@ impl<T: WaveScalar> Density<T> {
                 maps,
                 batch_size,
             )?;
-            Kernel::Direct(fft)
+            Kernel::Direct(Box::new(fft))
         } else {
             let mut map_by_slot: BTreeMap<KsId, Arc<SphereBoxMap>> = BTreeMap::new();
             for (id, map) in &maps {
@@ -117,17 +117,10 @@ impl<T: WaveScalar> Density<T> {
             let pg = grid.pg();
             let rank_g = grid.rank_g();
             for id in &slots {
-                let map = map_by_slot
-                    .get(id)
-                    .ok_or(PlanewaveError::InvalidData {
-                        what: "missing SphereBoxMap for a slot",
-                    })?;
+                let map = map_by_slot.get(id).ok_or(PlanewaveError::InvalidData {
+                    what: "missing SphereBoxMap for a slot",
+                })?;
                 let sphere = Arc::clone(map.sphere());
-                if sphere.mode() != GSphere::Full {
-                    return Err(PlanewaveError::Unsupported {
-                        what: "RealGamma density (step 2b.2)",
-                    });
-                }
                 let owner = g_map.owner_slot(*id)?;
                 if owner.len() != sphere.len() {
                     return Err(PlanewaveError::ShapeMismatch {
@@ -173,7 +166,7 @@ impl<T: WaveScalar> Density<T> {
                 maps,
                 batch_size,
             )?;
-            Kernel::Gather(GatherState {
+            Kernel::Gather(Box::new(GatherState {
                 pg,
                 rank_g,
                 slots: slots.clone(),
@@ -186,7 +179,7 @@ impl<T: WaveScalar> Density<T> {
                 slot_owners,
                 send_buf: Vec::new(),
                 recv_buf: Vec::new(),
-            })
+            }))
         };
         let local_weights = vec![Vec::new(); slots.len()];
         Ok(Self {
@@ -395,7 +388,8 @@ impl<T: WaveScalar> Density<T> {
             *dst = value.to_f64();
         }
         if grid.pg() > 1 {
-            grid.column().all_reduce_sum_f64(&mut reduce_buf[..needed])?;
+            grid.column()
+                .all_reduce_sum_f64(&mut reduce_buf[..needed])?;
         }
         if grid.pb() > 1 {
             grid.row().all_reduce_sum_f64(&mut reduce_buf[..needed])?;
@@ -447,10 +441,7 @@ impl<T: WaveScalar> Density<T> {
 }
 
 impl<T: WaveScalar> GatherState<T> {
-    fn ensure_serial_block(
-        &mut self,
-        psi: &WaveBlock<T>,
-    ) -> Result<(), PlanewaveError> {
+    fn ensure_serial_block(&mut self, psi: &WaveBlock<T>) -> Result<(), PlanewaveError> {
         let spinor = psi.spinor();
         let slots_len = self.slots.len();
         for slot in 0..slots_len {
@@ -534,11 +525,9 @@ impl<T: WaveScalar> GatherState<T> {
             serial_weights,
             ..
         } = self;
-        let serial_block = serial_block
-            .as_mut()
-            .ok_or(PlanewaveError::InvalidData {
-                what: "serial density block",
-            })?;
+        let serial_block = serial_block.as_mut().ok_or(PlanewaveError::InvalidData {
+            what: "serial density block",
+        })?;
         let serial_shape = serial_block.data().shape();
         let g_max_serial = serial_shape[0];
         let band_cap_serial = serial_shape[2];
@@ -565,9 +554,7 @@ impl<T: WaveScalar> GatherState<T> {
                     for spin_axis in 0..spinor {
                         for row in 0..local_g {
                             let src = row
-                                + g_max_orig
-                                    * (spin_axis
-                                        + spinor * (band + band_cap_orig * slot));
+                                + g_max_orig * (spin_axis + spinor * (band + band_cap_orig * slot));
                             let value = block_data[src];
                             send_buf[base + row + local_g * spin_axis] =
                                 Complex64::new(value.re.to_f64(), value.im.to_f64());
@@ -594,13 +581,10 @@ impl<T: WaveScalar> GatherState<T> {
                             let global_g = list[k];
                             let dst = global_g
                                 + g_max_serial
-                                    * (spin_axis
-                                        + spinor * (band + band_cap_serial * slot));
+                                    * (spin_axis + spinor * (band + band_cap_serial * slot));
                             let value = recv_buf[offset + k + n_src_g * spin_axis];
-                            serial_data[dst] = Complex::new(
-                                T::from_f64(value.re),
-                                T::from_f64(value.im),
-                            );
+                            serial_data[dst] =
+                                Complex::new(T::from_f64(value.re), T::from_f64(value.im));
                         }
                     }
                 }
@@ -621,12 +605,10 @@ impl<T: WaveScalar> GatherState<T> {
         let spinor = psi.spinor();
         let (max_send, max_recv) = self.update_counts(spinor);
         if self.send_buf.len() < max_send {
-            self.send_buf
-                .resize(max_send, Complex64::new(0.0, 0.0));
+            self.send_buf.resize(max_send, Complex64::new(0.0, 0.0));
         }
         if self.recv_buf.len() < max_recv {
-            self.recv_buf
-                .resize(max_recv, Complex64::new(0.0, 0.0));
+            self.recv_buf.resize(max_recv, Complex64::new(0.0, 0.0));
         }
         let total_local_bands: usize = (0..self.slots.len()).map(|s| psi.band_local(s)).sum();
         if total_local_bands > 0 {

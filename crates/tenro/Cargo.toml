@@ -24,5 +24,9 @@ tenro-planewave = { path = "../tenro-planewave" }
 name = "tenro-cli"
 path = "src/bin/tenro-cli.rs"
 
+[dev-dependencies]
+tenferro-cpu = { workspace = true, features = ["dtype-c64", "dtype-f64"] }
+tenferro-tensor = { workspace = true }
+
 [lints]
 workspace = true
