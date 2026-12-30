@@ -8,9 +8,39 @@
 | 2 | One GPU | the whole calculation on one device, one process |
 | Last, if needed | Several GPUs in one calculation | MPI, with GPU support added to pencil-rs |
 
-The main use is many small calculations. A machine with several GPUs then runs one calculation per GPU, which needs no
+Two uses are served (decision 2): many calculations of 32 to 128 atoms, for example as data for machine learning, and large cells with defects or interfaces. For the first, a machine with several GPUs runs one calculation per GPU, which needs no
 communication between devices. Layouts are chosen for the first two targets from the start; kernels are written for the CPU first.
-Large systems on several GPUs come last. They reuse the distribution over ranks below, with device buffers in the exchanges.
+Large systems on several GPUs come last (decision 5; see the open point below). They reuse the distribution over ranks below, with device buffers in the exchanges.
+
+### Target sizes
+
+Named by the maintainer (decision 19). The main target is 100 to 1,000 atoms; the design must hold up to 4,000.
+
+| | S | M | L | XL | XXL |
+|---|---|---|---|---|---|
+| Atoms | 32 | 128 | 512 | 1,024 | 4,096 |
+| Bands | 160 | 640 | 2,560 | 5,120 | 20,480 |
+| k points calculated | 32 | 8 | 2 | 1 | 1 |
+| CPU nodes | 1 | 1 | 1–4 | 4–16 | 32–128 |
+| GPUs | 1 | 1 | 1–4 | 4–16 | 32–128 |
+| Priority | high | highest | highest | highest | medium |
+| Use | bulk | materials search | defects, surfaces | interfaces, batteries | large-scale research |
+
+The bands are estimates for 8 valence electrons per atom, no spin polarization and 25 % empty bands. **Open:** several GPUs for L and XL with the highest priority do not agree with decision 5 and stage 5 (one GPU); the maintainer decides.
+
+First estimates (`scripts/size-model.py`): 135 bohr³ per atom, cutoff 50 Ry, 13 projectors per atom, complex f64, subspace of 2 $N_b$ with ψ, Hψ and Sψ, one k point, real Γ for XL and XXL. They leave out the work space and the dense fields. Step 0.14 replaces them.
+
+| | plane waves | FFT box | basis block in the solver | projectors | one subspace matrix |
+|---|---|---|---|---|---|
+| S | 2.6e+04 | 73³ | 0.396 GB | 0.172 GB | 0.0016 GB |
+| M | 1.0e+05 | 116³ | 6.34 GB | 2.75 GB | 0.026 GB |
+| L | 4.1e+05 | 185³ | 101 GB | 43.9 GB | 0.42 GB |
+| XL | 8.3e+05 | 233³ | 203 GB | 87.9 GB | 0.84 GB |
+| XXL | 3.3e+06 | 369³ | 3.25e+03 GB | 1.41e+03 GB | 13 GB |
+
+- **XXL: a column inside one node cannot hold stored projectors** (1.4 TB for the column, hence for the node, whatever the number of nodes). There, the projectors are generated in chunks, or a column spans several nodes and the FFT layout inside it keeps the FFTs local where possible. Both are compared in step 0.14. For XL the 88 GB per column are near the limit of a node.
+- **XXL: subspace matrices are never replicated** (13 GB each). XL can still replicate them only with few ranks per node.
+- **S and M** fit in one node or one GPU; there the k points, threads and batches decide, not the process grid.
 
 ## Where the time goes
 
@@ -99,7 +129,7 @@ The two fractions are averages for balanced parts, full complex states and a sph
 
 **What this gains and what it costs.**
 
-- A column inside one node keeps FFTs and projector sums off the network. In exchange, Gram matrices and rotations move panels of bands between nodes. For a division over G only it is the other way round. The best shape depends on the size; it is a run parameter with a default from the model of step 0.14.
+- Where the memory allows it, a column inside one node keeps FFTs and projector sums off the network. In exchange, Gram matrices and rotations move panels of bands between nodes. For a division over G only it is the other way round. The best shape depends on the size; it is a run parameter with a default from the model of step 0.14.
 - **Projectors are copied along a row:** a rank stores $N_G N_p/P_G$ coefficients, whatever $P_b$ is. This can be the largest part of the memory for small $P_G$. They are held in chunks of atoms and regenerated where memory requires it.
 - **Locked bands** leave columns with unequal work if bands are divided in contiguous parts. Bands are therefore divided block-cyclically; when a block is compacted, its bands are divided again and the cost of that is counted.
 - **Balance over G** is by weight, with whole FFT columns kept together where the FFT layout needs them. The largest and smallest load per rank and node are reported, also for skewed cells and the half sphere at Γ.
