@@ -150,7 +150,7 @@ Decisions 20 and 21. The equations are in the book (Eigensolver and SCF; Operati
 **Solver.** `eigen` takes start vectors, the number of requested states and tolerances, and returns Ritz values, vectors, residual norms and a convergence status for each band.
 
 - For the basis V it keeps HV and, if S ≠ 1, SV, and rotates the three sets with the same Z. The projected overlap is left out only while the basis is orthonormal to the required tolerance.
-- Band identities survive soft locking, restart and warm start. Work and exchanges use the actual number of unlocked bands.
+- Band identities survive soft locking, restart and warm start. Only the corrections (residual, preconditioner, H and S on new vectors) use the number of unlocked bands. Gram matrices, the projected problem and rotations use the real widths of the basis and of the output; softly locked vectors are part of them.
 
 **Who owns what.**
 
@@ -158,7 +158,7 @@ Decisions 20 and 21. The equations are in the book (Eigensolver and SCF; Operati
 |---|---|
 | slots, `GMap`, `BandMap`, lock state, Γ conventions, lifetimes of the workspaces, the adapter | products AB and AᴴB with their schedules, the dense eigensolver, tiles and MPI buffers |
 
-- The adapter builds one global numbering of the rows of a slot (valid G rows and spinor components, no padding), the same for both operands. It lends the local storage where strides, owners and tile edges fit, and packs into bounded tiles otherwise. Shapes, tiles and grid are checked on all ranks before a call.
+- The adapter builds one global numbering of the rows of a slot (valid G rows and spinor components, no padding), the same for both operands. It lends the local storage where strides, owners and tile edges fit, and packs into bounded tiles otherwise.
 - With $D$ the global number of coefficients and $p$, $q$ the actual widths:
 
 | Operation | Call | Result |
@@ -167,6 +167,15 @@ Decisions 20 and 21. The equations are in the book (Eigensolver and SCF; Operati
 | Rotation, A[D,p] Z[p,q] | `gemm` | same rows as A, columns as in the target map |
 | Dense solve | generalized or standard Hermitian solver | Z stays in tiles until the rotation |
 
+- Conditions of the two calls, checked on all ranks before each of them. All operands lie on the same product grid.
+
+| | same tiles **and** owners | same tiles |
+|---|---|---|
+| `gemm_adjoint_left`, C = AᴴB | rows of A and B; columns of B and C | columns of A with rows of C |
+| `gemm`, X = AZ | rows of A and X; columns of Z and X | columns of A with rows of Z |
+
+  With the lower triangle only, C is square and its row and column tiles agree.
+- Bands left after locking or compaction, or another order of the output, can break these conditions. Then the adapter moves the operand to a compatible division of the bands on the product grid, within a bounded buffer, and moves the result to the map that `rotate` was given. Z comes from the solver grid to the product grid before `gemm`.
 - S enters through the operand SV and is never applied again inside `gram`. For the half sphere at Γ the real inner product of the book is used, with each weight once, and not a complex AᴴB on the stored half.
 - Gram uses the full output. The output of the lower triangle only is used after it has been validated for a proven Hermitian result.
 - The solver grid may be smaller than the process grid. All ranks of the k group take part in the transfers, in the same order. Where memory permits, the tiles of Z are transferred once for V, HV and SV. For large cases no rank holds a full H, S or Z.
