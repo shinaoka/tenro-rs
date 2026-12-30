@@ -170,8 +170,6 @@ fn dense_h_slot(
     if let Some(fields) = potential4 {
         // fields are already real-space component tensors; direct Fourier sums
         // on the coarse box give their matrix elements.
-        let [n0, n1, n2] = [0usize, 0, 0];
-        let _ = (n0, n1, n2);
         let shape = fields[0].shape();
         let box_len = shape[0] * shape[1] * shape[2];
         let fdata: Vec<&[f64]> = fields
@@ -208,11 +206,11 @@ fn dense_h_slot(
                     [v0 + vz, vx - Complex64::new(0.0, 1.0) * vy],
                     [vx + Complex64::new(0.0, 1.0) * vy, v0 - vz],
                 ];
-                for sa in 0..2 {
-                    for sb in 0..2 {
+                for (sa, row_blocks) in blocks.iter().enumerate() {
+                    for (sb, &block) in row_blocks.iter().enumerate() {
                         let row = gi + n_g * sa;
                         let col = gj + n_g * sb;
-                        h[row + dim * col] += blocks[sa][sb];
+                        h[row + dim * col] += block;
                     }
                 }
             }
@@ -916,15 +914,13 @@ fn spinor_components_stay_together_with_four_component_potential() {
     let n_g = setup.spheres[0].len();
     let dim = 2 * n_g;
     let g_max = psi.data().shape()[0];
-    let band_cap = psi.data().shape()[2];
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for band in 0..2 {
         let mut psi_full = vec![Complex64::new(0.0, 0.0); dim];
         for sa in 0..2 {
             for g in 0..n_g {
-                psi_full[g + n_g * sa] =
-                    psi.data_slice()[g + g_max * (sa + 2 * (band + band_cap * 0))];
+                psi_full[g + n_g * sa] = psi.data_slice()[g + g_max * (sa + 2 * band)];
             }
         }
         let mut h_full = vec![Complex64::new(0.0, 0.0); dim];
@@ -935,7 +931,7 @@ fn spinor_components_stay_together_with_four_component_potential() {
         }
         for sa in 0..2 {
             for g in 0..n_g {
-                actual.push(h.data_slice()[g + g_max * (sa + 2 * (band + band_cap * 0))]);
+                actual.push(h.data_slice()[g + g_max * (sa + 2 * band)]);
                 expected.push(h_full[g + n_g * sa]);
             }
         }
@@ -957,8 +953,6 @@ fn spinor_components_stay_together_with_four_component_potential() {
             );
         }
     }
-    let _ = n1;
-    let _ = n2;
 }
 
 #[test]

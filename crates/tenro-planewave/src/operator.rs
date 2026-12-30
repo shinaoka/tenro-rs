@@ -637,9 +637,9 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             let n_bands = psi.band_local(slot);
             for band in 0..n_bands {
                 for spin_axis in 0..spinor {
-                    for row in 0..n_g {
+                    for (row, &kinetic_value) in kinetic.iter().take(n_g).enumerate() {
                         let index = row + g_max * (spin_axis + spinor * (band + band_cap * slot));
-                        h_data[index] = cadd(h_data[index], cscale(psi_data[index], kinetic[row]));
+                        h_data[index] = cadd(h_data[index], cscale(psi_data[index], kinetic_value));
                     }
                 }
             }
@@ -717,8 +717,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                 for &n_basis in &chunk.atom_basis {
                     if n_g > 0 && n_basis > 0 {
                         for spin_axis in 0..spinor {
-                            let psi_offset =
-                                psi_offset_base + g_max * (spin_axis + spinor * band_cap * 0);
+                            let psi_offset = psi_offset_base + g_max * spin_axis;
                             T::gemm_into(
                                 engine,
                                 [n_g, n_basis],
@@ -820,8 +819,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                     let seg_len = rows * n_bands;
                     if n_g > 0 && n_basis > 0 {
                         for spin_axis in 0..spinor {
-                            let h_offset =
-                                h_offset_base + g_max * (spin_axis + spinor * band_cap * 0);
+                            let h_offset = h_offset_base + g_max * spin_axis;
                             T::gemm_into(
                                 engine,
                                 [n_g, n_basis],
@@ -979,14 +977,15 @@ impl<T: WaveScalar> BlockOperator<T> for PlaneWaveOperator<T> {
         h: &mut TypedTensor<T>,
         s: Option<&mut TypedTensor<T>>,
     ) -> Result<(), PlanewaveError> {
-        let h_shape = h.shape().to_vec();
-        if h_shape.len() != 3 {
+        let h_shape_slice = h.shape();
+        if h_shape_slice.len() != 3 {
             return Err(PlanewaveError::ShapeMismatch {
                 what: "diagonal buffer rank",
                 expected: 3,
-                actual: h_shape.len(),
+                actual: h_shape_slice.len(),
             });
         }
+        let h_shape = [h_shape_slice[0], h_shape_slice[1], h_shape_slice[2]];
         if h_shape[1] != self.spinor {
             return Err(PlanewaveError::ShapeMismatch {
                 what: "diagonal spinor",
@@ -1001,14 +1000,14 @@ impl<T: WaveScalar> BlockOperator<T> for PlaneWaveOperator<T> {
                 actual: h_shape[2],
             });
         }
-        if let Some(s_tensor) = s.as_deref() {
-            if s_tensor.shape() != h_shape.as_slice() {
-                return Err(PlanewaveError::ShapeMismatch {
-                    what: "S diagonal buffer shape",
-                    expected: h.n_elements(),
-                    actual: s_tensor.n_elements(),
-                });
-            }
+        if let Some(s_tensor) = s.as_deref()
+            && s_tensor.shape() != h_shape
+        {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "S diagonal buffer shape",
+                expected: h.n_elements(),
+                actual: s_tensor.n_elements(),
+            });
         }
         let g_max_buf = h_shape[0];
         for id in slots {
