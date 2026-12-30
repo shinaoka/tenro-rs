@@ -46,8 +46,36 @@ fn is_stored_real_gamma_half(g: [i32; 3]) -> bool {
     g[2] > 0 || (g[2] == 0 && (g[1] > 0 || (g[1] == 0 && g[0] >= 0)))
 }
 
+fn ellipsoid_g_vecs(radii: [f64; 3]) -> Vec<[i32; 3]> {
+    let bounds = radii.map(|radius| radius.floor() as i32);
+    let mut g_vecs = Vec::new();
+    for g2 in -bounds[2]..=bounds[2] {
+        let rem2 = 1.0 - (g2 as f64 / radii[2]).powi(2);
+        if rem2 < 0.0 {
+            continue;
+        }
+        let b1 = (radii[1] * rem2.sqrt()).floor() as i32;
+        for g1 in -b1..=b1 {
+            let rem1 = rem2 - (g1 as f64 / radii[1]).powi(2);
+            if rem1 < 0.0 {
+                continue;
+            }
+            let b0 = (radii[0] * rem1.sqrt()).floor() as i32;
+            for g0 in -b0..=b0 {
+                let scaled = (g0 as f64 / radii[0]).powi(2)
+                    + (g1 as f64 / radii[1]).powi(2)
+                    + (g2 as f64 / radii[2]).powi(2);
+                if scaled <= 1.0 {
+                    g_vecs.push([g0, g1, g2]);
+                }
+            }
+        }
+    }
+    g_vecs
+}
+
 impl Geometry {
-    /// Build a synthetic sphere in a column-major box `[n0, n1, n2]`.
+    /// Build a synthetic isotropic sphere in a column-major box `[n0, n1, n2]`.
     ///
     /// For [`SphereMode::RealGamma`] the half sphere contains `G = 0` and one
     /// representative of each pair `±G`; `k` must be zero and `n_spinor` must
@@ -55,6 +83,24 @@ impl Geometry {
     pub fn new(
         box_dims: [usize; 3],
         radius: f64,
+        mode: SphereMode,
+        n_spinor: usize,
+        n_band: usize,
+        k: [f64; 3],
+    ) -> Result<Self, HpsiError> {
+        Self::with_g_radii(box_dims, [radius; 3], mode, n_spinor, n_band, k)
+    }
+
+    /// Build a synthetic ellipsoidal sphere in integer G indices:
+    /// `(g0/r0)^2 + (g1/r1)^2 + (g2/r2)^2 <= 1`. Equal radii give the same
+    /// sphere as [`Self::new`].
+    ///
+    /// For [`SphereMode::RealGamma`] the half sphere contains `G = 0` and one
+    /// representative of each pair `±G`; `k` must be zero and `n_spinor` must
+    /// be 1.
+    pub fn with_g_radii(
+        box_dims: [usize; 3],
+        radii: [f64; 3],
         mode: SphereMode,
         n_spinor: usize,
         n_band: usize,
@@ -74,8 +120,18 @@ impl Geometry {
                 return Err(HpsiError::RealGammaNeedsKZero { k });
             }
         }
+        for radius in radii {
+            if !radius.is_finite() || radius <= 0.0 {
+                return Err(tenro_bench_fft::FftBenchError::InvalidRadius { radius }.into());
+            }
+        }
 
-        let sphere = GSphere::new(box_dims, radius)?;
+        let sphere = if radii[0] == radii[1] && radii[1] == radii[2] {
+            GSphere::new(box_dims, radii[0])?
+        } else {
+            let radius = radii[0].max(radii[1]).max(radii[2]);
+            GSphere::from_g_vecs(box_dims, radius, ellipsoid_g_vecs(radii))?
+        };
         let full_g = sphere.g_vecs();
         let full_box = sphere.box_indices();
         let n_g_full = full_g.len();

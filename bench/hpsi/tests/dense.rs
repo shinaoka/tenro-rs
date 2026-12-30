@@ -393,6 +393,31 @@ fn validation_rejects_invalid_modes_and_sizes() {
 }
 
 #[test]
+fn anisotropic_sphere_matches_dense() {
+    let geometry = Geometry::with_g_radii(
+        [8, 8, 12],
+        [1.7, 1.7, 2.9],
+        SphereMode::Full,
+        1,
+        2,
+        [0.07, 0.0, -0.04],
+    )
+    .unwrap();
+    let isotropic =
+        Geometry::new([8, 8, 12], 1.7, SphereMode::Full, 1, 2, [0.07, 0.0, -0.04]).unwrap();
+    assert!(geometry.full_n_g() > isotropic.full_n_g());
+    let potential = Potential::<f64>::synthetic(&geometry, 107);
+    let projectors = Projectors::<f64>::synthetic(&geometry, 2, 2, 1, 109).unwrap();
+    let psi = WaveBlock::<f64>::synthetic(&geometry, 113);
+    let (h, s) = run_plan(&geometry, &potential, &projectors, &psi);
+    let (h_ref, s_ref) = dense_apply_f64(&geometry, &potential, &projectors, &psi).unwrap();
+    let h_err = max_abs_diff(&to_f64(&h), &h_ref);
+    let s_err = max_abs_diff(&to_f64(&s), &s_ref);
+    assert!(h_err < 1e-11, "anisotropic H max error {h_err:.3e}");
+    assert!(s_err < 1e-11, "anisotropic S max error {s_err:.3e}");
+}
+
+#[test]
 fn non_cubic_box_matches_dense() {
     let geometry =
         Geometry::new([8, 10, 12], 1.7, SphereMode::Full, 1, 2, [0.07, 0.0, -0.04]).unwrap();

@@ -221,6 +221,29 @@ fn timed_full_sphere_matches_dense_for_both_variants_and_simulated_ranks() {
 }
 
 #[test]
+fn timed_anisotropic_sphere_matches_dense() {
+    let geometry = Geometry::with_g_radii(
+        [8, 8, 12],
+        [1.7, 1.7, 2.9],
+        SphereMode::Full,
+        1,
+        3,
+        [0.13, -0.21, 0.07],
+    )
+    .unwrap();
+    check_case(
+        geometry,
+        3,
+        2,
+        2,
+        29,
+        &[FftVariant::A, FftVariant::C],
+        &[1],
+        1,
+    );
+}
+
+#[test]
 fn timed_real_gamma_matches_dense_for_both_variants_and_simulated_ranks() {
     let geometry =
         Geometry::new([8, 8, 8], 1.7, SphereMode::RealGamma, 1, 4, [0.0, 0.0, 0.0]).unwrap();

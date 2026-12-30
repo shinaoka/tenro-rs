@@ -73,18 +73,23 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
 - `src/main.rs` (`bench-hpsi`): timing driver with the three gate cases. The
   presets are provisional until T0.2 stores the gate-case sizes:
 
-  | case | box | radius | bands | atoms | channels | chunk atoms | mode |
+  | case | box | G radii | bands | atoms | channels | chunk atoms | mode |
   |---|---|---|---|---|---|---|---|
-  | `small` | 24×24×24 | 5.99 | 8 | 2 | 4 | 1 | full |
-  | `slab` | 24×24×48 | 5.99 | 12 | 8 | 4 | 4 | full |
-  | `gamma` | 64×64×64 | 15.99 | 32 | 64 | 4 | 8 | real Γ |
+  | `small` | 24×24×24 | 5.99, 5.99, 5.99 | 8 | 2 | 4 | 1 | full |
+  | `slab` | 24×24×48 | 5.99, 5.99, 11.99 | 12 | 8 | 4 | 4 | full |
+  | `gamma` | 64×64×64 | 15.99, 15.99, 15.99 | 32 | 64 | 4 | 8 | real Γ |
 
-  Every field can be overridden on the command line. Example:
+  The slab uses an ellipsoidal integer-G cutoff with the same physical cutoff
+  as the small cell and twice the cell length along the third axis. Every field
+  can be overridden on the command line (`--radius R` sets an isotropic sphere,
+  `--radii RX,RY,RZ` the ellipsoid). Example:
   `cargo run --manifest-path bench/hpsi/Cargo.toml --bin bench-hpsi -- --case small --variant a --ranks 2 --warmup 1 --iters 2`.
   Each printed part is the median over timed iterations of the maximum over
   ranks, so the parts need not add up to the printed total. The FFT
   load-imbalance wait is included in `fft` but is not printed separately. The
-  driver is double precision only.
+  driver also prints `allocations`, the maximum allocation count in one timed
+  `apply_hs` call over ranks and iterations. The driver is double precision
+  only.
 - `tests/subspace.rs` checks the subspace step against the Rayleigh–Ritz
   identities at changing sizes, with a lost rank, near the rank cutoff, and
   rejects a negative overlap eigenvalue.
@@ -92,8 +97,8 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   the maximum column count, and asserts zero allocations in the subspace loop
   over a sequence of changing sizes and the lost-rank case.
 - `tests/timed.rs` compares the timed plan with the dense reference for both
-  variants, full and real Γ modes, and 1–3 simulated ranks, and checks
-  two-thread plans including real Γ and simulated ranks with threads.
+  variants, full, anisotropic and real Γ modes, and 1–3 simulated ranks, and
+  checks two-thread plans including real Γ and simulated ranks with threads.
 - `tests/timed_alloc.rs` owns a counting global allocator and asserts zero
   allocations in `apply_hs` after warm-up with 1, 2 and 4 threads for both
   variants.
@@ -109,10 +114,6 @@ precision, full sphere and real Γ mode, and comparison with a dense matrix in
   back-projection contractions (`B D P`/`B q P`), which share the FFT variant's
   thread team; the subspace loop, the projection contractions (`B† Ψ`,
   per-atom `D P`/`q P`) and the elementwise loops stay serial.
-- The driver cannot represent a slab: the integer G sphere is isotropic and
-  limited by the shortest box edge, so the `slab` preset produces the same 895
-  G as `small`, and `--case slab --radius 11.99` is rejected with an aliasing
-  error. A non-isotropic slab sphere waits for a later geometry step.
 - Gamma projector timing uses complex GEMMs, not the planned real-GEMM packing
   of the real Γ layout; variants (a) and (c) already do the two-bands-per-FFT
   packing.
