@@ -25,7 +25,7 @@ later    spin–orbit, PAW-XML and psp8, DFT+U, hybrids; last, if needed: severa
 | T0.2 | Reference runs: scripts that build SIRIUS and run QE for the gate cases on the CPU reference machine; component values; timings and peak memory | T0.6, decision 15 | inputs, versions, energies and timings stored; a second run agrees |
 | T0.3 | FFT benchmark: whole FFTs of distributed bands with and without skipping zero columns; full box with pencil-rs; sphere columns only (simple version) | T0.1 | table of times for three box sizes and 1 to all cores, plus several ranks on one node and on at least two; without a second node only the choice for one node is made and the other stays open |
 | T0.4 | Prototype of H and S on a block with synthetic projectors on the CPU | T0.2, T0.3 | time per application compared with SIRIUS at equal sizes; agrees with a dense matrix to rounding; the subspace loop runs without allocation after warm-up, or the missing part is filed with a decision who writes it; the two best FFT variants compared on the gate machine for a small cell, the slab and the large Γ cell |
-| T0.5 | Layout decision written into `performance.md` and `decisions.md` | T0.2–T0.4 | shapes, batch sizes and thread rules fixed with the measured reasons |
+| T0.5 | Layout decision written into `performance.md` and `decisions.md` | T0.2–T0.4 | shapes, batch sizes and thread rules fixed with the measured reasons; the process grid (k groups, band groups, G vectors) justified by a model at the target size and measurements on at least two nodes, not by small boxes on one node |
 
 A GPU prototype of T0.4 is added before T0.5 if a machine is available. That work is then T5.0. Otherwise T0.5 keeps the k-block shape, and stage 5 may still change it.
 

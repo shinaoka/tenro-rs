@@ -47,11 +47,13 @@ parallel, and what must be shown before the next stage starts. If the two differ
 | 0.11 | T0.4 | `bench/hpsi`: local part, projectors, comparison with a dense matrix |
 | 0.12 | T0.4 | subspace loop with a count of allocations; the two best variants of 0.10 in H and S for the small cell, the slab and the large Γ cell; timing against SIRIUS |
 | 0.13 | T0.5 | decision, final signatures, task issues of stage 2 |
+| 0.14 | T0.5 | model of the process grid at the target size (decision 19): volume, number and size of messages, memory per rank and largest usable number of ranks, for k groups, band groups and G vectors, with the global sums and the eigenproblem; ranges of $M$ and $K$ worth measuring |
+| 0.15 | T0.3 | round trip of the process grid on at least two nodes for the ranges of 0.14, compared with the model |
 
-Order: 0.1 → 0.2 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.2 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; 0.6 and 0.10 → 0.12; all → 0.13.
-Steps 0.7, 0.10 and the timing of 0.12 wait for the reference machine; everything else can be written and tested on any machine.
+Order: 0.1 → 0.2 → 0.3 → 0.4 → 0.5 → 0.6 → 0.7; 0.2 → 0.8 → 0.9 → 0.10; 0.8 → 0.11 → 0.12; 0.6 and 0.10 → 0.12; 0.10 → 0.14 → 0.15; all → 0.13.
+Steps 0.7, 0.10 and the timing of 0.12 wait for the reference machine, 0.14 for decision 19 and 0.15 for a machine with several nodes; everything else can be written and tested on any machine.
 
-**Gate.** Decision 14 closed with numbers for at least one node; the time of H and S meets the target of `performance.md`. If it does
+**Gate.** Decision 14 closed with the model of 0.14 and the measurements of 0.15 on several nodes; the local parameters closed with numbers for one node; the time of H and S meets the target of `performance.md`. If it does
 not, the gate is not passed; the maintainer can go on with a recorded exception that names the reason and the remedy. The maintainer decides whether to go on.
 
 ## Stage 1: independent libraries

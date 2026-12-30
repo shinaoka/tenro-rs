@@ -17,8 +17,9 @@ Status: **decided** (by the maintainer), **proposed** (the working assumption; c
 | 11 | Spin | proposed | Data shapes allow two-component states from the start; collinear spin is implemented first, spin–orbit coupling later |
 | 12 | First dataset format | proposed | UPF only in the first version; PAW-XML and psp8 later, with the place for the second PAW convention prepared |
 | 13 | First version | proposed | SCF, forces, stress, relaxation, bands, Wannier90 interface (decision 18); no hybrids, DFT+U or linear response |
-| 14 | FFT of wavefunctions | open | Three variants are measured in task T0.3 |
+| 14 | Layout and FFT of wavefunctions | proposed (2026-12-30, direction given by the maintainer; to be audited by an AI of another provider) | Process grid k groups × band groups × G vectors; permanent G layout, temporary FFT layout, a band group inside one node ([performance.md](performance.md#process-grid-of-a-k-group)). It is chosen from the scaling at the target size and confirmed on several nodes, not from small benchmarks. Ranks per band group and batch sizes: open, measured in T0.3 and T0.4 |
 | 15 | Reference hardware | open | CPU machine for the gates; NVIDIA GPU for the second stage |
 | 16 | Dataset files in tests | open | pslibrary is GPL-2.0; files are fetched, not committed |
 | 17 | Device kernels | open | tenferro extension points or own CUDA code; decided with the GPU prototype |
 | 18 | Wannier interface | decided (2026-12-29, owner) | `tenro-rs` reads `seedname.nnkp` and writes `seedname.mmn`, `seedname.amn` and `seedname.eig`; an unmodified `wannier90.x` does the rest. The Rust solver already in `tenro-wannier` stays as a tested, independent option (not needed for the complete run), with no new features until there is a question of its own to study, such as another algorithm or speed. Wannier90's library mode is a later option, not the first step: a later binding would use an LGPL version, linked dynamically, as an optional feature. |
+| 19 | Target size of large runs | open | Atoms, bands, k points and nodes for which decision 14 is judged; to be named by the maintainer |
