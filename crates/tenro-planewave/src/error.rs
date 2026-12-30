@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use tenro_atomdata::{BesselError, HarmonicError, SplineError};
+
 use crate::sphere::{GSphere, KsId};
 
 /// Error returned by the communicator, sphere, FFT and field modules.
@@ -139,6 +141,48 @@ pub enum PlanewaveError {
         /// Fixed band capacity of the block.
         capacity: usize,
     },
+    /// A transform table was built with an invalid upper q limit.
+    InvalidQRange {
+        /// Supplied upper end.
+        q_max: f64,
+    },
+    /// A wave number lies outside the transform table `[0, q_max]`.
+    QOutOfRange {
+        /// Requested wave number.
+        q: f64,
+        /// Upper end of the table.
+        q_max: f64,
+    },
+    /// A radial Bessel transform failed.
+    Bessel(BesselError),
+    /// A radial spline failed.
+    Spline(SplineError),
+    /// A real spherical harmonic evaluation failed.
+    Harmonic(HarmonicError),
+    /// An atom references a species outside the supplied list.
+    InvalidAtomSpecies {
+        /// Atom index in the cell.
+        atom: usize,
+        /// Supplied species index.
+        species: usize,
+        /// Number of supplied species.
+        species_count: usize,
+    },
+    /// A species has no atomic density for the start density.
+    MissingAtomicDensity {
+        /// Species index.
+        species: usize,
+    },
+    /// The requested electron number is not finite or is negative.
+    InvalidElectronNumber {
+        /// Supplied electron number.
+        value: f64,
+    },
+    /// The atomic densities integrate to zero or a non-finite value.
+    ZeroAtomicDensity {
+        /// Total raw atomic charge.
+        total: f64,
+    },
     /// A later call used an engine with a different thread-team width than the plan.
     EngineWidthMismatch {
         /// Width the plan was built with.
@@ -242,6 +286,44 @@ impl fmt::Display for PlanewaveError {
                 f,
                 "slot {slot} needs {needed} local band columns, capacity is {capacity}"
             ),
+            Self::InvalidQRange { q_max } => {
+                write!(
+                    f,
+                    "transform table q_max = {q_max} must be finite and positive"
+                )
+            }
+            Self::QOutOfRange { q, q_max } => {
+                write!(f, "q = {q} is outside the transform table [0, {q_max}]")
+            }
+            Self::Bessel(error) => write!(f, "Bessel transform failed: {error}"),
+            Self::Spline(error) => write!(f, "radial spline failed: {error}"),
+            Self::Harmonic(error) => write!(f, "real spherical harmonic failed: {error}"),
+            Self::InvalidAtomSpecies {
+                atom,
+                species,
+                species_count,
+            } => write!(
+                f,
+                "atom {atom} references species {species} outside 0..{species_count}"
+            ),
+            Self::MissingAtomicDensity { species } => {
+                write!(
+                    f,
+                    "species {species} has no atomic density for the start density"
+                )
+            }
+            Self::InvalidElectronNumber { value } => {
+                write!(
+                    f,
+                    "electron number must be finite and non-negative, got {value}"
+                )
+            }
+            Self::ZeroAtomicDensity { total } => {
+                write!(
+                    f,
+                    "atomic densities integrate to {total}; cannot set the electron number"
+                )
+            }
             Self::EngineWidthMismatch { expected, actual } => write!(
                 f,
                 "engine thread width {actual} differs from the plan width {expected}"
@@ -256,10 +338,35 @@ impl fmt::Display for PlanewaveError {
 impl std::error::Error for PlanewaveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Bessel(error) => Some(error),
+            Self::Spline(error) => Some(error),
+            Self::Harmonic(error) => Some(error),
             Self::ThreadPool(error) => Some(error),
             Self::Tensor(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<BesselError> for PlanewaveError {
+    fn from(error: BesselError) -> Self {
+        match error {
+            BesselError::OutOfRange { q, q_max } => Self::QOutOfRange { q, q_max },
+            BesselError::InvalidQRange { q_max } => Self::InvalidQRange { q_max },
+            other => Self::Bessel(other),
+        }
+    }
+}
+
+impl From<SplineError> for PlanewaveError {
+    fn from(error: SplineError) -> Self {
+        Self::Spline(error)
+    }
+}
+
+impl From<HarmonicError> for PlanewaveError {
+    fn from(error: HarmonicError) -> Self {
+        Self::Harmonic(error)
     }
 }
 
