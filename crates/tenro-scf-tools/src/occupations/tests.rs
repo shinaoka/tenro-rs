@@ -67,3 +67,21 @@ fn erfc_accuracy() {
         );
     }
 }
+
+#[test]
+fn mp_log_tail_large_matches_direct_formula() {
+    for a in [2.0, 3.0, 5.0, 10.0, 20.0, 25.0] {
+        let direct = (0.5 * erfc(a) - a * (-a * a).exp() / (2.0 * SQRT_PI))
+            .abs()
+            .ln();
+        let actual = mp_log_tail_large(a);
+        assert!(
+            (actual - direct).abs() <= 1e-12 * direct.abs().max(1.0),
+            "a = {a}: actual {actual:.16e}, direct {direct:.16e}"
+        );
+    }
+    // Smooth across the a = 2.0 switch in tail_log_magnitude.
+    let (_, below) = tail_log_magnitude(Smearing::MethfesselPaxton, 2.0 - 1e-12).unwrap();
+    let (_, above) = tail_log_magnitude(Smearing::MethfesselPaxton, 2.0 + 1e-12).unwrap();
+    assert!((above - below).abs() < 1e-10, "below {below} above {above}");
+}
