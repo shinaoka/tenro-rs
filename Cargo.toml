@@ -31,6 +31,7 @@ moyo = "0.23.0"
 xcx = "0.3.1"
 pencil-array = { git = "https://github.com/tensor4all/pencil-rs", rev = "be9dd36df29a22c35e19bc916a1289044abe0457" }
 pencil-fft = { git = "https://github.com/tensor4all/pencil-rs", rev = "be9dd36df29a22c35e19bc916a1289044abe0457" }
+threadteam = "0.7.5"
 
 [workspace.lints.rust]
 # A crate that needs unsafe relaxes this in its own manifest with a comment giving the reason.

@@ -1,1 +1,23 @@
 //! Everything that touches the plane-wave layout.
+//!
+//! Modules are ordered `comm → sphere → fft → fields`:
+//! - [`comm`]: communicator trait, one-rank and simulated ranks, process grid.
+//! - [`sphere`]: G and k+G spheres, FFT boxes, ownership maps, wavefunction blocks.
+//! - [`fft`]: one-rank wavefunction and dense-grid FFTs.
+//! - [`fields`]: dense-grid and G-space fields, map between the coarse and dense boxes.
+
+pub mod comm;
+pub mod error;
+pub mod fft;
+pub mod fields;
+mod scalar;
+pub mod sphere;
+
+pub use comm::{Comm, ProcessGrid, SerialComm, SimulatedComm};
+pub use error::PlanewaveError;
+pub use fft::{DenseFft, DenseLayout, WavefunctionFft};
+pub use fields::{BoxMap, GField, RealField, g_to_real, real_to_g};
+pub use scalar::WaveScalar;
+pub use sphere::{
+    BandEntry, BandMap, FftBox, GMap, GSphere, KsId, Sphere, SphereBoxMap, WaveBlock,
+};
