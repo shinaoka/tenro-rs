@@ -3,7 +3,8 @@
 use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftnOptions};
 use tenferro_tensor::{
-    Complex, Complex32, Complex64, TensorViewMut, TensorWrite, TypedTensorViewMut,
+    Complex, Complex32, Complex64, DType, DotGeneralAccumulation, DotGeneralConfig, TensorDot,
+    TensorRead, TensorView, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
 };
 
 /// Real scalar of a wavefunction block (`f64` or `f32`).
@@ -42,6 +43,29 @@ pub trait WaveScalar: Copy + PartialEq + Send + Sync + 'static {
         data: &mut [Complex<Self>],
         opts: &FftnOptions,
     ) -> Result<(), tenferro_tensor::Error>;
+
+    /// Matrix product `out = lhs * rhs` (or `out += lhs * rhs`) on arbitrary
+    /// rank-2 strided slices, with optional conjugation of `lhs`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_into(
+        engine: &mut CpuEngine,
+        lhs_shape: [usize; 2],
+        lhs_strides: [isize; 2],
+        lhs_offset: isize,
+        lhs: &[Complex<Self>],
+        rhs_shape: [usize; 2],
+        rhs_strides: [isize; 2],
+        rhs_offset: isize,
+        rhs: &[Complex<Self>],
+        out_shape: [usize; 2],
+        out_strides: [isize; 2],
+        out_offset: isize,
+        out: &mut [Complex<Self>],
+        contract_lhs: usize,
+        contract_rhs: usize,
+        lhs_conj: bool,
+        accumulate: bool,
+    ) -> Result<(), tenferro_tensor::Error>;
 }
 
 fn col_major_strides(shape: &[usize]) -> [isize; 8] {
@@ -55,7 +79,7 @@ fn col_major_strides(shape: &[usize]) -> [isize; 8] {
 }
 
 macro_rules! impl_scalar {
-    ($real:ty, $complex:ty, $view:ident) => {
+    ($real:ty, $complex:ty, $view:ident, $view_mut:ident, $dtype:expr) => {
         impl WaveScalar for $real {
             #[inline]
             fn zero() -> Self {
@@ -129,12 +153,74 @@ macro_rules! impl_scalar {
                 let write = TensorWrite::from_view(TensorViewMut::$view(view));
                 executor.ifftn_in_place(write, opts, engine)
             }
+
+            #[allow(clippy::too_many_arguments)]
+            fn gemm_into(
+                engine: &mut CpuEngine,
+                lhs_shape: [usize; 2],
+                lhs_strides: [isize; 2],
+                lhs_offset: isize,
+                lhs: &[Complex<Self>],
+                rhs_shape: [usize; 2],
+                rhs_strides: [isize; 2],
+                rhs_offset: isize,
+                rhs: &[Complex<Self>],
+                out_shape: [usize; 2],
+                out_strides: [isize; 2],
+                out_offset: isize,
+                out: &mut [Complex<Self>],
+                contract_lhs: usize,
+                contract_rhs: usize,
+                lhs_conj: bool,
+                accumulate: bool,
+            ) -> Result<(), tenferro_tensor::Error> {
+                let lhs_view = TypedTensorView::<$complex>::from_slice(
+                    lhs_shape,
+                    lhs_strides,
+                    lhs_offset,
+                    lhs,
+                )?;
+                let rhs_view = TypedTensorView::<$complex>::from_slice(
+                    rhs_shape,
+                    rhs_strides,
+                    rhs_offset,
+                    rhs,
+                )?;
+                let out_view = TypedTensorViewMut::<$complex>::from_slice(
+                    out_shape,
+                    out_strides,
+                    out_offset,
+                    out,
+                )?;
+                let lhs_read = TensorRead::from_view(TensorView::$view(lhs_view));
+                let rhs_read = TensorRead::from_view(TensorView::$view(rhs_view));
+                let out_write = TensorWrite::from_view(TensorViewMut::$view_mut(out_view));
+                let mut accumulation = if accumulate {
+                    DotGeneralAccumulation::add_to($dtype)?
+                } else {
+                    DotGeneralAccumulation::overwrite($dtype)?
+                };
+                accumulation.lhs_conj = lhs_conj;
+                let config = DotGeneralConfig {
+                    lhs_contracting_dims: [contract_lhs].as_slice().into(),
+                    rhs_contracting_dims: [contract_rhs].as_slice().into(),
+                    lhs_batch_dims: [].as_slice().into(),
+                    rhs_batch_dims: [].as_slice().into(),
+                };
+                engine.dot_general_read_into_accum(
+                    lhs_read,
+                    rhs_read,
+                    &config,
+                    accumulation,
+                    out_write,
+                )
+            }
         }
     };
 }
 
-impl_scalar!(f64, Complex64, C64);
-impl_scalar!(f32, Complex32, C32);
+impl_scalar!(f64, Complex64, C64, C64, DType::C64);
+impl_scalar!(f32, Complex32, C32, C32, DType::C32);
 
 /// Complex addition.
 #[inline]

@@ -1,0 +1,1261 @@
+//! Block application of the norm-conserving Hamiltonian `H` (step 2a.4).
+//!
+//! The local part is the kinetic diagonal plus the wavefunction FFT round trip
+//! through the potential `V_eff` on the wavefunction box.  The nonlocal part
+//! uses the stored projector chunks and the caller's atom-block `D` matrices:
+//! `P = B^H psi` (summed over the G-sharing ranks of the process column),
+//! `X = D P`, and `H psi += B X`.  In part 2a the overlap is `S = 1`; the
+//! optional S buffer is written as the identity image of `psi`, and the
+//! projector amplitudes are formed once so that 2b.2 can reuse them for S.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use tenferro_cpu::CpuEngine;
+use tenferro_tensor::{Complex, Complex64, TypedTensor};
+use tenro_crystal::Cell;
+
+use crate::atoms::{ProjectorChunkSource, ProjectorTable};
+use crate::comm::ProcessGrid;
+use crate::error::PlanewaveError;
+use crate::fft::WavefunctionFft;
+use crate::scalar::{WaveScalar, cadd, cscale};
+use crate::sphere::{BandMap, FftBox, GMap, GSphere, KsId, SphereBoxMap, WaveBlock};
+
+/// Application of `H` and `S` to a block of wavefunctions.
+///
+/// The signatures follow `docs/architecture.md` (`BlockOperator`).  This trait
+/// is the layout-side operator trait; the dense test operator of step 2a.5
+/// still carries its own local copy of the trait until it is wired to the
+/// layout types.
+pub trait BlockOperator<T: WaveScalar> {
+    /// Write `H psi` and `S psi` for `psi`.  `s` may be `None`; in part 2a
+    /// `S = 1` for every norm-conserving species, so a supplied `s` receives
+    /// the identity image of `psi`.
+    fn apply(
+        &mut self,
+        psi: &WaveBlock<T>,
+        h: &mut WaveBlock<T>,
+        s: Option<&mut WaveBlock<T>>,
+    ) -> Result<(), PlanewaveError>;
+
+    /// Diagonals of `H` and `S` for `slots`, in caller buffers shaped
+    /// `[G_local_max, spinor, slot]`.
+    fn diagonals(
+        &self,
+        slots: &[KsId],
+        h: &mut TypedTensor<T>,
+        s: Option<&mut TypedTensor<T>>,
+    ) -> Result<(), PlanewaveError>;
+}
+
+struct SlotOwners {
+    global_by_owner: Vec<Vec<usize>>,
+    counts: Vec<usize>,
+    send_counts: Vec<usize>,
+    send_displs: Vec<usize>,
+    recv_counts: Vec<usize>,
+    recv_displs: Vec<usize>,
+}
+
+struct GatherLocal<T: WaveScalar> {
+    grid: Arc<ProcessGrid>,
+    pg: usize,
+    rank_g: usize,
+    spinor: usize,
+    serial_grid: Arc<ProcessGrid>,
+    serial_g_map: Arc<GMap>,
+    serial_fft: WavefunctionFft<T>,
+    serial_in: Option<WaveBlock<T>>,
+    serial_out: Option<WaveBlock<T>>,
+    serial_slots: Vec<KsId>,
+    serial_counts: Vec<usize>,
+    slot_index: BTreeMap<KsId, usize>,
+    slot_owners: Vec<SlotOwners>,
+    send_buf: Vec<Complex64>,
+    recv_buf: Vec<Complex64>,
+}
+
+enum LocalKernel<T: WaveScalar> {
+    Direct(Box<WavefunctionFft<T>>),
+    Gather(Box<GatherLocal<T>>),
+}
+
+struct ChunkData<T: WaveScalar> {
+    atom_basis: Vec<usize>,
+    n_g: Vec<usize>,
+    g_max: usize,
+    n_projectors: usize,
+    data: Vec<Complex<T>>,
+}
+
+impl<T: WaveScalar> ChunkData<T> {
+    fn valid_rows(&self, slot: usize) -> Result<usize, PlanewaveError> {
+        self.n_g
+            .get(slot)
+            .copied()
+            .ok_or(PlanewaveError::InvalidSlot {
+                slot,
+                slots: self.n_g.len(),
+            })
+    }
+
+    fn slot_slice(&self, slot: usize) -> Result<&[Complex<T>], PlanewaveError> {
+        let n_slots = self.n_g.len();
+        if slot >= n_slots {
+            return Err(PlanewaveError::InvalidSlot {
+                slot,
+                slots: n_slots,
+            });
+        }
+        let stride = self
+            .g_max
+            .checked_mul(self.n_projectors)
+            .ok_or(PlanewaveError::BoxOverflow)?;
+        let start = slot
+            .checked_mul(stride)
+            .ok_or(PlanewaveError::BoxOverflow)?;
+        Ok(&self.data[start..start + stride])
+    }
+}
+
+/// Norm-conserving block Hamiltonian on the plane-wave layout.
+pub struct PlaneWaveOperator<T: WaveScalar> {
+    coarse: FftBox,
+    grid: Arc<ProcessGrid>,
+    g_map: Arc<GMap>,
+    slots: Vec<KsId>,
+    spinor: usize,
+    potential: TypedTensor<T>,
+    potential_ncomp: usize,
+    potential_avg: Vec<T>,
+    chunks: Vec<ChunkData<T>>,
+    table_slots: BTreeMap<KsId, usize>,
+    total_projectors: usize,
+    d_blocks: Vec<Vec<Complex<T>>>,
+    kinetic: BTreeMap<KsId, Vec<T>>,
+    engine: CpuEngine,
+    kernel: LocalKernel<T>,
+    p_buf: Vec<Complex<T>>,
+    x_buf: Vec<Complex<T>>,
+    reduce_buf: Vec<f64>,
+    diagonal_cache: RefCell<BTreeMap<KsId, Vec<T>>>,
+}
+
+fn validate_potential<T: WaveScalar>(
+    coarse: FftBox,
+    spinor: usize,
+    potential: &TypedTensor<T>,
+) -> Result<(usize, Vec<T>), PlanewaveError> {
+    let shape = potential.shape();
+    if shape.len() != 3 && shape.len() != 4 {
+        return Err(PlanewaveError::ShapeMismatch {
+            what: "potential rank",
+            expected: 3,
+            actual: shape.len(),
+        });
+    }
+    let dims = coarse.dims();
+    for axis in 0..3 {
+        if shape[axis] != dims[axis] {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "potential box",
+                expected: dims[axis],
+                actual: shape[axis],
+            });
+        }
+    }
+    let ncomp = if shape.len() == 3 { 1 } else { shape[3] };
+    if !matches!(ncomp, 1 | 2 | 4) {
+        return Err(PlanewaveError::InvalidComponentCount { ncomp });
+    }
+    if spinor == 2 && !matches!(ncomp, 1 | 4) {
+        return Err(PlanewaveError::InvalidComponentCount { ncomp });
+    }
+    if spinor == 1 && !matches!(ncomp, 1 | 2) {
+        return Err(PlanewaveError::InvalidComponentCount { ncomp });
+    }
+    let box_len = coarse.len();
+    let data = potential.as_slice().map_err(PlanewaveError::Tensor)?;
+    for &value in data {
+        if !value.is_finite() {
+            return Err(PlanewaveError::NonFinite { what: "potential" });
+        }
+    }
+    let mut averages = Vec::with_capacity(ncomp);
+    for comp in 0..ncomp {
+        let mut sum = 0.0f64;
+        for flat in 0..box_len {
+            sum += data[flat + box_len * comp].to_f64();
+        }
+        averages.push(T::from_f64(sum / box_len as f64));
+    }
+    Ok((ncomp, averages))
+}
+
+fn cmul<T: WaveScalar>(a: Complex<T>, b: Complex<T>) -> Complex<T> {
+    Complex::new(
+        a.re.mul(b.re).sub(a.im.mul(b.im)),
+        a.re.mul(b.im).add(a.im.mul(b.re)),
+    )
+}
+
+fn cconj<T: WaveScalar>(a: Complex<T>) -> Complex<T> {
+    Complex::new(a.re, a.im.neg())
+}
+
+impl<T: WaveScalar> PlaneWaveOperator<T> {
+    /// Build a block operator for `projectors`, `potential`, and per-atom
+    /// matrices `d_blocks`.
+    ///
+    /// `d_blocks[atom]` is a column-major matrix of dimension
+    /// `(n_basis(atom) * spinor) x (n_basis(atom) * spinor)` in the projector
+    /// order of the chunk (atom, then channel, then harmonic) with the spinor
+    /// axis outside the projector index.  The matrix is block diagonal in
+    /// atoms; augmentation contributions to `D` belong to step 2b.2.
+    ///
+    /// `potential` is `V_eff` on the wavefunction (coarse) box, shaped
+    /// `[n0, n1, n2]` or `[n0, n1, n2, ncomp]` with the component convention
+    /// of [`WavefunctionFft::apply_local`].  The operator owns `engine` so the
+    /// same thread team serves the FFT and the projector contractions.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed errors for mismatched grids, maps, slots, spinor sizes,
+    /// projector tables, `D` blocks, potential shapes and non-finite inputs,
+    /// and propagates FFT-plan errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        mut engine: CpuEngine,
+        coarse: FftBox,
+        cell: &Cell,
+        spinor: usize,
+        potential: TypedTensor<T>,
+        projectors: ProjectorTable,
+        maps: Vec<(KsId, Arc<SphereBoxMap>)>,
+        d_blocks: Vec<Vec<Complex<T>>>,
+        batch_size: usize,
+    ) -> Result<Self, PlanewaveError> {
+        if spinor != 1 && spinor != 2 {
+            return Err(PlanewaveError::InvalidData {
+                what: "spinor must be 1 or 2",
+            });
+        }
+        let grid = Arc::clone(projectors.grid());
+        let g_map = Arc::clone(projectors.g_owner());
+        let slots = projectors.slots().to_vec();
+        if slots.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(PlanewaveError::InvalidSlots);
+        }
+        if !g_map.slots().iter().all(|id| slots.contains(id)) {
+            return Err(PlanewaveError::IncompatibleBlocks {
+                what: "projector slots and GMap",
+            });
+        }
+
+        let mut map_table = BTreeMap::new();
+        for (id, map) in maps {
+            if map_table.insert(id, map).is_some() {
+                return Err(PlanewaveError::InvalidData {
+                    what: "duplicate SphereBoxMap for a slot",
+                });
+            }
+        }
+
+        let mut kinetic = BTreeMap::new();
+        let reciprocal = *cell.reciprocal();
+        for id in &slots {
+            let map = map_table
+                .get(id)
+                .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+            if map.box_().dims() != coarse.dims() {
+                return Err(PlanewaveError::ShapeMismatch {
+                    what: "SphereBoxMap box",
+                    expected: coarse.len(),
+                    actual: map.box_().len(),
+                });
+            }
+            let owner_len = g_map.owner_slot(*id)?.len();
+            if map.sphere().len() != owner_len {
+                return Err(PlanewaveError::ShapeMismatch {
+                    what: "SphereBoxMap sphere",
+                    expected: owner_len,
+                    actual: map.sphere().len(),
+                });
+            }
+            let sphere = map.sphere();
+            let k_frac = sphere.k_frac();
+            let local = g_map.local_slot(*id)?;
+            let mut values = Vec::with_capacity(local.len());
+            for &global_g in local {
+                let g =
+                    sphere
+                        .g_vecs()
+                        .get(global_g)
+                        .copied()
+                        .ok_or(PlanewaveError::InvalidData {
+                            what: "kinetic global G index",
+                        })?;
+                let q_frac = [
+                    k_frac[0] + f64::from(g[0]),
+                    k_frac[1] + f64::from(g[1]),
+                    k_frac[2] + f64::from(g[2]),
+                ];
+                let q_cart = [
+                    q_frac[0] * reciprocal[0][0]
+                        + q_frac[1] * reciprocal[1][0]
+                        + q_frac[2] * reciprocal[2][0],
+                    q_frac[0] * reciprocal[0][1]
+                        + q_frac[1] * reciprocal[1][1]
+                        + q_frac[2] * reciprocal[2][1],
+                    q_frac[0] * reciprocal[0][2]
+                        + q_frac[1] * reciprocal[1][2]
+                        + q_frac[2] * reciprocal[2][2],
+                ];
+                let kinetic_ha =
+                    0.5 * (q_cart[0] * q_cart[0] + q_cart[1] * q_cart[1] + q_cart[2] * q_cart[2]);
+                values.push(T::from_f64(kinetic_ha));
+            }
+            kinetic.insert(*id, values);
+        }
+
+        let mut table_slots = BTreeMap::new();
+        for (index, id) in projectors.slots().iter().enumerate() {
+            if table_slots.insert(*id, index).is_some() {
+                return Err(PlanewaveError::InvalidData {
+                    what: "duplicate KsId in projector table",
+                });
+            }
+        }
+
+        let mut total_projectors = 0usize;
+        let mut atom_total = 0usize;
+        let mut chunks = Vec::new();
+        {
+            let mut source = projectors.chunks();
+            while let Some(chunk) = source.next_chunk()? {
+                if chunk.atom_start() != atom_total {
+                    return Err(PlanewaveError::InvalidData {
+                        what: "projector chunks must cover contiguous atom ranges",
+                    });
+                }
+                total_projectors += chunk.n_projectors();
+                let mut data = Vec::with_capacity(chunk.data_slice().len());
+                for value in chunk.data_slice() {
+                    data.push(Complex::new(T::from_f64(value.re), T::from_f64(value.im)));
+                }
+                chunks.push(ChunkData {
+                    atom_basis: chunk.atom_basis().to_vec(),
+                    n_g: chunk.n_g().to_vec(),
+                    g_max: chunk.g_max(),
+                    n_projectors: chunk.n_projectors(),
+                    data,
+                });
+                for &basis in chunk.atom_basis() {
+                    let rows = basis
+                        .checked_mul(spinor)
+                        .ok_or(PlanewaveError::BoxOverflow)?;
+                    let expected = rows.checked_mul(rows).ok_or(PlanewaveError::BoxOverflow)?;
+                    let block = d_blocks
+                        .get(atom_total)
+                        .ok_or(PlanewaveError::ShapeMismatch {
+                            what: "D block count",
+                            expected: atom_total + 1,
+                            actual: d_blocks.len(),
+                        })?;
+                    if block.len() != expected {
+                        return Err(PlanewaveError::ShapeMismatch {
+                            what: "D block length",
+                            expected,
+                            actual: block.len(),
+                        });
+                    }
+                    if block
+                        .iter()
+                        .any(|value| !value.re.is_finite() || !value.im.is_finite())
+                    {
+                        return Err(PlanewaveError::NonFinite { what: "D" });
+                    }
+                    atom_total += 1;
+                }
+            }
+        }
+        if d_blocks.len() != atom_total {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "D block count",
+                expected: atom_total,
+                actual: d_blocks.len(),
+            });
+        }
+
+        let (potential_ncomp, potential_avg) = validate_potential(coarse, spinor, &potential)?;
+        if potential_ncomp == 2 {
+            for id in &slots {
+                if id.spin >= 2 {
+                    return Err(PlanewaveError::ShapeMismatch {
+                        what: "potential spin component",
+                        expected: 2,
+                        actual: id.spin + 1,
+                    });
+                }
+            }
+        }
+
+        let kernel = if grid.pg() == 1 {
+            let fft = WavefunctionFft::new(
+                &mut engine,
+                coarse,
+                Arc::clone(&grid),
+                slots.clone(),
+                Arc::clone(&g_map),
+                maps_from_table(map_table),
+                batch_size,
+            )?;
+            LocalKernel::Direct(Box::new(fft))
+        } else {
+            let mut serial_entries = Vec::with_capacity(slots.len());
+            for id in &slots {
+                let map = map_table
+                    .get(id)
+                    .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+                serial_entries.push((*id, Arc::clone(map.sphere())));
+            }
+            let serial_grid = ProcessGrid::serial();
+            let serial_g_map = Arc::new(GMap::partition(&serial_entries, &serial_grid)?);
+            let pg = grid.pg();
+            let rank_g = grid.rank_g();
+            let mut slot_owners = Vec::with_capacity(slots.len());
+            let mut max_send = 0usize;
+            let mut max_recv = 0usize;
+            for id in &slots {
+                let owner = g_map.owner_slot(*id)?;
+                let mut global_by_owner = vec![Vec::new(); pg];
+                for (global, &owner_rank) in owner.iter().enumerate() {
+                    if owner_rank >= pg {
+                        return Err(PlanewaveError::InvalidData {
+                            what: "GMap owner rank out of range",
+                        });
+                    }
+                    global_by_owner[owner_rank].push(global);
+                }
+                let local = g_map.local_slot(*id)?;
+                if local != global_by_owner[rank_g].as_slice() {
+                    return Err(PlanewaveError::InvalidData {
+                        what: "GMap local list disagrees with owner table",
+                    });
+                }
+                let counts: Vec<usize> = global_by_owner.iter().map(Vec::len).collect();
+                let mut send_counts = vec![0usize; pg];
+                let mut send_displs = vec![0usize; pg];
+                let mut recv_counts = vec![0usize; pg];
+                let mut recv_displs = vec![0usize; pg];
+                let local_len = counts[rank_g] * spinor;
+                let mut send_pos = 0usize;
+                for dst in 0..pg {
+                    send_counts[dst] = local_len;
+                    send_displs[dst] = send_pos;
+                    send_pos += local_len;
+                }
+                let mut recv_pos = 0usize;
+                for src in 0..pg {
+                    let len = counts[src] * spinor;
+                    recv_counts[src] = len;
+                    recv_displs[src] = recv_pos;
+                    recv_pos += len;
+                }
+                max_send = max_send.max(send_pos);
+                max_recv = max_recv.max(recv_pos);
+                slot_owners.push(SlotOwners {
+                    global_by_owner,
+                    counts,
+                    send_counts,
+                    send_displs,
+                    recv_counts,
+                    recv_displs,
+                });
+            }
+            let serial_fft = WavefunctionFft::new(
+                &mut engine,
+                coarse,
+                Arc::clone(&serial_grid),
+                slots.clone(),
+                Arc::clone(&serial_g_map),
+                maps_from_table(map_table),
+                batch_size,
+            )?;
+            let slot_index = slots
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (*id, index))
+                .collect();
+            LocalKernel::Gather(Box::new(GatherLocal {
+                grid: Arc::clone(&grid),
+                pg,
+                rank_g,
+                spinor,
+                serial_grid,
+                serial_g_map,
+                serial_fft,
+                serial_in: None,
+                serial_out: None,
+                serial_slots: Vec::new(),
+                serial_counts: Vec::new(),
+                slot_index,
+                slot_owners,
+                send_buf: vec![Complex64::new(0.0, 0.0); max_send],
+                recv_buf: vec![Complex64::new(0.0, 0.0); max_recv],
+            }))
+        };
+
+        Ok(Self {
+            coarse,
+            grid,
+            g_map,
+            slots,
+            spinor,
+            potential,
+            potential_ncomp,
+            potential_avg,
+            chunks,
+            table_slots,
+            total_projectors,
+            d_blocks,
+            kinetic,
+            engine,
+            kernel,
+            p_buf: Vec::new(),
+            x_buf: Vec::new(),
+            reduce_buf: Vec::new(),
+            diagonal_cache: RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    /// Coarse wavefunction box.
+    pub fn coarse(&self) -> FftBox {
+        self.coarse
+    }
+
+    /// Process grid of the k group.
+    pub fn grid(&self) -> &Arc<ProcessGrid> {
+        &self.grid
+    }
+
+    /// Explicit G ownership map.
+    pub fn g_owner(&self) -> &Arc<GMap> {
+        &self.g_map
+    }
+
+    /// Slot identities served by the operator.
+    pub fn slots(&self) -> &[KsId] {
+        &self.slots
+    }
+
+    /// Spinor components (1 or 2).
+    pub fn spinor(&self) -> usize {
+        self.spinor
+    }
+
+    /// Replace `V_eff` on the wavefunction box and invalidate the diagonal
+    /// cache.
+    pub fn set_potential(&mut self, potential: TypedTensor<T>) -> Result<(), PlanewaveError> {
+        let (ncomp, avg) = validate_potential(self.coarse, self.spinor, &potential)?;
+        if ncomp == 2 {
+            for id in &self.slots {
+                if id.spin >= 2 {
+                    return Err(PlanewaveError::ShapeMismatch {
+                        what: "potential spin component",
+                        expected: 2,
+                        actual: id.spin + 1,
+                    });
+                }
+            }
+        }
+        self.potential = potential;
+        self.potential_ncomp = ncomp;
+        self.potential_avg = avg;
+        self.diagonal_cache.get_mut().clear();
+        Ok(())
+    }
+
+    fn validate_block_pair(&self, psi: &WaveBlock<T>) -> Result<(), PlanewaveError> {
+        if psi.sphere() == GSphere::RealGamma {
+            return Err(PlanewaveError::Unsupported {
+                what: "RealGamma H application (step 2b.2)",
+            });
+        }
+        if psi.spinor() != self.spinor {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "block spinor",
+                expected: self.spinor,
+                actual: psi.spinor(),
+            });
+        }
+        if psi.grid().pg() != self.grid.pg()
+            || psi.grid().pb() != self.grid.pb()
+            || psi.grid().rank_g() != self.grid.rank_g()
+            || psi.grid().rank_b() != self.grid.rank_b()
+        {
+            return Err(PlanewaveError::IncompatibleBlocks {
+                what: "process grid",
+            });
+        }
+        for id in psi.slots() {
+            if !self.slots.contains(id) {
+                return Err(PlanewaveError::MissingKsId { id: *id });
+            }
+            if psi.g_owner().local_slot(*id)? != self.g_map.local_slot(*id)?
+                || psi.g_owner().owner_slot(*id)? != self.g_map.owner_slot(*id)?
+            {
+                return Err(PlanewaveError::IncompatibleBlocks {
+                    what: "G ownership",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_local_part(
+        &mut self,
+        psi: &WaveBlock<T>,
+        h: &mut WaveBlock<T>,
+    ) -> Result<(), PlanewaveError> {
+        let Self {
+            engine,
+            potential,
+            kernel,
+            ..
+        } = self;
+        match kernel {
+            LocalKernel::Direct(fft) => fft.apply_local(engine, potential, psi, h),
+            LocalKernel::Gather(gather) => gather.apply(engine, potential, psi, h),
+        }
+    }
+
+    fn add_kinetic(&self, psi: &WaveBlock<T>, h: &mut WaveBlock<T>) -> Result<(), PlanewaveError> {
+        let shape = h.data().shape();
+        let g_max = shape[0];
+        let spinor = self.spinor;
+        let band_cap = shape[2];
+        let psi_data = psi.data_slice();
+        let h_data = h.data_mut();
+        for (slot, id) in psi.slots().iter().enumerate() {
+            let kinetic = self
+                .kinetic
+                .get(id)
+                .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+            let n_g = psi.n_g()[slot];
+            let n_bands = psi.band_local(slot);
+            for band in 0..n_bands {
+                for spin_axis in 0..spinor {
+                    for (row, &kinetic_value) in kinetic.iter().take(n_g).enumerate() {
+                        let index = row + g_max * (spin_axis + spinor * (band + band_cap * slot));
+                        h_data[index] = cadd(h_data[index], cscale(psi_data[index], kinetic_value));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_nonlocal(
+        &mut self,
+        psi: &WaveBlock<T>,
+        h: &mut WaveBlock<T>,
+    ) -> Result<(), PlanewaveError> {
+        let shape = h.data().shape();
+        let g_max = shape[0];
+        let band_cap = shape[2];
+        let spinor = self.spinor;
+        let pg = self.grid.pg();
+        let h_data = h.data_mut();
+        let psi_data = psi.data_slice();
+        let Self {
+            grid,
+            g_map: _,
+            chunks,
+            table_slots,
+            total_projectors,
+            d_blocks,
+            kinetic: _,
+            p_buf,
+            x_buf,
+            reduce_buf,
+            engine,
+            ..
+        } = self;
+
+        for (slot, id) in psi.slots().iter().enumerate() {
+            let table_slot = *table_slots
+                .get(id)
+                .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+            let n_g = psi.n_g()[slot];
+            let n_bands = psi.band_local(slot);
+            if n_bands == 0 {
+                continue;
+            }
+            let p_len = total_projectors
+                .checked_mul(spinor)
+                .and_then(|v| v.checked_mul(n_bands))
+                .ok_or(PlanewaveError::BoxOverflow)?;
+            if p_buf.len() < p_len {
+                p_buf.resize(p_len, Complex::new(T::zero(), T::zero()));
+            }
+            if x_buf.len() < p_len {
+                x_buf.resize(p_len, Complex::new(T::zero(), T::zero()));
+            }
+            p_buf[..p_len].fill(Complex::new(T::zero(), T::zero()));
+            x_buf[..p_len].fill(Complex::new(T::zero(), T::zero()));
+
+            let psi_offset_base = g_max * spinor * band_cap * slot;
+            let psi_band_stride = (g_max * spinor) as isize;
+            let h_offset_base = g_max * spinor * band_cap * slot;
+
+            // P = B^H psi, local rows per atom.
+            let mut atom_off = 0usize;
+            for chunk in chunks.iter() {
+                let valid = chunk.valid_rows(table_slot)?;
+                if valid != n_g {
+                    return Err(PlanewaveError::ShapeMismatch {
+                        what: "projector valid G rows",
+                        expected: n_g,
+                        actual: valid,
+                    });
+                }
+                let chunk_slice = chunk.slot_slice(table_slot)?;
+                let chunk_g_max = chunk.g_max;
+                let mut col_offset = 0usize;
+                for &n_basis in &chunk.atom_basis {
+                    if n_g > 0 && n_basis > 0 {
+                        for spin_axis in 0..spinor {
+                            let psi_offset = psi_offset_base + g_max * spin_axis;
+                            T::gemm_into(
+                                engine,
+                                [n_g, n_basis],
+                                [1, chunk_g_max as isize],
+                                col_offset as isize,
+                                chunk_slice,
+                                [n_g, n_bands],
+                                [1, psi_band_stride],
+                                psi_offset as isize,
+                                psi_data,
+                                [n_basis, n_bands],
+                                [1, (n_basis * spinor) as isize],
+                                (atom_off + n_basis * spin_axis) as isize,
+                                p_buf,
+                                0,
+                                0,
+                                true,
+                                false,
+                            )?;
+                        }
+                    }
+                    atom_off += n_basis * spinor * n_bands;
+                    col_offset += n_basis;
+                }
+            }
+            debug_assert_eq!(atom_off, p_len);
+
+            // Sum P over the G-sharing ranks of the process column.
+            if pg > 1 {
+                let reduce_len = p_len.checked_mul(2).ok_or(PlanewaveError::BoxOverflow)?;
+                if reduce_buf.len() < reduce_len {
+                    reduce_buf.resize(reduce_len, 0.0);
+                }
+                for (index, value) in p_buf[..p_len].iter().enumerate() {
+                    reduce_buf[2 * index] = value.re.to_f64();
+                    reduce_buf[2 * index + 1] = value.im.to_f64();
+                }
+                grid.column()
+                    .all_reduce_sum_f64(&mut reduce_buf[..reduce_len])?;
+                for (index, value) in p_buf[..p_len].iter_mut().enumerate() {
+                    *value = Complex::new(
+                        T::from_f64(reduce_buf[2 * index]),
+                        T::from_f64(reduce_buf[2 * index + 1]),
+                    );
+                }
+            }
+
+            // X = D P with D block diagonal in atoms.
+            let mut atom_off = 0usize;
+            let mut atom_index = 0usize;
+            for chunk in chunks.iter() {
+                for &n_basis in &chunk.atom_basis {
+                    let rows = n_basis * spinor;
+                    let seg_len = rows * n_bands;
+                    if rows > 0 && n_bands > 0 {
+                        let d_block =
+                            d_blocks
+                                .get(atom_index)
+                                .ok_or(PlanewaveError::ShapeMismatch {
+                                    what: "D block count",
+                                    expected: atom_index + 1,
+                                    actual: d_blocks.len(),
+                                })?;
+                        T::gemm_into(
+                            engine,
+                            [rows, rows],
+                            [1, rows as isize],
+                            0,
+                            d_block,
+                            [rows, n_bands],
+                            [1, rows as isize],
+                            atom_off as isize,
+                            p_buf,
+                            [rows, n_bands],
+                            [1, rows as isize],
+                            atom_off as isize,
+                            x_buf,
+                            1,
+                            0,
+                            false,
+                            false,
+                        )?;
+                    }
+                    atom_off += seg_len;
+                    atom_index += 1;
+                }
+            }
+            debug_assert_eq!(atom_off, p_len);
+
+            // H psi += B X.
+            let mut atom_off = 0usize;
+            let mut atom_index = 0usize;
+            for chunk in chunks.iter() {
+                let chunk_slice = chunk.slot_slice(table_slot)?;
+                let chunk_g_max = chunk.g_max;
+                let mut col_offset = 0usize;
+                for &n_basis in &chunk.atom_basis {
+                    let rows = n_basis * spinor;
+                    let seg_len = rows * n_bands;
+                    if n_g > 0 && n_basis > 0 {
+                        for spin_axis in 0..spinor {
+                            let h_offset = h_offset_base + g_max * spin_axis;
+                            T::gemm_into(
+                                engine,
+                                [n_g, n_basis],
+                                [1, chunk_g_max as isize],
+                                col_offset as isize,
+                                chunk_slice,
+                                [n_basis, n_bands],
+                                [1, rows as isize],
+                                (atom_off + n_basis * spin_axis) as isize,
+                                x_buf,
+                                [n_g, n_bands],
+                                [1, psi_band_stride],
+                                h_offset as isize,
+                                h_data,
+                                1,
+                                0,
+                                false,
+                                true,
+                            )?;
+                        }
+                    }
+                    atom_off += seg_len;
+                    col_offset += n_basis;
+                    atom_index += 1;
+                }
+            }
+            let _ = atom_index;
+        }
+        Ok(())
+    }
+
+    fn local_diagonal(&self, id: KsId, spin_axis: usize) -> Result<T, PlanewaveError> {
+        let value = if self.potential_ncomp == 1 {
+            self.potential_avg[0]
+        } else if self.spinor == 1 && self.potential_ncomp == 2 {
+            if id.spin >= 2 {
+                return Err(PlanewaveError::ShapeMismatch {
+                    what: "potential spin component",
+                    expected: 2,
+                    actual: id.spin + 1,
+                });
+            }
+            self.potential_avg[id.spin]
+        } else if self.spinor == 2 && self.potential_ncomp == 4 {
+            if spin_axis == 0 {
+                self.potential_avg[0].add(self.potential_avg[3])
+            } else {
+                self.potential_avg[0].sub(self.potential_avg[3])
+            }
+        } else {
+            self.potential_avg[0]
+        };
+        Ok(value)
+    }
+
+    fn compute_slot_diagonal(&self, id: KsId) -> Result<Vec<T>, PlanewaveError> {
+        // Hand-written contraction: each G row of B D B^H is a single-row
+        // bilinear form over the atom projectors; the cached per-slot diagonal
+        // path evaluates it directly to avoid a tenferro GEMM dispatch per row.
+        let table_slot = *self
+            .table_slots
+            .get(&id)
+            .ok_or(PlanewaveError::MissingKsId { id })?;
+        let local_g = self.g_map.local_slot(id)?;
+        let n_g = local_g.len();
+        let spinor = self.spinor;
+        let kinetic = self
+            .kinetic
+            .get(&id)
+            .ok_or(PlanewaveError::MissingKsId { id })?;
+        let mut values = vec![T::zero(); n_g * spinor];
+        for row in 0..n_g {
+            for spin_axis in 0..spinor {
+                let base = kinetic[row].add(self.local_diagonal(id, spin_axis)?);
+                let mut nonlocal = Complex::new(T::zero(), T::zero());
+                let mut atom_index = 0usize;
+                for chunk in &self.chunks {
+                    let valid = chunk.valid_rows(table_slot)?;
+                    if valid != n_g {
+                        return Err(PlanewaveError::ShapeMismatch {
+                            what: "projector valid G rows",
+                            expected: n_g,
+                            actual: valid,
+                        });
+                    }
+                    let chunk_slice = chunk.slot_slice(table_slot)?;
+                    let chunk_g_max = chunk.g_max;
+                    let mut col_offset = 0usize;
+                    for &n_basis in &chunk.atom_basis {
+                        if n_basis > 0 {
+                            let rows = n_basis * spinor;
+                            let d_block = &self.d_blocks[atom_index];
+                            for p in 0..n_basis {
+                                let bp = chunk_slice[row + chunk_g_max * (col_offset + p)];
+                                for q in 0..n_basis {
+                                    let bq =
+                                        cconj(chunk_slice[row + chunk_g_max * (col_offset + q)]);
+                                    let bq_b = cmul(bp, bq);
+                                    let d_index = (p + n_basis * spin_axis)
+                                        + rows * (q + n_basis * spin_axis);
+                                    nonlocal = cadd(nonlocal, cmul(d_block[d_index], bq_b));
+                                }
+                            }
+                        }
+                        col_offset += n_basis;
+                        atom_index += 1;
+                    }
+                }
+                values[row + n_g * spin_axis] = base.add(nonlocal.re);
+            }
+        }
+        Ok(values)
+    }
+}
+
+impl<T: WaveScalar> BlockOperator<T> for PlaneWaveOperator<T> {
+    fn apply(
+        &mut self,
+        psi: &WaveBlock<T>,
+        h: &mut WaveBlock<T>,
+        s: Option<&mut WaveBlock<T>>,
+    ) -> Result<(), PlanewaveError> {
+        self.validate_block_pair(psi)?;
+        psi.ensure_compatible(h)?;
+        if let Some(s_block) = s.as_deref() {
+            psi.ensure_compatible(s_block)?;
+        }
+        self.apply_local_part(psi, h)?;
+        self.add_kinetic(psi, h)?;
+        self.apply_nonlocal(psi, h)?;
+        if let Some(s_block) = s {
+            let shape = s_block.data().shape();
+            let g_max = shape[0];
+            let spinor = self.spinor;
+            let band_cap = shape[2];
+            let psi_data = psi.data_slice();
+            let s_data = s_block.data_mut();
+            for (slot, _) in psi.slots().iter().enumerate() {
+                let n_g = psi.n_g()[slot];
+                let n_bands = psi.band_local(slot);
+                for band in 0..n_bands {
+                    for spin_axis in 0..spinor {
+                        for row in 0..n_g {
+                            let index =
+                                row + g_max * (spin_axis + spinor * (band + band_cap * slot));
+                            s_data[index] = psi_data[index];
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn diagonals(
+        &self,
+        slots: &[KsId],
+        h: &mut TypedTensor<T>,
+        s: Option<&mut TypedTensor<T>>,
+    ) -> Result<(), PlanewaveError> {
+        let h_shape_slice = h.shape();
+        if h_shape_slice.len() != 3 {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "diagonal buffer rank",
+                expected: 3,
+                actual: h_shape_slice.len(),
+            });
+        }
+        let h_shape = [h_shape_slice[0], h_shape_slice[1], h_shape_slice[2]];
+        if h_shape[1] != self.spinor {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "diagonal spinor",
+                expected: self.spinor,
+                actual: h_shape[1],
+            });
+        }
+        if h_shape[2] != slots.len() {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "diagonal slots",
+                expected: slots.len(),
+                actual: h_shape[2],
+            });
+        }
+        if let Some(s_tensor) = s.as_deref()
+            && s_tensor.shape() != h_shape
+        {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "S diagonal buffer shape",
+                expected: h.n_elements(),
+                actual: s_tensor.n_elements(),
+            });
+        }
+        let g_max_buf = h_shape[0];
+        for id in slots {
+            let n_g = self.g_map.local_slot(*id)?.len();
+            if g_max_buf < n_g {
+                return Err(PlanewaveError::ShapeMismatch {
+                    what: "diagonal G_local_max",
+                    expected: n_g,
+                    actual: g_max_buf,
+                });
+            }
+        }
+
+        {
+            let h_data = h.host_data_mut().map_err(PlanewaveError::Tensor)?;
+            let mut s_data_holder = match s {
+                Some(tensor) => Some(tensor.host_data_mut().map_err(PlanewaveError::Tensor)?),
+                None => None,
+            };
+            for (slot_pos, id) in slots.iter().enumerate() {
+                let n_g = self.g_map.local_slot(*id)?.len();
+                let spinor = self.spinor;
+                let cached = self.diagonal_cache.borrow().contains_key(id);
+                if cached {
+                    let cache = self.diagonal_cache.borrow();
+                    let values = cache.get(id).ok_or(PlanewaveError::InvalidData {
+                        what: "diagonal cache entry",
+                    })?;
+                    for spin_axis in 0..spinor {
+                        for row in 0..n_g {
+                            let dst = row + g_max_buf * (spin_axis + spinor * slot_pos);
+                            h_data[dst] = values[row + n_g * spin_axis];
+                            if let Some(data) = s_data_holder.as_deref_mut() {
+                                data[dst] = T::one();
+                            }
+                        }
+                    }
+                } else {
+                    let values = self.compute_slot_diagonal(*id)?;
+                    for spin_axis in 0..spinor {
+                        for row in 0..n_g {
+                            let dst = row + g_max_buf * (spin_axis + spinor * slot_pos);
+                            h_data[dst] = values[row + n_g * spin_axis];
+                            if let Some(data) = s_data_holder.as_deref_mut() {
+                                data[dst] = T::one();
+                            }
+                        }
+                    }
+                    self.diagonal_cache.borrow_mut().insert(*id, values);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T: WaveScalar> GatherLocal<T> {
+    fn ensure_serial_blocks(&mut self, psi: &WaveBlock<T>) -> Result<(), PlanewaveError> {
+        let counts: Vec<usize> = (0..psi.slots().len())
+            .map(|slot| psi.band_local(slot))
+            .collect();
+        let rebuild = self.serial_slots != psi.slots() || self.serial_counts != counts;
+        if rebuild {
+            let band_map = BandMap::block_cyclic(&counts, &self.serial_grid, 1, false)?;
+            let serial_in = WaveBlock::zeros(
+                psi.slots().to_vec(),
+                GSphere::Full,
+                self.spinor,
+                Arc::clone(&self.serial_grid),
+                Arc::clone(&self.serial_g_map),
+                band_map.clone(),
+            )?;
+            let serial_out = WaveBlock::zeros(
+                psi.slots().to_vec(),
+                GSphere::Full,
+                self.spinor,
+                Arc::clone(&self.serial_grid),
+                Arc::clone(&self.serial_g_map),
+                band_map,
+            )?;
+            self.serial_in = Some(serial_in);
+            self.serial_out = Some(serial_out);
+            self.serial_slots = psi.slots().to_vec();
+            self.serial_counts = counts;
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        engine: &mut CpuEngine,
+        potential: &TypedTensor<T>,
+        psi: &WaveBlock<T>,
+        h: &mut WaveBlock<T>,
+    ) -> Result<(), PlanewaveError> {
+        self.ensure_serial_blocks(psi)?;
+        let spinor = self.spinor;
+        let pg = self.pg;
+        let rank_g = self.rank_g;
+        let psi_shape = psi.data().shape();
+        let g_max = psi_shape[0];
+        let band_cap = psi_shape[2];
+        let psi_data = psi.data_slice();
+        let h_shape = h.data().shape();
+        let h_g_max = h_shape[0];
+        let h_band_cap = h_shape[2];
+
+        {
+            let Self {
+                grid,
+                serial_in,
+                slot_owners,
+                slot_index,
+                send_buf,
+                recv_buf,
+                ..
+            } = self;
+            let serial_in = serial_in.as_mut().ok_or(PlanewaveError::InvalidData {
+                what: "gather serial input block",
+            })?;
+            let serial_shape = serial_in.data().shape();
+            let serial_g_max = serial_shape[0];
+            let serial_band_cap = serial_shape[2];
+            for (slot, id) in psi.slots().iter().enumerate() {
+                let op_slot = *slot_index
+                    .get(id)
+                    .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+                let owners = &slot_owners[op_slot];
+                let local_g = owners.counts[rank_g];
+                if local_g != psi.n_g()[slot] {
+                    return Err(PlanewaveError::IncompatibleBlocks {
+                        what: "GMap local row count",
+                    });
+                }
+                let n_bands = psi.band_local(slot);
+                for band in 0..n_bands {
+                    for &base in &owners.send_displs {
+                        for spin_axis in 0..spinor {
+                            for row in 0..local_g {
+                                let src =
+                                    row + g_max * (spin_axis + spinor * (band + band_cap * slot));
+                                let value = psi_data[src];
+                                send_buf[base + row + local_g * spin_axis] =
+                                    Complex64::new(value.re.to_f64(), value.im.to_f64());
+                            }
+                        }
+                    }
+                    let send_len = owners.send_displs[pg - 1] + owners.send_counts[pg - 1];
+                    let recv_len = owners.recv_displs[pg - 1] + owners.recv_counts[pg - 1];
+                    grid.column().all_to_all_v_c64(
+                        &send_buf[..send_len],
+                        &owners.send_counts,
+                        &owners.send_displs,
+                        &mut recv_buf[..recv_len],
+                        &owners.recv_counts,
+                        &owners.recv_displs,
+                    )?;
+                    let serial_data = serial_in.data_mut();
+                    for src in 0..pg {
+                        let list = &owners.global_by_owner[src];
+                        let n_src_g = owners.counts[src];
+                        let offset = owners.recv_displs[src];
+                        for spin_axis in 0..spinor {
+                            for k in 0..n_src_g {
+                                let global_g = list[k];
+                                let dst = global_g
+                                    + serial_g_max
+                                        * (spin_axis + spinor * (band + serial_band_cap * slot));
+                                let value = recv_buf[offset + k + n_src_g * spin_axis];
+                                serial_data[dst] =
+                                    Complex::new(T::from_f64(value.re), T::from_f64(value.im));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let Self {
+                serial_fft,
+                serial_in,
+                serial_out,
+                ..
+            } = self;
+            let serial_in = serial_in.as_ref().ok_or(PlanewaveError::InvalidData {
+                what: "gather serial input block",
+            })?;
+            let serial_out = serial_out.as_mut().ok_or(PlanewaveError::InvalidData {
+                what: "gather serial output block",
+            })?;
+            serial_fft.apply_local(engine, potential, serial_in, serial_out)?;
+        }
+
+        {
+            let Self {
+                serial_out,
+                slot_owners,
+                slot_index,
+                ..
+            } = self;
+            let serial_out = serial_out.as_ref().ok_or(PlanewaveError::InvalidData {
+                what: "gather serial output block",
+            })?;
+            let serial_shape = serial_out.data().shape();
+            let serial_g_max = serial_shape[0];
+            let serial_band_cap = serial_shape[2];
+            let serial_data = serial_out.data_slice();
+            let h_data = h.data_mut();
+            for (slot, id) in psi.slots().iter().enumerate() {
+                let op_slot = *slot_index
+                    .get(id)
+                    .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+                let owners = &slot_owners[op_slot];
+                let local_list = &owners.global_by_owner[rank_g];
+                let n_bands = psi.band_local(slot);
+                for band in 0..n_bands {
+                    for spin_axis in 0..spinor {
+                        for (row, &global_g) in local_list.iter().enumerate() {
+                            let src = global_g
+                                + serial_g_max
+                                    * (spin_axis + spinor * (band + serial_band_cap * slot));
+                            let dst =
+                                row + h_g_max * (spin_axis + spinor * (band + h_band_cap * slot));
+                            h_data[dst] = serial_data[src];
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn maps_from_table(map_table: BTreeMap<KsId, Arc<SphereBoxMap>>) -> Vec<(KsId, Arc<SphereBoxMap>)> {
+    map_table.into_iter().collect()
+}
