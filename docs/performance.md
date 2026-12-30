@@ -28,7 +28,7 @@ Named by the maintainer (decision 19). The main target is 100 to 1,000 atoms; th
 
 The bands are estimates for 8 valence electrons per atom, no spin polarization and 25 % empty bands. 25 % is relative to the occupied bands. The CPU nodes are the first goal. The row of GPUs follows in the order of decision 5: one device for L is a comparison, several devices are the target for L and XL, and the range for XXL is exploratory.
 
-First estimates (`scripts/size-model.py`): 135 bohr³ per atom, cutoff 50 Ry, 13 projectors per atom, complex f64, subspace of 2 $N_b$ with ψ, Hψ and Sψ, for **one** k point held in memory. XL and XXL are taken as real Γ; a shifted k point or spinors double the basis, the projectors and the matrix. Work space, padding and dense fields are left out. Step 0.14 replaces the numbers.
+First estimates (`scripts/size-model.py`): 135 bohr³ per atom, cutoff 50 Ry, 13 projectors per atom, complex f64, subspace of 2 $N_b$ with ψ, Hψ and Sψ, for **one** k point held in memory. XL and XXL are taken as real Γ; with a complex scalar state the basis, the projectors and the matrix are twice as large. Spinors double the basis once more; the projectors only if they are stored for each spin component. Work space, padding and dense fields are left out. Step 0.14 replaces the numbers.
 
 | | plane waves, full sphere | edge of a cubic box | basis block in the solver | stored projectors, one copy | one subspace matrix |
 |---|---|---|---|---|---|
@@ -120,7 +120,7 @@ A k group has $P = P_G P_b$ ranks. The ranks with the same bands form a **column
 |---|---|---|
 | Local part, density: FFT | none for $P_G = 1$. Otherwise one of two temporary layouts: bands of a batch dealt out as whole bands inside the column ($0.065\,(1-1/P_G)$ of the FFT box per band and direction), or sphere columns with one exchange inside the FFT ($0.20\,(1-1/P_G)$) | column |
 | Projections $P=\beta^\dagger\psi$ | sum of $N_p \times$ local bands $\times$ components | column |
-| Density, smooth part | partial densities brought to matching planes inside the column, then summed; or sent directly to the owners of the dense grid. The potential takes the reverse way | column, row, k groups |
+| Density, smooth part | partial densities of whole-band FFTs summed plane by plane inside the column, then over the row at matching planes; or sent directly to the owners of the dense grid. The potential takes the reverse way | column, row, k groups |
 | Gram matrices $A^\dagger B$ | panels of the bands of B: a rank receives $G_{\mathrm{local}} \times$ components $\times (B_{\mathrm{global}}-B_{\mathrm{local}})$ coefficients, with the actual widths of A and B (active, locked, trial vectors); then one sum over G per tile and its way to the tile owner | row, then column, then solver grid |
 | Rotations $\psi Z$, also of Hψ and Sψ | panels of the input bands or partial sums of the output bands, for each of the three sets, and the matching panels of $Z$ | row; from the solver grid |
 | Norms, residuals | one number per local band | column |

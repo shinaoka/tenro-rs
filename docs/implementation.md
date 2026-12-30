@@ -119,9 +119,9 @@ Part 2b widens the kernels. The lanes are independent after 2a.
 | 2b.6 | T2.4 | S-metric, soft locking, loss of rank, warm start after a level crossing |
 | 2b.7 | T2.1 | MPI: process grid G × bands with ownership maps and collectives of rows and columns, spheres, FFT and box map |
 | 2b.8 | T2.2, T2.3 | MPI: projector blocks, H and S |
-| 2b.9 | T2.4 | MPI: overlaps and rotations across band columns, tested on 2 × 2 and an uneven grid with nonzero off-diagonal tiles and a rotation that mixes columns; a pair broken by locking and a column without active bands; Davidson with replicated subspace matrices; block-cyclic bands with locking |
+| 2b.9 | T2.4 | MPI: overlaps and rotations across band columns, tested on 2 × 2 and an uneven grid with nonzero off-diagonal tiles and a rotation that mixes columns, against the result of one rank; a pair broken by locking and a column without active bands; Davidson with replicated subspace matrices; block-cyclic bands with locking |
 | 2b.10 | T2.5, T2.6 | MPI: density with matching planes before the row sum, augmentation, potentials and their way back |
-| 2b.11 | T2.4 | distributed subspace problem on its own grid |
+| 2b.11 | T2.4 | distributed subspace problem on its own grid, with the test cases of 2b.9 |
 | 2b.12 | T2.7 | `onsite`: Coulomb tensors, against stored values |
 | 2b.13 | T2.7 | `onsite`: LDA, then GGA on the angular grid |
 | 2b.14 | T2.7 | `onsite`: grids symmetric under the group; covariance of D |

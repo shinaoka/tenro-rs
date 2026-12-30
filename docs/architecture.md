@@ -99,8 +99,9 @@ pub struct WaveBlock<T> {
     slots: Vec<KsId>,        // which k and spin each slot holds
     grid: Arc<ProcessGrid>,  // row and column communicators; 1 x 1 in a serial run
     g_owner: Arc<GMap>,      // global index of each local row, per slot
-    band_owner: BandMap,     // global identity of each local band, active or locked, per slot (block-cyclic); the same
-                             // list on all ranks of the k group. `apply` keeps it, `rotate` takes the map of its output
+    band_owner: BandMap,     // global identity of each local band, per slot (block-cyclic). The table of all bands with
+                             // owner and lock state is the same on all ranks of the k group; the list of local bands
+                             // only within a column. `apply` keeps the map, `rotate` takes the map of its output
     n_g: Vec<usize>,         // rows on this rank per slot; the rest is padding
     dim: Vec<usize>,         // independent coefficients over all ranks per slot
     n_band: Vec<usize>,      // active bands on this rank per slot
