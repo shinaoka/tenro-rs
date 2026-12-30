@@ -76,7 +76,7 @@ The ranks are divided into **k groups**. Each k point and spin belongs to one gr
 
 ### Process grid of a k group
 
-Proposed (decision 14). The layout over ranks is chosen for large parallel runs, from the communication, the memory and the largest usable number of
+Proposed and provisional (decision 14): this is the baseline that steps 0.14 and 0.15 compare with the alternative below. The layout over ranks is chosen for large parallel runs, from the communication, the memory and the largest usable number of
 ranks at a target size. Timings of small boxes or of one node do not choose it; they set only local parameters (last paragraph of this section).
 
 A k group has $P = M K$ ranks: $K$ **band groups** of $M$ ranks each. Two layouts of a wavefunction block are used:
@@ -86,41 +86,48 @@ A k group has $P = M K$ ranks: $K$ **band groups** of $M$ ranks each. Two layout
 | **G layout** (permanent) | $1/P$ of the G vectors, all bands of the block | GEMM, projections, inner products, residuals |
 | **FFT layout** (temporary) | $1/M$ of the G vectors in whole columns, the bands of its band group | local potential, density |
 
-- The G layout is nested in the FFT layout: part $m$ of $M$ is the union of $K$ parts of the G layout. The change of layout is then an all-to-all among the $K$ ranks with the same $m$, not among all $P$.
+- The G layout is nested in the FFT layout: whole columns are divided by weight into $M$ parts, then the rows of each part among $K$ permanent owners. Part $m$ of $M$ is the union of $K$ parts of the G layout, so the change of layout is an all-to-all among the $K$ ranks with the same $m$, not among all $P$.
+- Good balance does not follow from the nesting: coefficients, columns, output planes and active bands are different weights. A grid is accepted with the largest and smallest load per rank and per node in both layouts, also for skewed cells and the half sphere at Γ.
 - Inside a band group, one FFT is shared by $M$ ranks: 1D transforms on the sphere columns, one exchange among $M$ ranks, 2D transforms on the planes.
 - $M = 1$ gives whole FFTs of distributed bands, $K = 1$ gives sphere columns only. Both, and everything between, are the same code path with other $M$ and $K$.
 - **A band group stays inside one node.** The exchange inside an FFT is then not on the network. Bands and k points are what is divided over nodes.
 - **Threads first inside a node.** The default is $M = 1$: one rank per NUMA domain, or per node if that is measured to be better, with a thread team over the bands of the rank. Threads then do what a band group of several ranks would do, without an exchange, with fewer ranks and larger messages on the network, and with one copy of the potential per rank. $M > 1$ is used only where it is measured to be better, for example with fewer bands than ranks times threads.
-- This needs every part of the local operator to run on the thread team, including packing, unpacking and transposition. In the one-node results of T0.3 (96³, 16 bands, variant (b)) the FFTs gain a factor of 12.6 from 1 to 16 threads over bands (478 to 38 ms), but the transposition gains nothing (38 to 37 ms). Four ranks with four threads each were the fastest setting of variant (c) (31 ms, against 82 ms with one rank and 16 threads inside the FFT), so the best setting is still to be measured with $M = 1$ and threads over bands (variant (a)).
+- This needs every part of the local operator to run on the thread team, including packing, unpacking and transposition. In the one-node results of T0.3 (96³, 16 bands, variant (b)) the FFTs gain a factor of 12.6 from 1 to 16 threads over bands (478 to 38 ms), but the exchange gains nothing (38 to 37 ms): in this prototype it runs on the calling thread only, outside the team, like the internal transposition (about 32 ms). Together they are about 70 of 108 ms. Four ranks with four threads each were the fastest setting of variant (c) (31 ms, against 82 ms with one rank and 16 threads inside the FFT), so the best setting is still to be measured with $M = 1$ and threads over bands (variant (a)).
 - The array shape `[G, spinor, band]` is the same in both layouts, and so is every interface above the local operator.
 
-Volume per band and direction, as a fraction of the FFT box, for a sphere radius of 1/4 of the box edge. It counts what leaves a rank; an exchange inside a node is not network traffic.
+Volume per band and direction, as a fraction of the FFT box, for a sphere radius of 1/4 of the box edge. These are averages for balanced parts and full complex states. They are not bounds: the volume of the critical rank is counted from the ownership maps, and traffic inside a node is counted separately from that on the network.
 
-| Exchange | Among | Volume | Limit |
+| Exchange | Among | Volume | Nonempty work on every rank needs |
 |---|---|---|---|
-| G layout to FFT layout | $K$ ranks | $\frac{4\pi}{3}\frac{1}{64}(1-\frac1K) \approx 0.065\,(1-\frac1K)$ | $K \le$ number of bands in the block that are not locked (band pairs at Γ) |
-| inside the FFT | $M$ ranks | $\frac{\pi}{16}(1-\frac1M) \approx 0.20\,(1-\frac1M)$ | $M \le$ number of planes |
+| G layout to FFT layout | $K$ ranks | $\frac{4\pi}{3}\frac{1}{64}(1-\frac1K) \approx 0.065\,(1-\frac1K)$ | $K \le$ bands transformed in this phase; with band pairs at Γ, half of them, rounded up |
+| inside the FFT | $M$ ranks | $\frac{\pi}{16}(1-\frac1M) \approx 0.20\,(1-\frac1M)$ | $M \le$ usable columns, output planes and ranks of a node |
 
-What remains global in a k group are the sums of $P=\beta^\dagger\psi$ ($N_p N_b$ numbers) and of the subspace matrices ($n^2$ numbers for a subspace of dimension $n$), and the dense eigenproblem.
+- **Real Γ:** the coefficients per orbital are about half (the self-conjugate one is counted once). The exchange inside the FFT is counted per transform: a pair of bands shares one, an odd last band has its own.
+- **Spinors:** two components per band move together; they do not double the number of bands to divide.
+- **Locked bands:** the bands that are transformed are fewer in late Davidson steps than for the density. The limits hold for each phase. Active bands are divided again over the band groups in each application; locked bands keep their place in the G layout, because orthogonalization and rotation still need them.
+- **Density and potential:** each band group sums its bands on its own planes; the parts are then summed over the band groups and k groups to the owners of the dense field, with an explicit change of layout where the slabs or G lists differ. The potential takes the way back.
 
-- **The eigenproblem has its own set of ranks**, chosen independently of $M$ and $K$; it may be smaller than the k group, because a dense eigensolver stops scaling earlier.
-- A replicated complex matrix of dimension $10^4$ takes 1.6 GB on every rank. Large subspace matrices are therefore reduced directly to their tiles (table below), without a full copy on any rank.
+**Sums over the k group.** The amplitudes $P=\beta^\dagger\psi$ (projectors × bands × components; chunks bound the memory, not the traffic), the Gram matrices with active and locked bands, and the norms are summed over all $P$ ranks. They, or the eigenproblem, may limit the scaling before the FFT does.
 
-**What would change this layout:** the sums over the k group, not the FFT, dominate at the target size (then a G layout that is also divided over bands is compared); or the network exchange is measured to be faster with band groups across nodes.
+- **The eigenproblem has its own set of ranks**, chosen independently of $M$ and $K$; it may be smaller than the k group.
+- The size that counts is the largest Davidson dimension $n$ (retained and expansion vectors), not the number of bands. One complex f64 matrix with $n=10^4$ takes 1.6 GB; H, S, the Ritz vectors and the workspace are separate. If replicated, every rank holds them.
+- Large subspace matrices are reduced panel by panel, in a fixed order, to the tiles of the eigensolver ranks, without a send buffer of $n^2$ numbers. The Ritz vectors come back in panels that rotate ψ, Hψ and Sψ; no rank gathers all of them. Tiles remove the copies, not the sum over G or the delivery of the panels: both are in the model.
+
+**The alternative: a permanent G × band layout.** The bands of the G layout are divided too. Payloads and local memory are smaller, but Gram matrices and rotations then exchange panels between bands. It is compared with the baseline in step 0.14 at the target size, by the complete solver step and not by the FFT alone. Until then no interface of the solver assumes that a rank holds all bands (`BlockMetric`, `BlockOperator`).
 
 **Small benchmarks choose only:** the number of bands per FFT batch, threads per rank, ranks per node, and $M$ within a node. The one-node results of T0.3 are used in this way and are no evidence for the layout over nodes.
 
-Other codes, from papers and manuals (for GPL codes and VASP nothing else was used) and, for SIRIUS, its source:
+Other codes, from papers and manuals (for GPL codes and VASP nothing else was used) and, for SIRIUS, its source. They show what has been tried, not that this grid is the best at our size.
 
 | Code | Layout |
 |---|---|
-| Qbox | process grid over G, bands, k points and spin; FFT communication along one dimension only ([roadmap 2022](https://arxiv.org/abs/2209.12747)) |
-| ABINIT | bands × FFT grid; transposition within one direction of the grid ([Bottin et al.](https://arxiv.org/abs/0707.3405)) |
-| CASTEP | changed to a logical grid with sides of about $\sqrt P$, after the all-to-all of the FFT had limited the scaling ([talk](https://lancaster.ac.uk/staff/drummonn/PAX-HPC_Lancaster/exascale_dft.pdf)) |
-| VASP | `KPAR` and `NCORE`: ranks that share the FFT of one band; advice to keep them on one node ([manual](https://vasp.at/wiki/NCORE)) |
-| QE | G vectors first, with further levels; on GPUs the advice is to keep the division over G inside one GPU ([Carnimeo et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC10601483/)) |
-| PWDFT | whole FFTs of distributed bands, G layout for GEMM, all-to-all between them; at most one rank per band; the eigensolver on fewer ranks ([2019](https://arxiv.org/abs/1905.01348), [2024](https://arxiv.org/abs/2406.10765)) |
-| SIRIUS | permanent [N × 1], redistributed to [M × K] for the FFT; the default is M = 1 (`core/wf/wave_functions.hpp`, option `fft_mode`) |
+| Qbox | process grid over G, bands, k points and spin; FFT communication along the first dimension only ([roadmap 2022](https://arxiv.org/abs/2209.12747), section on Qbox) |
+| ABINIT | bands × FFT grid; transposition within one line of the grid ([Bottin et al. 2007](https://arxiv.org/abs/0707.3405), section 4) |
+| CASTEP | a talk proposes a logical grid with sides of about $\sqrt P$, because the all-to-all of the FFT limits the scaling ([slides](https://lancaster.ac.uk/staff/drummonn/PAX-HPC_Lancaster/exascale_dft.pdf)) |
+| VASP | `NCORE` ranks share the FFT of one band; for MPI runs the advice is at most the cores of a node. With OpenMP or GPUs it is 1 ([manual](https://vasp.at/wiki/NCORE)) |
+| QE | G vectors, with further levels; for GPUs the paper finds it often feasible to keep the whole division over G inside one GPU ([Carnimeo et al. 2023](https://pmc.ncbi.nlm.nih.gov/articles/PMC10601483/), section 2.6) |
+| PWDFT | whole FFTs of distributed bands, G layout for GEMM, all-to-all between them; in this layout at most one rank per band ([2019](https://arxiv.org/abs/1905.01348), section 3); the dense eigensolver on fewer ranks, because it became slower with more ([2024](https://arxiv.org/abs/2406.10765), section III-D) |
+| SIRIUS | permanent [N × 1], redistributed to [M × K] for the FFT ([`wave_functions.hpp`](https://github.com/electronic-structure/SIRIUS/blob/34057b2d/src/core/wf/wave_functions.hpp)); with `fft_mode = "serial"`, the default of its input schema, the FFT communicator is one rank, so M = 1 ([`simulation_context.hpp`](https://github.com/electronic-structure/SIRIUS/blob/34057b2d/src/context/simulation_context.hpp)) |
 
 ### One owner for everything
 
