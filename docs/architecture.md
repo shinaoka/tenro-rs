@@ -20,7 +20,7 @@ A part becomes a crate only if at least one of these holds. Everything else is a
 | `tenro-planewave` | everything that touches the plane-wave layout (below) | `atomdata`, `crystal` | yes / yes |
 | `tenro` | SCF driver, bands, relaxation, PAW overlaps for Wannier functions, input and output; binary `tenro-cli` | all | yes / yes |
 
-External: tenferro (tensors, GEMM, eigensolvers, FFT), tsci-specials (special functions), pencil-rs (distributed FFT), dlinalg-rs (distributed eigensolver), threadteam,
+External: tenferro (tensors, GEMM, eigensolvers, FFT), tsci-specials (special functions), pencil-rs (distributed FFT), dlinalg-rs (distributed matrix products and eigensolver, with MPI only), threadteam,
 rsmpi-rt, xcx (functionals), moyo.
 
 Modules of `tenro-planewave`, in dependency order:
@@ -30,9 +30,10 @@ comm      communicator trait: one rank, simulated ranks, MPI
 sphere    G and k+G spheres, columns, maps to FFT boxes, distribution
 fft       wavefunction and dense-grid transforms; the variants of performance.md
 fields    dense-grid and G-space fields; map between the wavefunction box and the dense box and its adjoint, across ranks
-atoms     projector tables and blocks, augmentation functions, structure factors
+atoms     projector tables, blocks in chunks by atom ranges, augmentation functions, structure factors
 operator  block application of H and S
 eigen     block Davidson; knows only the traits BlockOperator and BlockMetric
+metric    BlockMetric: one rank with tenferro; with MPI the adapter to dlinalg-rs
 density   valence density, occupation matrices, augmentation charge, symmetrization
           (operations from crystal, rotation of harmonics from atomdata)
 potential Hartree, local, XC
@@ -92,13 +93,19 @@ pub enum SpinMode { Unpolarized, Collinear, Spinor }
 pub struct KsId { k: usize, spin: usize }
 pub enum GSphere { Full, RealGamma }         // performance.md, "Full sphere and Γ"
 
-/// Wavefunctions of one or more k points: [G_max, n_spinor, band, slot].
+/// Wavefunctions of one or more k points: [G_local_max, n_spinor, band_local, slot]. The block of this rank in the
+/// process grid G × bands (performance.md, "Process grid of a k group"); on one rank it is the whole block.
 pub struct WaveBlock<T> {
     data: Tensor<Complex<T>>, sphere: GSphere,
     slots: Vec<KsId>,        // which k and spin each slot holds
+    grid: Arc<ProcessGrid>,  // row and column communicators; 1 x 1 in a serial run
+    g_owner: Arc<GMap>,      // global index of each local row, per slot
+    band_owner: BandMap,     // global identity of each local band, per slot (block-cyclic). The table of all bands with
+                             // owner and lock state is the same on all ranks of the k group; the list of local bands
+                             // only within a column. `apply` keeps the map, `rotate` takes the map of its output
     n_g: Vec<usize>,         // rows on this rank per slot; the rest is padding
     dim: Vec<usize>,         // independent coefficients over all ranks per slot
-    n_band: Vec<usize>,      // active bands per slot
+    n_band: Vec<usize>,      // active bands on this rank per slot
 }
 
 /// On-site matrices of all atoms of one species: [pair, component, atom], pairs packed (i <= j).
@@ -106,7 +113,7 @@ pub struct WaveBlock<T> {
 pub struct OnsiteBatch { species: SpeciesId, data: Tensor<Complex64> /* f64 where real */ }
 
 /// Inner products over all plane waves of a k group: weights of the sphere mode and the sum over ranks
-/// are inside. `eigen` never forms a product, a norm or a decision from local rows.
+/// and bands are inside. `eigen` never forms a product, a norm or a decision from local rows or local bands.
 pub trait BlockMetric<T> {
     /// A^† B per slot. `out` is either replicated on the group (small problems) or distributed in
     /// tiles (large ones); then no rank ever holds the whole matrix.
@@ -114,7 +121,7 @@ pub trait BlockMetric<T> {
     /// [band, slot], on the device of the block.
     /// Solves the projected problem in the layout of `h`; `z` stays in that layout.
     fn solve(&self, h: &SubspaceBlock<T>, s: Option<&SubspaceBlock<T>>, z: &mut SubspaceBlock<T>, e: &mut RitzValues) -> Result<()>;
-    /// x = a Z for psi, H psi and S psi. Collective: a rank owns rows of `a` but only tiles of `z`.
+    /// x = a Z for psi, H psi and S psi. Collective: a rank owns rows of some bands of `a`, and only tiles of `z`.
     /// Workspace is bounded; no rank gathers all of `z` in the distributed layout.
     fn rotate(&self, a: &WaveBlock<T>, z: &SubspaceBlock<T>, x: &mut WaveBlock<T>) -> Result<()>;
     fn norms_sq(&self, a: &WaveBlock<T>, out: &mut Tensor<T>) -> Result<()>;
@@ -136,10 +143,49 @@ tables with separate names and types: the **augmentation** transform (function o
 used for Wannier functions). For ultrasoft data the second is the first, also if the file contains partial waves; and such waves never switch on the on-site energy (`kind` decides). They agree only at zero. The test is made once per species, not per atom. If S = 1 for all species, the solver skips every product
 with S.
 
+## Eigensolver and distributed products
+
+Decisions 20 and 21. The equations are in the book (Eigensolver and SCF; Operations on divided wavefunctions).
+
+**Solver.** `eigen` takes start vectors, the number of requested states and tolerances, and returns Ritz values, vectors, residual norms and a convergence status for each band.
+
+- For the basis V it keeps HV and, if S ≠ 1, SV, and rotates the three sets with the same Z. The projected overlap is left out only while the basis is orthonormal to the required tolerance.
+- Band identities survive soft locking, restart and warm start. Only the corrections (residual, preconditioner, H and S on new vectors) use the number of unlocked bands. Gram matrices, the projected problem and rotations use the real widths of the basis and of the output; softly locked vectors are part of them.
+
+**Who owns what.**
+
+| `tenro-planewave` | dlinalg-rs |
+|---|---|
+| slots, `GMap`, `BandMap`, lock state, Γ conventions, lifetimes of the workspaces, the adapter | products AB and AᴴB with their schedules, the dense eigensolver, tiles and MPI buffers |
+
+- The adapter builds one global numbering of the rows of a slot (valid G rows and spinor components, no padding), the same for both operands. It lends the local storage where strides, owners and tile edges fit, and packs into bounded tiles otherwise.
+- With $D$ the global number of coefficients and $p$, $q$ the actual widths:
+
+| Operation | Call | Result |
+|---|---|---|
+| Gram, A[D,p]ᴴ B[D,q] | `gemm_adjoint_left` | C[p,q] in tiles, then to the owners of the solver grid |
+| Rotation, A[D,p] Z[p,q] | `gemm` | same rows as A, columns as in the target map |
+| Dense solve | generalized or standard Hermitian solver | Z stays in tiles until the rotation |
+
+- Conditions of the two calls, checked on all ranks before each of them. All operands lie on the same product grid.
+
+| | same tiles **and** owners | same tiles |
+|---|---|---|
+| `gemm_adjoint_left`, C = AᴴB | rows of A and B; columns of B and C | columns of A with rows of C |
+| `gemm`, X = AZ | rows of A and X; columns of Z and X | columns of A with rows of Z |
+
+  With the lower triangle only, C is square and its row and column tiles agree.
+- Bands left after locking or compaction, or another order of the output, can break these conditions. Then the adapter moves the operand to a compatible division of the bands on the product grid, within a bounded buffer, and moves the result to the map that `rotate` was given. Z comes from the solver grid to the product grid before `gemm`.
+- S enters through the operand SV and is never applied again inside `gram`. For the half sphere at Γ the real inner product of the book is used, with each weight once, and not a complex AᴴB on the stored half.
+- Gram uses the full output. The output of the lower triangle only is used after it has been validated for a proven Hermitian result.
+- The solver grid may be smaller than the process grid. All ranks of the k group take part in the transfers, in the same order. Where memory permits, the tiles of Z are transferred once for V, HV and SV. For large cases no rank holds a full H, S or Z.
+- Maps and buffers are kept between calls and rebuilt when locking, restart, slot, grid or order of the output changes. There is no allocation per band.
+- **COSMA schedule**, when dlinalg-rs has it: requested explicitly for each kind of product, planned with the memory that is really left on the node, and refused on all ranks before the exchange if it does not fit. The strategy that was used is recorded. There is no silent change of the algorithm.
+
 ## SCF driver
 
 The mixer in `scf-tools` solves only the small least-squares problem. The vectors and their history stay where they live (host, ranks or device) behind a trait with a batch of inner products in the metric (one global sum per batch; two dependent batches per step once there is history),
-linear combination and preconditioner; `tenro` implements it for `ScfState`.
+linear combination and preconditioner; `tenro` implements it for `ScfState`. The preconditioner acts on the residual of the density before the mixing and can be replaced (decision 23): none and Kerker first.
 
 The loop belongs to `tenro`, not to a shared framework. Only its parts are shared (`tenro-scf-tools`).
 

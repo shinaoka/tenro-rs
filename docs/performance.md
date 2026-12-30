@@ -4,13 +4,43 @@
 
 | Order | Target | Parallelism |
 |---|---|---|
-| 1 | CPU, one node and several nodes | threads (threadteam) and MPI |
+| 1 | CPU on several nodes (one node is the special case) | threads (threadteam) and MPI |
 | 2 | One GPU | the whole calculation on one device, one process |
-| Last, if needed | Several GPUs in one calculation | MPI, with GPU support added to pencil-rs |
+| 3 | Several GPUs in one calculation (sizes L and XL) | the same process grid over MPI; needs GPU-aware communication, a distributed eigensolver on GPUs and GPU support in pencil-rs |
 
-The main use is many small calculations. A machine with several GPUs then runs one calculation per GPU, which needs no
-communication between devices. Layouts are chosen for the first two targets from the start; kernels are written for the CPU first.
-Large systems on several GPUs come last. They reuse the distribution over ranks below, with device buffers in the exchanges.
+Two uses are served (decision 2): many calculations of 32 to 128 atoms, for example as data for machine learning, and large cells with defects or interfaces. For the first, a machine with several GPUs runs one calculation per GPU, which needs no
+communication between devices. Layouts are chosen for all three targets from the start; kernels are written for the CPU first.
+Large systems on several GPUs come third (decision 5). They reuse the distribution over ranks below, with device buffers in the exchanges.
+
+### Target sizes
+
+Named by the maintainer (decision 19). The main target is 100 to 1,000 atoms; the design must hold up to 4,000.
+
+| | S | M | L | XL | XXL |
+|---|---|---|---|---|---|
+| Atoms | 32 | 128 | 512 | 1,024 | 4,096 |
+| Bands | 160 | 640 | 2,560 | 5,120 | 20,480 |
+| k points calculated | 32 | 8 | 2 | 1 | 1 |
+| CPU nodes | 1 | 1 | 1–4 | 4–16 | 32–128 |
+| GPUs | 1 | 1 | 1–4 | 4–16 | 32–128 |
+| Priority | high | highest | highest | highest | medium |
+| Use | bulk | materials search | defects, surfaces | interfaces, batteries | large-scale research |
+
+The bands are estimates for 8 valence electrons per atom, no spin polarization and 25 % empty bands. 25 % is relative to the occupied bands. The CPU nodes are the first goal. The row of GPUs follows in the order of decision 5: one device for L is a comparison, several devices are the target for L and XL, and the range for XXL is exploratory.
+
+First estimates (`scripts/size-model.py`): 135 bohr³ per atom, cutoff 50 Ry, 13 projectors per atom, complex f64, subspace of 2 $N_b$ with ψ, Hψ and Sψ, for **one** k point held in memory. XL and XXL are taken as real Γ; with a complex scalar state the basis, the projectors and the matrix are twice as large. Spinors double the basis once more; the projectors only if they are stored for each spin component. Work space, padding and dense fields are left out. Step 0.14 replaces the numbers.
+
+| | plane waves, full sphere | edge of a cubic box | basis block in the solver | stored projectors, one copy | one subspace matrix |
+|---|---|---|---|---|---|
+| S | 2.6e+04 | 73 | 0.396 GB | 0.172 GB | 0.0016 GB |
+| M | 1.0e+05 | 116 | 6.34 GB | 2.75 GB | 0.026 GB |
+| L | 4.1e+05 | 185 | 101 GB | 43.9 GB | 0.42 GB |
+| XL | 8.3e+05 | 233 | 203 GB | 87.9 GB | 0.84 GB |
+| XXL | 3.3e+06 | 369 | 3.25e+03 GB | 1.41e+03 GB | 13 GB |
+
+- **Condition for stored projectors.** Every column of the process grid holds one copy. If a column lies inside one node, that node needs the whole copy for each of its columns, plus everything else that is live; more nodes do not help. Where the usable memory of a node is smaller, the projectors are generated in chunks or the column spans several nodes. For XXL (1.4 TB) this is expected on ordinary nodes; for XL (88 GB) it depends on the node.
+- A column over several nodes puts the redistribution before the FFTs, or the exchange inside them, and the projector sums on the network, even if the FFTs themselves are local.
+- Whether S and M fit on one GPU and up to which size subspace matrices may be replicated is decided with the peak memory of 0.14. For XXL they are kept in tiles.
 
 ## Where the time goes
 
@@ -31,7 +61,7 @@ FFTs dominate small cells, GEMM and the eigensolver large ones. Everything else 
 ## Layouts
 
 - Wavefunctions: `[G, spinor, band]`, column-major, complex; one block per k point and spin. The spinor axis has length 1 or 2.
-- Projectors: `[G, projector]` in chunks of atoms, as in SIRIUS, to bound the memory.
+- Projectors: `[G, projector]` in chunks of atoms, as in SIRIUS (decision 22). The caller gets a chunk with its valid rows and returns it before the next one; it cannot tell whether the chunk was stored or generated. Chunks alone do not reduce the memory while everything is stored.
 - Dense-grid fields: real; distributed over ranks as a pencil-rs array in MPI runs.
 - On-site data: `[pair, component, atom]`, grouped by species, so that all atoms of a species form one batch.
 
@@ -74,16 +104,72 @@ threads instead, and the block size is normally one.
 
 The ranks are divided into **k groups**. Each k point and spin belongs to one group; this division is always used first because it needs little communication.
 
+### Process grid of a k group
+
+Direction decided by the maintainer (decision 14): **the wavefunctions are distributed over G and over bands from the start.** The layout over ranks is chosen for
+large parallel runs. Timings of small boxes or of one node set only local parameters (end of this section).
+
+A k group has $P = P_G P_b$ ranks. The ranks with the same bands form a **column** of $P_G$ ranks, the ranks with the same G vectors a **row** of $P_b$ ranks.
+
+- A rank holds one permanent block `[G_local_max, spinor, band_local, slot]`: $1/P_G$ of the G vectors of $1/P_b$ of the bands. The global index of every local G vector and band is recorded explicitly.
+- $P_b = 1$ gives a division over G only, $P_G = 1$ whole bands on each rank. Both are shapes of the same grid, not other storage backends. $P_b > 1$ is part of the first distributed version.
+- The physics does not depend on the shape: solver code applies H, forms overlaps and rotates blocks without handling buffers or knowing the grid.
+- The dense eigenproblem has its own grid of ranks with its own size.
+
+| Operation | Exchange | Among |
+|---|---|---|
+| Local part, density: FFT | none for $P_G = 1$. Otherwise one of two temporary layouts: bands of a batch dealt out as whole bands inside the column ($0.065\,(1-1/P_G)$ of the FFT box per band and direction), or sphere columns with one exchange inside the FFT ($0.20\,(1-1/P_G)$) | column |
+| Projections $P=\beta^\dagger\psi$ | sum of $N_p \times$ local bands $\times$ components | column |
+| Density, smooth part | partial densities of whole-band FFTs summed plane by plane inside the column, then over the row at matching planes; or sent directly to the owners of the dense grid. The potential takes the reverse way | column, row, k groups |
+| Gram matrices $A^\dagger B$ | `gemm_adjoint_left`: panels of A are sent along the row and B stays, so a rank receives $G_{\mathrm{local}} \times$ components $\times (A_{\mathrm{global}}-A_{\mathrm{local}})$ coefficients, with the actual widths (locked vectors included); partial products are summed down the column to the tile owner; then the way to the solver grid | row, then column, then solver grid |
+| Rotations $\psi Z$, also of Hψ and Sψ | Z from the solver grid to the product grid; then `gemm`, for each of the three sets: panels of the input bands along the row and panels of $Z$ down the column, no sum of partial results | solver grid, then row and column |
+| Norms, residuals | one number per local band | column |
+
+The two fractions are averages for balanced parts, full complex states and a sphere radius of 1/4 of the box edge. The volume of the critical rank is counted from the ownership maps, and traffic inside a node separately from that on the network.
+
+**What this gains and what it costs.**
+
+- Where the memory allows it, a column inside one node keeps FFTs and projector sums off the network. In exchange, Gram matrices and rotations move panels of bands between nodes. For a division over G only it is the other way round. The best shape depends on the size; it is a run parameter with a default from the model of step 0.14.
+- **Projectors are copied along a row:** a rank stores $N_G N_p/P_G$ coefficients, whatever $P_b$ is. This can be the largest part of the memory for small $P_G$. They are held in chunks of atoms and regenerated where memory requires it.
+- **Locked bands** leave columns with unequal work if bands are divided in contiguous parts. Bands are therefore divided block-cyclically. Locking and compaction are collective: every band keeps a global identity, all ranks of a k group use the same list of active and locked bands, and ψ, Hψ, Sψ and the band data move together when the bands are divided again. That cost is counted. Locked bands stay available for overlaps, rotations and the density. Block-cyclic division does not guarantee work for every column; the actual ownership is checked.
+- **Balance over G** is by weight, with whole FFT columns kept together where the FFT layout needs them. The largest and smallest load per rank and node are reported, also for skewed cells and the half sphere at Γ.
+
+**Limits.** Useful work on every rank needs $P_b \le$ bands active in the phase (band pairs at Γ: half of them, rounded up; the two bands of a pair belong to the same column, and to the same rank when they are transformed as whole bands; if locking breaks a pair, the pairs are formed again in a fixed order, or the single band is transformed alone), and for FFTs shared by a column $P_G \le$ usable columns and planes. The active bands are fewer in late Davidson steps than for the density. Empty ranks must still give correct results. The two components of a spinor stay together and do not double the number of bands. The largest useful $P$ is set by these limits, the memory and the measured communication together.
+
+**Eigenproblem.** The size that counts is the largest Davidson dimension $n$ (retained and expansion vectors), not the number of bands. One complex f64 matrix with $n=10^4$ takes 1.6 GB; H, S, the Ritz vectors and the workspace are separate. Large matrices are reduced panel by panel, in a fixed order, to the tiles of the solver ranks, without a full copy on any rank; the Ritz vectors return in panels. The solver grid may be smaller than the k group.
+
+**Threads first inside a node.** The starting point is one pinned rank per NUMA domain, compared with one per node, with a thread team over the local bands or Γ pairs. Every part of the local operator runs on the team, including packing, unpacking and transposition. In the one-node results of T0.3 (96³, 16 bands, variant (b)) the FFTs gain a factor of 12.6 from 1 to 16 threads over bands (478 to 38 ms), but the exchange gains nothing (38 to 37 ms): in this prototype it runs on the calling thread only, like the internal transposition (about 32 ms). Together they are about 70 of 108 ms. Four ranks with four threads were the fastest setting of variant (c) (31 ms, against 82 ms with one rank and 16 threads inside the FFT). Whole bands on one rank with threads over bands (variant (a)) are still to be measured.
+
+**Small benchmarks choose only:** the number of bands per FFT batch (independent of the ownership), threads per rank, ranks per node, and the FFT variant inside a column. They are no evidence for the shape of the grid over nodes. One host can show that every shape is correct; it cannot show network performance.
+
+The specification book holds the mathematics of the divided operations (which sums cross the division) and their tests, once
+[the chapter](https://github.com/shinaoka/ab-initio-common-rust-substrate/tree/paw-distributed-operations/src/methods/paw/modules/distributed-operations.md) is merged and `SPEC_VERSION` points to it. This document holds the memory layout, the communication, the threads and the tuning.
+
+**Sources for the implementation.** Qbox (GPL-2.0-or-later) and ABINIT (GPL-3.0) are precedents from papers and manuals only; their source is not read, and this is an independent implementation. Code may be read and ported, with notices, from SPLA (distributed GEMM), COSTA (change of a matrix division), SpFFT and SIRIUS (all BSD-3-Clause; for SIRIUS with the exceptions in [architecture.md](architecture.md#porting-from-sirius)).
+
+Other codes, from papers and manuals (for GPL codes and VASP nothing else was used) and, for SIRIUS, its source. They show that the layout is feasible, not which shape is the fastest here.
+
+| Code | Layout |
+|---|---|
+| Qbox | **the closest precedent**: the Fourier coefficients themselves are distributed over a grid of G and bands (and k points and spin); FFT communication along the G dimension only ([Gygi 2008](https://qboxcode.org/ibmr-52-01-Gygi.pdf#page=4), p. 4; [roadmap 2022](https://arxiv.org/abs/2209.12747), section on Qbox) |
+| ABINIT | bands × FFT grid; transposition within one line of the grid ([Bottin et al. 2007](https://arxiv.org/abs/0707.3405), section 4). The [tutorial](https://docs.abinit.org/tutorial/paral_bandpw/) compares several splits of 64 processes, among them 16 × 4 |
+| CASTEP | a talk proposes a logical grid with sides of about $\sqrt P$, because the all-to-all of the FFT limits the scaling ([slides](https://lancaster.ac.uk/staff/drummonn/PAX-HPC_Lancaster/exascale_dft.pdf)) |
+| VASP | `NCORE` ranks share the FFT of one band; for MPI runs the advice is at most the cores of a node. With OpenMP or GPUs it is 1 ([manual](https://vasp.at/wiki/NCORE)) |
+| QE | G vectors, with further levels; for GPUs the paper finds it often feasible to keep the whole division over G inside one GPU ([Carnimeo et al. 2023](https://pmc.ncbi.nlm.nih.gov/articles/PMC10601483/), section 2.6) |
+| PWDFT | whole FFTs of distributed bands, G layout for GEMM, all-to-all between them; in this layout at most one rank per band ([2019](https://arxiv.org/abs/1905.01348), section 3); the dense eigensolver on fewer ranks, because it became slower with more ([2024](https://arxiv.org/abs/2406.10765), section III-D) |
+| SIRIUS | permanent [N × 1], redistributed to [M × K] for the FFT ([`wave_functions.hpp`](https://github.com/electronic-structure/SIRIUS/blob/34057b2d/src/core/wf/wave_functions.hpp)); with `fft_mode = "serial"`, the default of its input schema, the FFT communicator is one rank, so M = 1 ([`simulation_context.hpp`](https://github.com/electronic-structure/SIRIUS/blob/34057b2d/src/context/simulation_context.hpp)) |
+
 ### One owner for everything
 
 Every quantity that is summed or updated has exactly one owner. Copies are read-only and are made after the update. This rule prevents double counting.
 
 | Data | Owner | Read-only copies |
 |---|---|---|
-| Coefficients $c_{G n}$ of a block | in the group, one rank per G vector (layout of GEMM). For whole FFTs the block is moved to one rank per band and back | — |
-| Ritz values, band norms | result of a sum over the group | identical on all ranks of the group |
-| Subspace matrices | small: result of a sum over the group. Large: one rank per tile, reduced directly to it; solved by dlinalg-rs, and the rotation goes back to the G layout tile by tile | small: all ranks of the group. Large: none |
-| Projector amplitudes $P=\beta^\dagger\psi$ | result of a sum over the group | identical on all ranks of the group |
+| Coefficients $c_{G n}$ of a block | in the group, one rank per G vector and band (process grid). For $P_G > 1$ a batch is moved to a temporary FFT layout inside the column and back | — |
+| Band norms, residual norms | result of a sum over the column, stored by band identity | the ranks of the column; gathered over the row where the group decides (convergence, locking) |
+| Ritz values | the solver grid | all ranks of the group |
+| Subspace matrices | small: result of a sum over the group. Large: one rank per tile, reduced directly to it; solved by dlinalg-rs on the solver grid, and the rotation goes back to the process grid panel by panel | small: all ranks of the group. Large: none |
+| Projector amplitudes $P=\beta^\dagger\psi$ of a band | result of a sum over the column that owns the band | identical on all ranks of the column |
 | Occupations, chemical potential | one global calculation from all eigenvalues | all ranks |
 | Dense fields: density, magnetization, potentials, in real space and G space | one rank per part of the grid, among the **grid ranks**: a chosen subset of all ranks, up to all. For small cells it is smaller | none on the dense grid |
 | $V_{\mathrm{eff}}$ on the wavefunction box | derived from the dense field | every group: per rank the full box (whole FFTs) or its part (distributed FFT) |
@@ -100,11 +186,11 @@ stored. This is a different rule from that of the Γ mode of wavefunctions. Test
 
 | When | Step | Exchange |
 |---|---|---|
-| Each application of H and S | local part | block to the FFT layout and back |
-| | nonlocal part | sum of the local parts of P over the group; then each rank forms its rows of $\beta DP$ and $\beta qP$ without further exchange. H and S share the sum |
-| Each solver step | subspace matrices, norms | sum over the group (`BlockMetric`) |
+| Each application of H and S | local part | exchange inside the column for $P_G > 1$, there and back |
+| | nonlocal part | sum of the local parts of P over the column; then each rank forms its rows of $\beta DP$ and $\beta qP$ without further exchange. H and S share the sum |
+| Each solver step | subspace matrices, rotations, norms | panels along the row, sums over the column into the tiles (`BlockMetric`) |
 | Density | smooth part | each rank accumulates its bands (whole FFTs) or its part of the box (distributed FFT); sum over bands, k points and spins into the G components of the wavefunction box; these go to the owners of the same G on the dense grid |
-| | $\rho^a_{ij}$ | P is replicated in a group, so **one** rank contributes for each (k, spin, band, atom); sum over all ranks to the owner of the atom |
+| | $\rho^a_{ij}$ | P of a band is replicated in its column, so **one** rank contributes for each (k, spin, band, atom); sum over all ranks to the owner of the atom |
 | | symmetrization | G components and $\rho^a_{ij}$ go to the owners of their images |
 | | augmentation charge | $\rho^a_{ij}$ to the owners of the dense G vectors; each adds the charge of all atoms at its G vectors |
 | Mixing | inner products | one global sum over the owners per batch; two dependent batches per step once there is history |
@@ -114,11 +200,11 @@ stored. This is a different rule from that of the Γ mode of wavefunctions. Test
 | | $V_{\mathrm{eff}}$ for the wavefunctions | components inside the wavefunction box to every group: the adjoint of the step of the smooth density |
 | Energy, forces, stress | replicated scalars: $F_{nk}\varepsilon_{nk}$, entropy, Ewald | added once, by the global occupation calculation or one named rank |
 | | sums over G vectors: kinetic energy and its strain derivative, terms of the dense grid | each owner adds its G vectors |
-| | projector derivatives $(\partial\beta^\dagger\psi)^\dagger(D-\varepsilon q)P$ | $\partial\beta^\dagger\psi$ is a local part over the G vectors of a rank, P is the complete sum: **every** rank of the group contracts its part with P, and all parts are added |
+| | projector derivatives $(\partial\beta^\dagger\psi)^\dagger(D-\varepsilon q)P$ | $\partial\beta^\dagger\psi$ is a local part over the G vectors of a rank, P is the complete sum of its bands: **every** rank of the group contracts its G vectors and bands with P, and all parts are added |
 | | products of complete P only | one rank per (k, spin, band, atom), as for $\rho^a_{ij}$ |
 | | on-site terms | the owner of the atom |
 | | total | one global sum over these contributions; then forces and stress are symmetrized with the group of the k reduction |
-| Wannier overlaps | $M(\mathbf k,\mathbf b)$ | the group of k owns the link. It receives the coefficients of k + b, matched by the identity of G **including the shift** by a reciprocal vector, never by row number, and the amplitudes P of k + b. Smooth part: sum over the group; atom part: one rank per atom |
+| Wannier overlaps | $M(\mathbf k,\mathbf b)$ | the group of k owns the link. It receives the coefficients of k + b, matched by the identity of G **including the shift** by a reciprocal vector, never by row number, and the amplitudes P of k + b. Overlaps between bands of different columns need panels along the row, as for Gram matrices; the result is owned by the pair of band identities. Smooth part: sum over the group; atom part: one rank per atom |
 | | $A(\mathbf k)$ | SCDM points: selected once per spin in one group and sent to all; the rest is inside the group of k: smooth part summed over the group, atom part from one rank per atom |
 | | localization | M, A and eigenvalues to all ranks or to one; first version: one process |
 
@@ -137,7 +223,8 @@ The two boxes differ if `ecutrho` > 4 `ecutwfc`. The sum over P in every applica
 gradients) `MpiFftPlan` with `rfftn` can be used as it is.
 
 For **wavefunctions** only a sphere of coefficients is nonzero. For a box that holds products of two wavefunctions exactly, the sphere radius is
-1/4 of the box edge. There are three candidates:
+1/4 of the box edge. There are three candidates for the FFT inside a column of the process grid. The first and the third are the two temporary layouts of the table above; the second stays in the benchmark for comparison and is
+proposed for the dense grid only:
 
 | | whole FFTs of distributed bands | full box, pencil-rs | sphere columns only |
 |---|---|---|---|
@@ -149,7 +236,7 @@ For **wavefunctions** only a sphere of coefficients is nonzero. For a box that h
 | State | benchmark in `bench/fft`; skipping empty columns in `tenferro-fft` missing | available in pencil-rs | benchmark in `bench/fft`; distributed sphere plan missing in pencil-rs |
 
 The counts are for an ideal sphere in a cubic box: $(\pi/16+1/2+1)/3$ and $(\pi/16+1+1)/3$. Exchanges are counted per direction. The numbers are operation counts, not timings. Latency, message sizes and cache use can reverse the order. **Task T0.3 measures all three**
-for small and large boxes and rank counts, including at least two nodes for the large box, as complete round trips that start and end in the same G layout; the result decides whether a sphere plan is written. If it is, it belongs in pencil-rs, because it needs only a set of
+for small and large boxes and rank counts, including at least two nodes for the large box, as complete round trips that start and end in the same G layout; the result decides whether a sphere plan over the ranks of a column is written. If it is, it belongs in pencil-rs, because it needs only a set of
 columns and no physics. The first candidate also defines the single-node and the GPU case.
 
 ## One GPU
@@ -205,10 +292,11 @@ Checked on 2026-12-28 (tenferro-rs fdb685c1d, tenferro-sci-rs 9f8f3f9, pencil-rs
 | Writing into caller buffers | GEMM yes; other operations in progress ([tenferro-rs#3349](https://github.com/tensor4all/tenferro-rs/issues/3349)) | tenferro |
 | Orthonormalization and eigh without allocation at changing sizes | not checked; T0.4 (CPU) and T5.0 (GPU) test the loop Gram, orthonormalize, eigh, rotate, including loss of rank | tenferro, or an adapter in `tenro-planewave` |
 | Local batched FFT that skips zero columns | missing | tenferro-fft or `tenro-planewave` |
-| Distributed sphere FFT | missing; needed only if T0.3 says so | pencil-rs |
+| Distributed sphere FFT over the communicator of a column | missing; needed only if T0.3 says so | pencil-rs |
 | MPI collectives on tensors | host point-to-point only ([tenferro-rs#2655](https://github.com/tensor4all/tenferro-rs/issues/2655)) | tenferro-mpi |
 | Block Davidson for generalized problems | re-exported but not validated; one process | `tenro-planewave::eigen` |
 | Large distributed subspace eigenproblem | CPU version exists, tuning open ([dlinalg-rs#14](https://github.com/tensor4all/dlinalg-rs/issues/14)) | dlinalg-rs |
+| Distributed products AB and AᴴB | panel products available ([dlinalg-rs#35](https://github.com/tensor4all/dlinalg-rs/pull/35)); COSMA schedule planned ([dlinalg-rs#44](https://github.com/tensor4all/dlinalg-rs/issues/44)) | dlinalg-rs |
 | User-written device kernels | open (decision 17) | T5.0, or the GPU prototype |
-| Distributed FFT on device buffers, GPU-aware MPI | missing; last stage, if needed | pencil-rs, tenferro-mpi |
+| Distributed FFT on device buffers, GPU-aware MPI | missing; needed for several GPUs, after stage 5 | pencil-rs, tenferro-mpi |
 | AMD GPUs | not supported | later |
