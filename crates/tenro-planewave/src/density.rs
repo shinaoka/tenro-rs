@@ -444,8 +444,8 @@ impl<T: WaveScalar> GatherState<T> {
     fn ensure_serial_block(&mut self, psi: &WaveBlock<T>) -> Result<(), PlanewaveError> {
         let spinor = psi.spinor();
         let slots_len = self.slots.len();
-        for slot in 0..slots_len {
-            self.local_counts[slot] = psi.band_local(slot);
+        for (slot, count) in self.local_counts.iter_mut().enumerate().take(slots_len) {
+            *count = psi.band_local(slot);
         }
         let rebuild = match &self.serial_block {
             Some(block) => {
@@ -549,8 +549,7 @@ impl<T: WaveScalar> GatherState<T> {
                 };
                 serial_weights[slot][band] = T::from_f64(weight);
 
-                for dst in 0..pg {
-                    let base = owners.send_displs[dst];
+                for &base in &owners.send_displs {
                     for spin_axis in 0..spinor {
                         for row in 0..local_g {
                             let src = row
