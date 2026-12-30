@@ -971,6 +971,53 @@ impl<T: WaveScalar> WaveBlock<T> {
         Ok(())
     }
 
+    /// Set the local band width of one slot in place, reusing the fixed
+    /// capacity of the band map. The local list becomes the first `width`
+    /// global bands owned by this process column; no allocation happens once
+    /// the block was created.
+    pub(crate) fn set_local_width(
+        &mut self,
+        slot: usize,
+        width: usize,
+    ) -> Result<(), PlanewaveError> {
+        if slot >= self.slots.len() {
+            return Err(PlanewaveError::InvalidSlot {
+                slot,
+                slots: self.slots.len(),
+            });
+        }
+        let capacity = self.band_capacity();
+        if width > capacity {
+            return Err(PlanewaveError::BandCapacityExceeded {
+                slot,
+                needed: width,
+                capacity,
+            });
+        }
+        let rank_b = self.grid.rank_b();
+        let BandMap { global, local, .. } = &mut self.band_owner;
+        let entries = &global[slot];
+        let local = &mut local[slot];
+        local.clear();
+        for (band, entry) in entries.iter().enumerate() {
+            if local.len() == width {
+                break;
+            }
+            if entry.owner == rank_b {
+                local.push(band);
+            }
+        }
+        if local.len() != width {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "WaveBlock local band width",
+                expected: width,
+                actual: local.len(),
+            });
+        }
+        self.n_band[slot] = width;
+        Ok(())
+    }
+
     /// Checked in-place change of one slot's local band width.
     ///
     /// The width may not exceed the fixed band capacity or the slot's current

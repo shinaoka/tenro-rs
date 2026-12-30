@@ -14,22 +14,28 @@
 //!
 //! with `n_G = (1/N) sum_r n(r) exp(-i G.r)` on the dense sphere. The XC
 //! functional is evaluated by `xcx` (Slater exchange and Perdew-Wang 1992
-//! correlation for `LDA-PW`, unpolarized). No cut of negative densities and no
-//! spin or GGA terms belong to part 2a (step 2b.5).
+//! correlation for `LDA-PW`, unpolarized). `xcx` returns zero energy and zero
+//! potential for densities below its `1e-15` threshold, including negative
+//! values and NaN; the C1 admissible-density cut of the book and spin/GGA terms
+//! belong to step 2b.5.
 //!
 //! The potential is the derivative of the discrete energy with respect to the
 //! dense-grid density values: `dE_H/dn(r) = (Omega/N) V_H(r)` and
 //! `dE_xc/dn(r) = (Omega/N) V_xc(r)`. The stored SIRIUS field
 //! `xc_energy_density` is the energy per particle `eps_xc`; the total energy is
 //! `(Omega/N) sum_r n(r) eps_xc(r)`. SIRIUS clips negative densities in its XC
-//! kernel and returns the uncut derivative; this slice does neither (the
-//! admissible-density cut belongs to step 2b.5).
+//! kernel and returns the uncut derivative; this slice evaluates `xcx`
+//! directly, so densities below `1e-15` and NaN contribute zero energy and
+//! potential (the C1 admissible-density cut belongs to step 2b.5).
 //!
 //! `V_eff = V_loc + V_H + V_xc` is assembled on the dense box and brought to
 //! the wavefunction (coarse) box with the T2.1 map
 //! [`BoxMap::dense_to_coarse`], the adjoint of the smooth-density zero
 //! padding. SIRIUS symmetrizes its stored effective potential over the crystal
-//! space group; the part-2a field here is the direct sum (no symmetry).
+//! space group and stores it on the dense sphere (components outside the sphere
+//! are cut); the part-2a field here is the direct sum (no symmetry) on the same
+//! dense sphere, and comparisons with the stored field apply both the symmetry
+//! projection and the dense-sphere cut.
 
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -338,7 +344,9 @@ impl Potential {
             let eps = exchange.exc[index] + correlation.exc[index];
             v_xc_data[index] = exchange.vrho[index] + correlation.vrho[index];
             eps_data[index] = eps;
-            energy += rho[index] * eps;
+            if !rho[index].is_nan() {
+                energy += rho[index] * eps;
+            }
         }
         Ok(self.volume / np as f64 * energy)
     }

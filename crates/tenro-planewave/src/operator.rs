@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use tenferro_cpu::CpuEngine;
@@ -18,6 +19,7 @@ use tenro_crystal::Cell;
 
 use crate::atoms::{ProjectorChunkSource, ProjectorTable};
 use crate::comm::ProcessGrid;
+use crate::eigen::SharedEngine;
 use crate::error::PlanewaveError;
 use crate::fft::WavefunctionFft;
 use crate::scalar::{WaveScalar, cadd, cscale};
@@ -135,19 +137,18 @@ pub struct PlaneWaveOperator<T: WaveScalar> {
     total_projectors: usize,
     d_blocks: Vec<Vec<Complex<T>>>,
     kinetic: BTreeMap<KsId, Vec<T>>,
-    engine: CpuEngine,
+    engine: SharedEngine,
     kernel: LocalKernel<T>,
     p_buf: Vec<Complex<T>>,
     x_buf: Vec<Complex<T>>,
     reduce_buf: Vec<f64>,
-    diagonal_cache: RefCell<BTreeMap<KsId, Vec<T>>>,
 }
 
 fn validate_potential<T: WaveScalar>(
     coarse: FftBox,
     spinor: usize,
     potential: &TypedTensor<T>,
-) -> Result<(usize, Vec<T>), PlanewaveError> {
+) -> Result<(usize, [T; 4]), PlanewaveError> {
     let shape = potential.shape();
     if shape.len() != 3 && shape.len() != 4 {
         return Err(PlanewaveError::ShapeMismatch {
@@ -183,13 +184,13 @@ fn validate_potential<T: WaveScalar>(
             return Err(PlanewaveError::NonFinite { what: "potential" });
         }
     }
-    let mut averages = Vec::with_capacity(ncomp);
+    let mut averages = [T::zero(); 4];
     for comp in 0..ncomp {
         let mut sum = 0.0f64;
         for flat in 0..box_len {
             sum += data[flat + box_len * comp].to_f64();
         }
-        averages.push(T::from_f64(sum / box_len as f64));
+        averages[comp] = T::from_f64(sum / box_len as f64);
     }
     Ok((ncomp, averages))
 }
@@ -218,7 +219,9 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
     /// `potential` is `V_eff` on the wavefunction (coarse) box, shaped
     /// `[n0, n1, n2]` or `[n0, n1, n2, ncomp]` with the component convention
     /// of [`WavefunctionFft::apply_local`].  The operator owns `engine` so the
-    /// same thread team serves the FFT and the projector contractions.
+    /// same thread team serves the FFT and the projector contractions; the
+    /// shared handle is available through [`Self::engine`] for the subspace
+    /// algebra of the eigensolver.
     ///
     /// # Errors
     ///
@@ -389,7 +392,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             });
         }
 
-        let (potential_ncomp, potential_avg) = validate_potential(coarse, spinor, &potential)?;
+        let (potential_ncomp, potential_avg_arr) = validate_potential(coarse, spinor, &potential)?;
+        let potential_avg = potential_avg_arr[..potential_ncomp].to_vec();
         if potential_ncomp == 2 {
             for id in &slots {
                 if id.spin >= 2 {
@@ -522,13 +526,17 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             total_projectors,
             d_blocks,
             kinetic,
-            engine,
+            engine: Rc::new(RefCell::new(engine)),
             kernel,
             p_buf: Vec::new(),
             x_buf: Vec::new(),
             reduce_buf: Vec::new(),
-            diagonal_cache: RefCell::new(BTreeMap::new()),
         })
+    }
+
+    /// Shared handle to the thread team of this operator.
+    pub fn engine(&self) -> SharedEngine {
+        Rc::clone(&self.engine)
     }
 
     /// Coarse wavefunction box.
@@ -556,10 +564,52 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
         self.spinor
     }
 
-    /// Replace `V_eff` on the wavefunction box and invalidate the diagonal
-    /// cache.
+    /// Copy `V_eff` on the wavefunction box into the operator's existing
+    /// potential buffer, keeping its allocation.
+    ///
+    /// The tensor must have the same shape and component convention as the
+    /// one supplied to [`Self::new`]. This is the allocation-free update path
+    /// for an SCF loop that changes the potential every step.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed shape, component, finiteness and tensor errors.
+    pub fn update_potential(&mut self, potential: &TypedTensor<T>) -> Result<(), PlanewaveError> {
+        if potential.shape() != self.potential.shape() {
+            return Err(PlanewaveError::ShapeMismatch {
+                what: "updated potential shape",
+                expected: self.potential.n_elements(),
+                actual: potential.n_elements(),
+            });
+        }
+        let (ncomp, avg) = validate_potential(self.coarse, self.spinor, potential)?;
+        if ncomp == 2 {
+            for id in &self.slots {
+                if id.spin >= 2 {
+                    return Err(PlanewaveError::ShapeMismatch {
+                        what: "potential spin component",
+                        expected: 2,
+                        actual: id.spin + 1,
+                    });
+                }
+            }
+        }
+        let source = potential.as_slice().map_err(PlanewaveError::Tensor)?;
+        let target = self
+            .potential
+            .host_data_mut()
+            .map_err(PlanewaveError::Tensor)?;
+        target.copy_from_slice(source);
+        self.potential_ncomp = ncomp;
+        self.potential_avg.clear();
+        self.potential_avg.extend_from_slice(&avg[..ncomp]);
+        Ok(())
+    }
+
+    /// Replace `V_eff` on the wavefunction box.
     pub fn set_potential(&mut self, potential: TypedTensor<T>) -> Result<(), PlanewaveError> {
-        let (ncomp, avg) = validate_potential(self.coarse, self.spinor, &potential)?;
+        let (ncomp, avg_arr) = validate_potential(self.coarse, self.spinor, &potential)?;
+        let avg = avg_arr[..ncomp].to_vec();
         if ncomp == 2 {
             for id in &self.slots {
                 if id.spin >= 2 {
@@ -574,7 +624,6 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
         self.potential = potential;
         self.potential_ncomp = ncomp;
         self.potential_avg = avg;
-        self.diagonal_cache.get_mut().clear();
         Ok(())
     }
 
@@ -626,9 +675,10 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             kernel,
             ..
         } = self;
+        let mut engine = engine.borrow_mut();
         match kernel {
-            LocalKernel::Direct(fft) => fft.apply_local(engine, potential, psi, h),
-            LocalKernel::Gather(gather) => gather.apply(engine, potential, psi, h),
+            LocalKernel::Direct(fft) => fft.apply_local(&mut engine, potential, psi, h),
+            LocalKernel::Gather(gather) => gather.apply(&mut engine, potential, psi, h),
         }
     }
 
@@ -684,6 +734,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             engine,
             ..
         } = self;
+        let mut engine = engine.borrow_mut();
 
         for (slot, id) in psi.slots().iter().enumerate() {
             let table_slot = *table_slots
@@ -730,10 +781,10 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                         for spin_axis in 0..spinor {
                             let psi_offset = psi_offset_base + g_max * spin_axis;
                             T::gemm_into(
-                                engine,
+                                &mut engine,
                                 [n_g, n_basis],
                                 [1, chunk_g_max as isize],
-                                col_offset as isize,
+                                (col_offset * chunk_g_max) as isize,
                                 chunk_slice,
                                 [n_g, n_bands],
                                 [1, psi_band_stride],
@@ -793,7 +844,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                                     actual: d_blocks.len(),
                                 })?;
                         T::gemm_into(
-                            engine,
+                            &mut engine,
                             [rows, rows],
                             [1, rows as isize],
                             0,
@@ -832,10 +883,10 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                         for spin_axis in 0..spinor {
                             let h_offset = h_offset_base + g_max * spin_axis;
                             T::gemm_into(
-                                engine,
+                                &mut engine,
                                 [n_g, n_basis],
                                 [1, chunk_g_max as isize],
-                                col_offset as isize,
+                                (col_offset * chunk_g_max) as isize,
                                 chunk_slice,
                                 [n_basis, n_bands],
                                 [1, rows as isize],
@@ -886,7 +937,13 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
         Ok(value)
     }
 
-    fn compute_slot_diagonal(&self, id: KsId) -> Result<Vec<T>, PlanewaveError> {
+    fn fill_slot_diagonal(
+        &self,
+        id: KsId,
+        slot_pos: usize,
+        g_max_buf: usize,
+        out: &mut [T],
+    ) -> Result<(), PlanewaveError> {
         // Hand-written contraction: each G row of B D B^H is a single-row
         // bilinear form over the atom projectors; the cached per-slot diagonal
         // path evaluates it directly to avoid a tenferro GEMM dispatch per row.
@@ -901,7 +958,6 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             .kinetic
             .get(&id)
             .ok_or(PlanewaveError::MissingKsId { id })?;
-        let mut values = vec![T::zero(); n_g * spinor];
         for row in 0..n_g {
             for spin_axis in 0..spinor {
                 let base = kinetic[row].add(self.local_diagonal(id, spin_axis)?);
@@ -939,10 +995,11 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                         atom_index += 1;
                     }
                 }
-                values[row + n_g * spin_axis] = base.add(nonlocal.re);
+                let dst = row + g_max_buf * (spin_axis + spinor * slot_pos);
+                out[dst] = base.add(nonlocal.re);
             }
         }
-        Ok(values)
+        Ok(())
     }
 }
 
@@ -1044,33 +1101,14 @@ impl<T: WaveScalar> BlockOperator<T> for PlaneWaveOperator<T> {
             for (slot_pos, id) in slots.iter().enumerate() {
                 let n_g = self.g_map.local_slot(*id)?.len();
                 let spinor = self.spinor;
-                let cached = self.diagonal_cache.borrow().contains_key(id);
-                if cached {
-                    let cache = self.diagonal_cache.borrow();
-                    let values = cache.get(id).ok_or(PlanewaveError::InvalidData {
-                        what: "diagonal cache entry",
-                    })?;
+                self.fill_slot_diagonal(*id, slot_pos, g_max_buf, h_data)?;
+                if let Some(data) = s_data_holder.as_deref_mut() {
                     for spin_axis in 0..spinor {
                         for row in 0..n_g {
                             let dst = row + g_max_buf * (spin_axis + spinor * slot_pos);
-                            h_data[dst] = values[row + n_g * spin_axis];
-                            if let Some(data) = s_data_holder.as_deref_mut() {
-                                data[dst] = T::one();
-                            }
+                            data[dst] = T::one();
                         }
                     }
-                } else {
-                    let values = self.compute_slot_diagonal(*id)?;
-                    for spin_axis in 0..spinor {
-                        for row in 0..n_g {
-                            let dst = row + g_max_buf * (spin_axis + spinor * slot_pos);
-                            h_data[dst] = values[row + n_g * spin_axis];
-                            if let Some(data) = s_data_holder.as_deref_mut() {
-                                data[dst] = T::one();
-                            }
-                        }
-                    }
-                    self.diagonal_cache.borrow_mut().insert(*id, values);
                 }
             }
         }
