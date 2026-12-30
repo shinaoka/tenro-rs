@@ -1533,6 +1533,9 @@ dependencies = [
 name = "tenro-planewave"
 version = "0.1.0"
 dependencies = [
+ "tenferro-cpu",
+ "tenferro-linalg",
+ "tenferro-tensor",
  "tenro-atomdata",
  "tenro-crystal",
 ]
