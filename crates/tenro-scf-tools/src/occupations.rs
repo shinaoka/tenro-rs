@@ -79,15 +79,16 @@ const N_TOLERANCE: f64 = 1e-12;
 /// k-point weights and band capacities.
 const ROUNDING_FACTOR: f64 = 16.0;
 
-/// A small residual relative to the largest term is re-evaluated in the log
-/// domain so that underflow does not turn it into a zero.
+/// A small residual or derivative relative to the largest term is re-evaluated
+/// in the log domain so that underflow or cancellation does not turn it into a
+/// zero.
 const NORMAL_SUM_REL_TOL: f64 = 1e-12;
 
-/// Magnitude below which tail terms (or `NORMAL_SUM_REL_TOL * max_abs`)
-/// approach the IEEE 754 subnormal range (`f64::MIN_POSITIVE ~ 2.225e-308`).
-/// Re-evaluating the residual sign in the log domain below this threshold
-/// avoids subnormal quantization and partial underflow of individual tails
-/// (e.g. Methfessel-Paxton or Gaussian gaps around 50-55 w).
+/// Magnitude below which tail or derivative terms (or
+/// `NORMAL_SUM_REL_TOL * max_abs`) approach the IEEE 754 subnormal range
+/// (`f64::MIN_POSITIVE ~ 2.225e-308`). Re-evaluating the sign in the log
+/// domain below this threshold avoids subnormal quantization and partial
+/// underflow of individual terms (e.g. wide gaps around 50-55 w and beyond).
 const NORMAL_SUM_MIN_MAGNITUDE: f64 = 1e-250;
 
 /// Dimensionless slope below which the selected root is reported as flat.
@@ -1304,14 +1305,57 @@ fn tail_log_magnitude(smearing: Smearing, x: f64) -> Option<(i8, f64)> {
     }
 }
 
+/// Signed logarithm of one level's contribution to `dN/du`, i.e. `-f0'(x)`.
+/// The weight is added by the caller.
+fn derivative_log_magnitude(smearing: Smearing, x: f64) -> Option<(i8, f64)> {
+    match smearing {
+        Smearing::Fixed => None,
+        Smearing::Gaussian => {
+            if x.abs() > 1e150 {
+                None
+            } else {
+                Some((1, -x * x - SQRT_PI.ln()))
+            }
+        }
+        Smearing::FermiDirac => {
+            let a = x.abs();
+            Some((1, -a - 2.0 * (-a).exp().ln_1p()))
+        }
+        Smearing::MethfesselPaxton => {
+            if x.abs() > 1e150 {
+                return None;
+            }
+            let x2 = x * x;
+            let factor = 1.5 - x2;
+            if factor == 0.0 {
+                return None;
+            }
+            let sign = if factor > 0.0 { 1 } else { -1 };
+            Some((sign, -x2 + factor.abs().ln() - SQRT_PI.ln()))
+        }
+        Smearing::MarzariVanderbilt => {
+            let y = marzari_vanderbilt_y(x);
+            if y.abs() > 1e150 {
+                return None;
+            }
+            let factor = 1.0 - std::f64::consts::SQRT_2 * y;
+            if factor == 0.0 {
+                return None;
+            }
+            let sign = if factor > 0.0 { 1 } else { -1 };
+            Some((sign, -y * y + factor.abs().ln() - SQRT_PI.ln()))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResidualSign {
+enum Sign {
     Negative,
     Zero,
     Positive,
 }
 
-impl ResidualSign {
+impl Sign {
     fn from_value(value: f64) -> Self {
         if value > 0.0 {
             Self::Positive
@@ -1329,7 +1373,7 @@ struct Residual {
     value: f64,
     /// Robust sign; uses the log-domain comparison when `value` underflows or
     /// cancels.
-    sign: ResidualSign,
+    sign: Sign,
 }
 
 struct Spectrum<'a> {
@@ -1436,12 +1480,12 @@ impl<'a> Spectrum<'a> {
         {
             self.log_residual_sign(smearing, u)
         } else {
-            ResidualSign::from_value(value)
+            Sign::from_value(value)
         };
         Residual { value, sign }
     }
 
-    fn log_residual_sign(&self, smearing: Smearing, u: f64) -> ResidualSign {
+    fn log_residual_sign(&self, smearing: Smearing, u: f64) -> Sign {
         let mut log_positive = f64::NEG_INFINITY;
         let mut log_negative = f64::NEG_INFINITY;
         for slot in self.slots {
@@ -1464,15 +1508,15 @@ impl<'a> Spectrum<'a> {
             }
         }
         if log_positive > log_negative {
-            ResidualSign::Positive
+            Sign::Positive
         } else if log_negative > log_positive {
-            ResidualSign::Negative
+            Sign::Negative
         } else {
-            ResidualSign::Zero
+            Sign::Zero
         }
     }
 
-    fn residual_sign(&self, smearing: Smearing, u: f64) -> ResidualSign {
+    fn residual_sign(&self, smearing: Smearing, u: f64) -> Sign {
         self.residual(smearing, u).sign
     }
 
@@ -1489,6 +1533,72 @@ impl<'a> Spectrum<'a> {
             }
         }
         sum.total()
+    }
+
+    fn derivative_sign(&self, smearing: Smearing, u: f64) -> Sign {
+        let mut sum = CompensatedSum::new();
+        let mut max_abs = 0.0;
+        let mut max_deriv = 0.0;
+        for slot in self.slots {
+            let weight = slot.weight * self.spin_degeneracy;
+            if weight == 0.0 {
+                continue;
+            }
+            for &eps in slot.eigenvalues {
+                let x = self.reduced_energy(eps) - u;
+                let deriv = -smearing.occupation_derivative(x);
+                let term = weight * deriv;
+                sum.add(term);
+                let abs = term.abs();
+                if abs > max_abs {
+                    max_abs = abs;
+                }
+                let deriv_abs = deriv.abs();
+                if deriv_abs > max_deriv {
+                    max_deriv = deriv_abs;
+                }
+            }
+        }
+        let value = sum.total();
+        if max_abs <= NORMAL_SUM_MIN_MAGNITUDE
+            || max_deriv <= NORMAL_SUM_MIN_MAGNITUDE
+            || value.abs() <= NORMAL_SUM_REL_TOL * max_abs
+        {
+            self.log_derivative_sign(smearing, u)
+        } else {
+            Sign::from_value(value)
+        }
+    }
+
+    fn log_derivative_sign(&self, smearing: Smearing, u: f64) -> Sign {
+        let mut log_positive = f64::NEG_INFINITY;
+        let mut log_negative = f64::NEG_INFINITY;
+        for slot in self.slots {
+            let weight = slot.weight * self.spin_degeneracy;
+            if weight == 0.0 {
+                continue;
+            }
+            let log_weight = weight.ln();
+            for &eps in slot.eigenvalues {
+                let x = self.reduced_energy(eps) - u;
+                let Some((sign, log_mag)) = derivative_log_magnitude(smearing, x) else {
+                    continue;
+                };
+                let term_log = log_weight + log_mag;
+                if sign > 0 {
+                    log_positive = log_add_exp(log_positive, term_log);
+                } else {
+                    log_negative = log_add_exp(log_negative, term_log);
+                }
+            }
+        }
+        if log_positive > log_negative {
+            Sign::Positive
+        } else if log_negative > log_positive {
+            Sign::Negative
+        } else {
+            Sign::Zero
+        }
     }
 
     fn reduced_range(&self) -> (f64, f64) {
@@ -1533,15 +1643,15 @@ fn find_monotonic_root(
     let mut span = (hi - lo).abs().max(1.0);
     let mut ok = false;
     for _ in 0..100 {
-        if slo != ResidualSign::Positive && shi != ResidualSign::Negative {
+        if slo != Sign::Positive && shi != Sign::Negative {
             ok = true;
             break;
         }
-        if slo == ResidualSign::Positive {
+        if slo == Sign::Positive {
             lo -= span;
             slo = spectrum.residual_sign(smearing, lo);
         }
-        if shi == ResidualSign::Negative {
+        if shi == Sign::Negative {
             hi += span;
             shi = spectrum.residual_sign(smearing, hi);
         }
@@ -1563,13 +1673,13 @@ fn bisect_residual(
     smearing: Smearing,
     mut lo: f64,
     mut hi: f64,
-    mut slo: ResidualSign,
-    shi: ResidualSign,
+    mut slo: Sign,
+    shi: Sign,
 ) -> f64 {
-    if slo == ResidualSign::Zero {
+    if slo == Sign::Zero {
         return lo;
     }
-    if shi == ResidualSign::Zero {
+    if shi == Sign::Zero {
         return hi;
     }
     for _ in 0..200 {
@@ -1581,7 +1691,7 @@ fn bisect_residual(
             return mid;
         }
         let sm = spectrum.residual_sign(smearing, mid);
-        if sm == ResidualSign::Zero {
+        if sm == Sign::Zero {
             return mid;
         }
         if sm == slo {
@@ -1663,9 +1773,9 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
     let mut extrema = Vec::new();
 
     let first_u = a;
-    let first_d = spectrum.derivative_u(smearing, first_u);
-    let mut last_nonzero = if first_d != 0.0 {
-        Some((first_u, first_d))
+    let first_s = spectrum.derivative_sign(smearing, first_u);
+    let mut last_nonzero = if first_s != Sign::Zero {
+        Some((first_u, first_s))
     } else {
         None
     };
@@ -1675,30 +1785,30 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
         } else {
             a + (b - a) * (i as f64) / (steps as f64)
         };
-        let d = spectrum.derivative_u(smearing, u);
-        if d == 0.0 {
+        let s = spectrum.derivative_sign(smearing, u);
+        if s == Sign::Zero {
             continue;
         }
-        if let Some((previous_u, previous_d)) = last_nonzero
-            && (previous_d < 0.0) != (d < 0.0)
+        if let Some((previous_u, previous_s)) = last_nonzero
+            && previous_s != s
         {
             extrema.push(bisect_derivative(
-                spectrum, smearing, previous_u, u, previous_d, d,
+                spectrum, smearing, previous_u, u, previous_s, s,
             ));
         }
-        last_nonzero = Some((u, d));
+        last_nonzero = Some((u, s));
     }
 
     if last_nonzero.is_none()
         && a < b
         && spectrum.residual_sign(smearing, a) == spectrum.residual_sign(smearing, b)
     {
-        // The derivative underflowed to zero over the whole interval (for
-        // example deep inside a wide gap). Its midpoint is a stationary
-        // point to within the rounding of the search; accept it if N agrees
-        // with the target within the electron-number tolerance. When the
-        // residual changes sign across the interval, the sign-change search
-        // already finds the root.
+        // The derivative vanished over the whole interval (for example if the
+        // exponent itself overflowed `f64` in an astronomically wide gap).
+        // Its midpoint is a stationary point to within the rounding of the
+        // search; accept it if N agrees with the target within the
+        // electron-number tolerance. When the residual changes sign across the
+        // interval, the sign-change search already finds the root.
         extrema.push(0.5 * (a + b));
     }
 
@@ -1724,14 +1834,14 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
 
     let mut roots = Vec::new();
     for (index, &u) in breakpoints.iter().enumerate() {
-        if residuals[index].sign == ResidualSign::Zero {
+        if residuals[index].sign == Sign::Zero {
             roots.push(u);
         }
     }
     for i in 0..breakpoints.len().saturating_sub(1) {
         let s0 = residuals[i].sign;
         let s1 = residuals[i + 1].sign;
-        if s0 != ResidualSign::Zero && s1 != ResidualSign::Zero && s0 != s1 {
+        if s0 != Sign::Zero && s1 != Sign::Zero && s0 != s1 {
             roots.push(bisect_residual(
                 spectrum,
                 smearing,
@@ -1749,7 +1859,7 @@ fn collect_roots(spectrum: &Spectrum<'_>, smearing: Smearing, a: f64, b: f64) ->
     // underflowed to zero.
     for index in 1..breakpoints.len().saturating_sub(1) {
         let residual = residuals[index];
-        if residual.sign != ResidualSign::Zero && residual.value.abs() <= N_TOLERANCE {
+        if residual.sign != Sign::Zero && residual.value.abs() <= N_TOLERANCE {
             roots.push(breakpoints[index]);
         }
     }
@@ -1772,13 +1882,13 @@ fn bisect_derivative(
     smearing: Smearing,
     mut lo: f64,
     mut hi: f64,
-    mut dlo: f64,
-    dhi: f64,
+    mut slo: Sign,
+    shi: Sign,
 ) -> f64 {
-    if dlo == 0.0 {
+    if slo == Sign::Zero {
         return lo;
     }
-    if dhi == 0.0 {
+    if shi == Sign::Zero {
         return hi;
     }
     for _ in 0..200 {
@@ -1786,13 +1896,13 @@ fn bisect_derivative(
         if mid == lo || mid == hi {
             return mid;
         }
-        let dm = spectrum.derivative_u(smearing, mid);
-        if dm == 0.0 {
+        let sm = spectrum.derivative_sign(smearing, mid);
+        if sm == Sign::Zero {
             return mid;
         }
-        if (dlo < 0.0) == (dm < 0.0) {
+        if sm == slo {
             lo = mid;
-            dlo = dm;
+            slo = sm;
         } else {
             hi = mid;
         }

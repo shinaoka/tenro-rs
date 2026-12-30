@@ -85,3 +85,53 @@ fn mp_log_tail_large_matches_direct_formula() {
     let (_, above) = tail_log_magnitude(Smearing::MethfesselPaxton, 2.0 + 1e-12).unwrap();
     assert!((above - below).abs() < 1e-10, "below {below} above {above}");
 }
+
+#[test]
+fn derivative_log_magnitude_matches_direct_formula() {
+    assert_eq!(derivative_log_magnitude(Smearing::Fixed, 0.0), None);
+    let xs = [
+        -20.0, -5.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 5.0, 20.0,
+    ];
+    for smearing in [
+        Smearing::Gaussian,
+        Smearing::FermiDirac,
+        Smearing::MethfesselPaxton,
+        Smearing::MarzariVanderbilt,
+    ] {
+        for x in xs {
+            let direct = -smearing.occupation_derivative(x);
+            let expected_sign = if direct > 0.0 { 1 } else { -1 };
+            let (sign, log_mag) = derivative_log_magnitude(smearing, x)
+                .unwrap_or_else(|| panic!("{smearing:?} at x={x} returned None"));
+            assert_eq!(sign, expected_sign, "{smearing:?} at x={x}");
+            let expected_log = direct.abs().ln();
+            assert!(
+                (log_mag - expected_log).abs() <= 1e-12 * expected_log.abs().max(1.0),
+                "{smearing:?} at x={x}: log_mag {log_mag:.16e}, expected {expected_log:.16e}"
+            );
+        }
+    }
+
+    // Wide-gap MV derivative sign stays nonzero and switches across the
+    // residual minimum even when `derivative_u` underflows to 0.0.
+    let eigenvalues = [0.0, 100.0];
+    let slots = [KsBands {
+        k: 0,
+        spin: 0,
+        weight: 1.0,
+        eigenvalues: &eigenvalues,
+    }];
+    let spectrum = Spectrum::new(&slots, 1.0, 1.0, 1.0);
+    assert_eq!(
+        spectrum.derivative_u(Smearing::MarzariVanderbilt, 50.0),
+        0.0
+    );
+    assert_eq!(
+        spectrum.derivative_sign(Smearing::MarzariVanderbilt, 50.0),
+        Sign::Negative
+    );
+    assert_eq!(
+        spectrum.derivative_sign(Smearing::MarzariVanderbilt, 51.0),
+        Sign::Positive
+    );
+}
