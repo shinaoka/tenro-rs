@@ -6,10 +6,12 @@
 //! - [`fft`]: one-rank wavefunction and dense-grid FFTs.
 //! - [`fields`]: dense-grid and G-space fields, map between the coarse and dense boxes.
 //! - [`atoms`]: projector blocks in chunks, `V_loc(G)` and the atomic start density.
+//! - [`density`]: smooth valence density on the coarse and dense boxes.
 //! - [`eigen`]: block Davidson eigensolver and dense test operators.
 
 pub mod atoms;
 pub mod comm;
+pub mod density;
 pub mod eigen;
 pub mod error;
 pub mod fft;
@@ -22,6 +24,7 @@ pub use atoms::{
     StoredProjectorChunks, StructureFactors, VlocSum, VlocTable, start_density,
 };
 pub use comm::{Comm, ProcessGrid, SerialComm, SimulatedComm};
+pub use density::Density;
 pub use error::PlanewaveError;
 pub use fft::{DenseFft, DenseLayout, WavefunctionFft};
 pub use fields::{BoxMap, GField, RealField, g_to_real, real_to_g};
