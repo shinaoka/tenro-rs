@@ -25,6 +25,7 @@ fn zero_slot<T: RealScalar>(block: &mut SubspaceBlock<T>, slot: usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dot_into<T: RealScalar>(
     engine: &mut CpuEngine,
     shape_a: [usize; 2],
@@ -144,8 +145,7 @@ impl<T: RealScalar> DenseOperator<T> {
             out_col.fill(c_zero());
             let in_col = input.column(psi_slot, band);
             for col in 0..rows {
-                let coeff = in_col[(col % self.n_g[op_slot])
-                    + g_max * (col / self.n_g[op_slot])];
+                let coeff = in_col[(col % self.n_g[op_slot]) + g_max * (col / self.n_g[op_slot])];
                 if coeff.re == T::zero() && coeff.im == T::zero() {
                     continue;
                 }
@@ -189,7 +189,10 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
                     message: "S buffer supplied but the operator has S = 1".to_string(),
                 });
             }
-            if s_block.slots != psi.slots || s_block.n_g != psi.n_g || s_block.n_spinor != psi.n_spinor {
+            if s_block.slots != psi.slots
+                || s_block.n_g != psi.n_g
+                || s_block.n_spinor != psi.n_spinor
+            {
                 return Err(EigenError::DimensionMismatch {
                     context: "DenseOperator::apply S layout",
                     expected: psi.slots.len(),
@@ -201,10 +204,12 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
         }
         for slot in 0..psi.n_slots() {
             let slot_id = psi.slots[slot];
-            let op_slot = self.slot_index(slot_id).ok_or_else(|| EigenError::InvalidInput {
-                context: "DenseOperator::apply",
-                message: "slot not present in the operator".to_string(),
-            })?;
+            let op_slot = self
+                .slot_index(slot_id)
+                .ok_or_else(|| EigenError::InvalidInput {
+                    context: "DenseOperator::apply",
+                    message: "slot not present in the operator".to_string(),
+                })?;
             if psi.n_g[slot] != self.n_g[op_slot] {
                 return Err(EigenError::DimensionMismatch {
                     context: "DenseOperator::apply n_g",
@@ -249,10 +254,12 @@ impl<T: RealScalar> BlockOperator<T> for DenseOperator<T> {
             s_tensor.data.fill(T::zero());
         }
         for (slot_pos, slot_id) in slots.iter().enumerate() {
-            let op_slot = self.slot_index(*slot_id).ok_or_else(|| EigenError::InvalidInput {
-                context: "DenseOperator::diagonals",
-                message: "slot not present in the operator".to_string(),
-            })?;
+            let op_slot = self
+                .slot_index(*slot_id)
+                .ok_or_else(|| EigenError::InvalidInput {
+                    context: "DenseOperator::diagonals",
+                    message: "slot not present in the operator".to_string(),
+                })?;
             let rows = self.n_g[op_slot] * self.n_spinor;
             if n_spinor != self.n_spinor || n_g_max < self.n_g[op_slot] {
                 return Err(EigenError::DimensionMismatch {
@@ -352,12 +359,7 @@ impl<T: RealScalar> DenseMetric<T> {
 }
 
 impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
-    fn gram(
-        &self,
-        a: &WaveBlock<T>,
-        b: &WaveBlock<T>,
-        out: &mut SubspaceBlock<T>,
-    ) -> Result<()> {
+    fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()> {
         if a.slots != b.slots || a.n_spinor != b.n_spinor || a.n_g_max() != b.n_g_max() {
             return Err(EigenError::DimensionMismatch {
                 context: "DenseMetric::gram layout",
@@ -434,14 +436,14 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
                 actual: z.n_slots(),
             });
         }
-        if let Some(s_block) = s {
-            if s_block.n_slots() != n_slots {
-                return Err(EigenError::DimensionMismatch {
-                    context: "DenseMetric::solve overlap slots",
-                    expected: n_slots,
-                    actual: s_block.n_slots(),
-                });
-            }
+        if let Some(s_block) = s
+            && s_block.n_slots() != n_slots
+        {
+            return Err(EigenError::DimensionMismatch {
+                context: "DenseMetric::solve overlap slots",
+                expected: n_slots,
+                actual: s_block.n_slots(),
+            });
         }
         let mut scratch = self.scratch.borrow_mut();
         scratch.marked.resize(n_slots, false);
@@ -556,12 +558,7 @@ impl<T: RealScalar> BlockMetric<T> for DenseMetric<T> {
         Ok(())
     }
 
-    fn rotate(
-        &self,
-        a: &WaveBlock<T>,
-        z: &SubspaceBlock<T>,
-        x: &mut WaveBlock<T>,
-    ) -> Result<()> {
+    fn rotate(&self, a: &WaveBlock<T>, z: &SubspaceBlock<T>, x: &mut WaveBlock<T>) -> Result<()> {
         if a.slots != x.slots
             || a.n_g != x.n_g
             || a.n_spinor != x.n_spinor
@@ -715,18 +712,13 @@ fn solve_generalized_slot<T: RealScalar>(
     }
     let mut dropped = 0usize;
     let kept = {
-        let DenseMetricScratch {
-            linalg, work2, ..
-        } = &mut *scratch;
+        let DenseMetricScratch { linalg, work2, .. } = &mut *scratch;
         let linalg = linalg.as_mut().unwrap();
         linalg.orthonormalize_raw(
             p,
             &s_local[..pp],
             &mut work2[..pp],
-            KsId {
-                k: slot,
-                spin: 0,
-            },
+            KsId { k: slot, spin: 0 },
             &mut dropped,
         )
     };

@@ -11,12 +11,7 @@ use crate::eigen::types::{KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
 /// of a k group.
 pub trait BlockMetric<T: RealScalar> {
     /// `A^H B` per slot, written into `out` with active shape `[A_cols, B_cols]`.
-    fn gram(
-        &self,
-        a: &WaveBlock<T>,
-        b: &WaveBlock<T>,
-        out: &mut SubspaceBlock<T>,
-    ) -> Result<()>;
+    fn gram(&self, a: &WaveBlock<T>, b: &WaveBlock<T>, out: &mut SubspaceBlock<T>) -> Result<()>;
 
     /// Solve the projected problem in the layout of `h`; `z` stays in that
     /// layout. `s` is `None` when the basis is orthonormal to the required
@@ -30,12 +25,7 @@ pub trait BlockMetric<T: RealScalar> {
     ) -> Result<()>;
 
     /// `x = A Z` for wavefunctions, `H` wavefunctions and `S` wavefunctions.
-    fn rotate(
-        &self,
-        a: &WaveBlock<T>,
-        z: &SubspaceBlock<T>,
-        x: &mut WaveBlock<T>,
-    ) -> Result<()>;
+    fn rotate(&self, a: &WaveBlock<T>, z: &SubspaceBlock<T>, x: &mut WaveBlock<T>) -> Result<()>;
 
     /// Squared norms `[band, slot]` of the active columns of `a`.
     fn norms_sq(&self, a: &WaveBlock<T>, out: &mut Tensor<T>) -> Result<()>;
@@ -53,10 +43,6 @@ pub trait BlockOperator<T: RealScalar> {
 
     /// Diagonals of `H` and `S` for the preconditioner, shape
     /// `[G_local_max, spinor, slot]` for `slots`.
-    fn diagonals(
-        &self,
-        slots: &[KsId],
-        h: &mut Tensor<T>,
-        s: Option<&mut Tensor<T>>,
-    ) -> Result<()>;
+    fn diagonals(&self, slots: &[KsId], h: &mut Tensor<T>, s: Option<&mut Tensor<T>>)
+    -> Result<()>;
 }

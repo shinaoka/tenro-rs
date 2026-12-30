@@ -25,6 +25,7 @@ fn tol_rel<T: RealScalar>(floor: f64) -> T {
     max_real(floor, hundred_eps)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dot_into<T: RealScalar>(
     engine: &mut CpuEngine,
     shape_a: [usize; 2],
@@ -113,7 +114,7 @@ impl<T: RealScalar> SubspaceLinalg<T> {
                 };
                 let diff = c_sub(value, want);
                 let mag = diff.re.abs() + diff.im.abs();
-                if !(mag <= tol) {
+                if mag > tol || !mag.is_finite() {
                     return false;
                 }
             }
@@ -142,14 +143,7 @@ impl<T: RealScalar> SubspaceLinalg<T> {
         let neg_tol = tol_rel::<T>(1e-10);
 
         // First attempt: Cholesky of S = L L^H, C = L^{-H}.
-        if T::linalg_cholesky_lower(
-            p,
-            s,
-            &mut self.l_buf[..pp],
-            &mut self.engine,
-        )
-        .is_ok()
-        {
+        if T::linalg_cholesky_lower(p, s, &mut self.l_buf[..pp], &mut self.engine).is_ok() {
             let mut pivot_min = T::from_f64(f64::INFINITY);
             let mut pivot_max = T::zero();
             let mut pivots_finite = true;
@@ -328,8 +322,7 @@ impl<T: RealScalar> SubspaceLinalg<T> {
         // Swap the compact buffers out to avoid aliasing `self` in
         // `orthonormalize_raw`; no allocation takes place.
         let mut c_local = std::mem::take(&mut self.c_buf);
-        let result =
-            self.orthonormalize_raw(p, &s_local[..pp], &mut c_local[..pp], ks, dropped);
+        let result = self.orthonormalize_raw(p, &s_local[..pp], &mut c_local[..pp], ks, dropped);
         self.s_copy = s_local;
         self.c_buf = c_local;
         let kept = result?;

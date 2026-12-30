@@ -120,10 +120,7 @@ pub fn c_sub<T: RealScalar>(a: Complex<T>, b: Complex<T>) -> Complex<T> {
 
 /// Complex multiplication.
 pub fn c_mul<T: RealScalar>(a: Complex<T>, b: Complex<T>) -> Complex<T> {
-    Complex::new(
-        a.re * b.re - a.im * b.im,
-        a.re * b.im + a.im * b.re,
-    )
+    Complex::new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
 }
 
 /// Conjugate.
@@ -147,7 +144,12 @@ pub fn c_norm_sq<T: RealScalar>(a: Complex<T>) -> T {
 }
 
 /// Complex conjugate transpose of a column-major `rows x cols` matrix.
-pub fn c_adjoint<T: RealScalar>(a: &[Complex<T>], rows: usize, cols: usize, out: &mut [Complex<T>]) {
+pub fn c_adjoint<T: RealScalar>(
+    a: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    out: &mut [Complex<T>],
+) {
     for col in 0..cols {
         for row in 0..rows {
             out[col + cols * row] = c_conj(a[row + rows * col]);
@@ -246,25 +248,12 @@ macro_rules! impl_real_scalar {
                     TypedTensorViewMut,
                 };
 
-                let av = TypedTensorView::<$complex>::from_slice(
-                    &[p, p],
-                    &[1, p as isize],
-                    0,
-                    a,
-                )?;
-                let ov = TypedTensorViewMut::<$complex>::from_slice(
-                    &[p, p],
-                    &[1, p as isize],
-                    0,
-                    out,
-                )?;
+                let av = TypedTensorView::<$complex>::from_slice(&[p, p], &[1, p as isize], 0, a)?;
+                let ov =
+                    TypedTensorViewMut::<$complex>::from_slice(&[p, p], &[1, p as isize], 0, out)?;
                 let ar = TensorRead::from_view(TensorView::$view_c(av));
                 let ow = TensorWrite::from_view(TensorViewMut::$view_mut_c(ov));
-                ar.cholesky_into(
-                    &CholeskyOptions::default(),
-                    engine,
-                    Dest::overwrite(ow),
-                )?;
+                ar.cholesky_into(&CholeskyOptions::default(), engine, Dest::overwrite(ow))?;
                 Ok(())
             }
 
@@ -281,12 +270,7 @@ macro_rules! impl_real_scalar {
                     TypedTensorViewMut,
                 };
 
-                let av = TypedTensorView::<$complex>::from_slice(
-                    &[p, p],
-                    &[1, p as isize],
-                    0,
-                    a,
-                )?;
+                let av = TypedTensorView::<$complex>::from_slice(&[p, p], &[1, p as isize], 0, a)?;
                 let vv = TypedTensorViewMut::<$complex>::from_slice(
                     &[p, p],
                     &[1, p as isize],
@@ -368,24 +352,10 @@ macro_rules! impl_real_scalar {
                     TypedTensorViewMut,
                 };
 
-                let lv = TypedTensorView::<$complex>::from_slice(
-                    &[p, p],
-                    &[1, p as isize],
-                    0,
-                    l,
-                )?;
-                let bv = TypedTensorView::<$complex>::from_slice(
-                    &[p, n],
-                    &[1, p as isize],
-                    0,
-                    b,
-                )?;
-                let xv = TypedTensorViewMut::<$complex>::from_slice(
-                    &[p, n],
-                    &[1, p as isize],
-                    0,
-                    x,
-                )?;
+                let lv = TypedTensorView::<$complex>::from_slice(&[p, p], &[1, p as isize], 0, l)?;
+                let bv = TypedTensorView::<$complex>::from_slice(&[p, n], &[1, p as isize], 0, b)?;
+                let xv =
+                    TypedTensorViewMut::<$complex>::from_slice(&[p, n], &[1, p as isize], 0, x)?;
                 let lr = TensorRead::from_view(TensorView::$view_c(lv));
                 let br = TensorRead::from_view(TensorView::$view_c(bv));
                 let xw = TensorWrite::from_view(TensorViewMut::$view_mut_c(xv));

@@ -303,12 +303,8 @@ impl RitzValues {
 
     /// Reset active counts for a new solve.
     pub fn reset(&mut self, n_band: usize) {
-        for n in &mut self.n_band {
-            *n = 0;
-        }
-        for d in &mut self.dropped {
-            *d = 0;
-        }
+        self.n_band.fill(0);
+        self.dropped.fill(0);
         if n_band > self.max_band {
             // Callers allocate max_band >= requested bands.
             debug_assert!(false, "RitzValues capacity exceeded");
@@ -320,7 +316,8 @@ impl RitzValues {
         let n_slots = self.n_band.len();
         let stride = self.max_band;
         if index + 1 < n_slots {
-            self.values.copy_within((index + 1) * stride..n_slots * stride, index * stride);
+            self.values
+                .copy_within((index + 1) * stride..n_slots * stride, index * stride);
         }
         let last = (n_slots - 1) * stride;
         self.values[last..last + stride].fill(0.0);

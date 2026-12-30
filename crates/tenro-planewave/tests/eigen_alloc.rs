@@ -59,11 +59,14 @@ fn diagonal_complex(n: usize, values: &[f64]) -> Vec<Complex64> {
     data
 }
 
-fn run_case(has_overlap: bool) -> usize {
-    let n = 4usize;
-    let h = diagonal_complex(n, &[0.0, 1.0, 2.0, 3.0]);
+fn run_case(has_overlap: bool, max_subspace: Option<usize>, n: usize) -> usize {
+    let h_values: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let h = diagonal_complex(n, &h_values);
     let s = if has_overlap {
-        Some(diagonal_complex(n, &[1.0, 2.0, 3.0, 4.0]))
+        Some(diagonal_complex(
+            n,
+            &h_values.iter().map(|v| v + 1.0).collect::<Vec<_>>(),
+        ))
     } else {
         None
     };
@@ -81,6 +84,7 @@ fn run_case(has_overlap: bool) -> usize {
     let mut options = DavidsonOptions::new(2);
     options.tol_wanted = 1e-10;
     options.max_iter = 50;
+    options.max_subspace = max_subspace;
     options.has_overlap = has_overlap;
     let metric = DenseMetric::<f64>::new();
     let mut op = DenseOperator::new(slots, vec![n], 1, vec![h], s.map(|m| vec![m])).unwrap();
@@ -95,11 +99,13 @@ fn run_case(has_overlap: bool) -> usize {
 
 #[test]
 fn davidson_has_no_allocation_after_warmup() {
-    let without_overlap = run_case(false);
-    let with_overlap = run_case(true);
+    let without_overlap = run_case(false, None, 4);
+    let with_overlap = run_case(true, None, 4);
+    let with_restart = run_case(false, Some(3), 6);
     println!(
-        "steady-state allocations: S=1 {without_overlap}, S!=1 {with_overlap}"
+        "steady-state allocations: S=1 {without_overlap}, S!=1 {with_overlap}, restart {with_restart}"
     );
     assert_eq!(without_overlap, 0, "S=1 solver allocated after warm-up");
     assert_eq!(with_overlap, 0, "S!=1 solver allocated after warm-up");
+    assert_eq!(with_restart, 0, "restart solver allocated after warm-up");
 }

@@ -110,10 +110,9 @@ impl fmt::Display for EigenError {
             Self::LinearAlgebra { operation, source } => {
                 write!(f, "linear algebra operation `{operation}` failed: {source}")
             }
-            Self::Backend {
-                operation,
-                message,
-            } => write!(f, "backend operation `{operation}` failed: {message}"),
+            Self::Backend { operation, message } => {
+                write!(f, "backend operation `{operation}` failed: {message}")
+            }
         }
     }
 }

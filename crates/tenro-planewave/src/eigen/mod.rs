@@ -18,7 +18,9 @@ pub mod scalar;
 pub mod traits;
 pub mod types;
 
-pub use davidson::{BandResult, DavidsonOptions, DavidsonResult, DavidsonSolver, SlotResult, davidson};
+pub use davidson::{
+    BandResult, DavidsonOptions, DavidsonResult, DavidsonSolver, SlotResult, davidson,
+};
 pub use dense::{DenseMetric, DenseOperator};
 pub use error::{EigenError, Result};
 pub use scalar::RealScalar;

@@ -1,12 +1,11 @@
+#![allow(clippy::needless_range_loop)]
 //! Block Davidson over the T0.5 traits.
 
 use crate::eigen::error::{EigenError, Result};
 use crate::eigen::linalg::SubspaceLinalg;
 use crate::eigen::scalar::{RealScalar, c_conj, c_div_real, c_new, c_scale, c_sub, c_zero};
 use crate::eigen::traits::{BlockMetric, BlockOperator};
-use crate::eigen::types::{
-    KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock,
-};
+use crate::eigen::types::{KsId, RitzValues, SubspaceBlock, Tensor, WaveBlock};
 
 /// Options of one Davidson solve.
 #[derive(Clone, Debug)]
@@ -234,7 +233,14 @@ fn hash_u64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn random_unit<T: RealScalar>(seed: u64, orig_slot: usize, round: usize, band: usize, row: usize, component: u64) -> T {
+fn random_unit<T: RealScalar>(
+    seed: u64,
+    orig_slot: usize,
+    round: usize,
+    band: usize,
+    row: usize,
+    component: u64,
+) -> T {
     let key = seed
         ^ (orig_slot as u64).wrapping_mul(0x9e3779b97f4a7c15)
         ^ (round as u64).wrapping_mul(0xbf58476d1ce4e5b9)
@@ -325,7 +331,11 @@ impl<T: RealScalar> DavidsonSolver<T> {
             }
             max_subspace_by_orig.push(max_sub);
         }
-        let max_cap = max_subspace_by_orig.iter().copied().max().unwrap_or(n_total);
+        let max_cap = max_subspace_by_orig
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(n_total);
         let n_g_max = start.n_g_max();
         let slots = start.slots.clone();
         let n_g = start.n_g.clone();
@@ -336,20 +346,38 @@ impl<T: RealScalar> DavidsonSolver<T> {
         let v = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let hv = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let sv = if options.has_overlap {
-            Some(WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere))
+            Some(WaveBlock::new(
+                slots.clone(),
+                n_g.clone(),
+                n_spinor,
+                max_cap,
+                sphere,
+            ))
         } else {
             None
         };
         let phi = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let hphi = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let sphi = if options.has_overlap {
-            Some(WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere))
+            Some(WaveBlock::new(
+                slots.clone(),
+                n_g.clone(),
+                n_spinor,
+                max_cap,
+                sphere,
+            ))
         } else {
             None
         };
         let old_phi = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let old_sphi = if options.has_overlap {
-            Some(WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere))
+            Some(WaveBlock::new(
+                slots.clone(),
+                n_g.clone(),
+                n_spinor,
+                max_cap,
+                sphere,
+            ))
         } else {
             None
         };
@@ -357,14 +385,26 @@ impl<T: RealScalar> DavidsonSolver<T> {
         let new_v = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let new_hv = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let new_sv = if options.has_overlap {
-            Some(WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere))
+            Some(WaveBlock::new(
+                slots.clone(),
+                n_g.clone(),
+                n_spinor,
+                max_cap,
+                sphere,
+            ))
         } else {
             None
         };
         let scratch_v = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let scratch_hv = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere);
         let scratch_sv = if options.has_overlap {
-            Some(WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, max_cap, sphere))
+            Some(WaveBlock::new(
+                slots.clone(),
+                n_g.clone(),
+                n_spinor,
+                max_cap,
+                sphere,
+            ))
         } else {
             None
         };
@@ -383,11 +423,8 @@ impl<T: RealScalar> DavidsonSolver<T> {
             None
         };
 
-        let mut result_ritz =
-            WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, n_total, sphere);
-        for n in &mut result_ritz.n_band {
-            *n = n_total;
-        }
+        let mut result_ritz = WaveBlock::new(slots.clone(), n_g.clone(), n_spinor, n_total, sphere);
+        result_ritz.n_band.fill(n_total);
         let mut result_slots = Vec::with_capacity(orig_n_slots);
         for &slot in &slots {
             result_slots.push(SlotResult {
@@ -504,9 +541,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
             }
             self.result.slots[slot].converged = false;
         }
-        for n in &mut self.result.ritz.n_band {
-            *n = self.n_total;
-        }
+        self.result.ritz.n_band.fill(self.n_total);
         // Reset metadata of every working block to all original slots.
         reset_wave_metadata(
             &mut self.v,
@@ -650,11 +685,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
         // Compute diagonals once for the original slots.
         {
             let Self { diag_h, diag_s, .. } = self;
-            operator.diagonals(
-                &self.original_slots,
-                diag_h,
-                diag_s.as_mut(),
-            )?;
+            operator.diagonals(&self.original_slots, diag_h, diag_s.as_mut())?;
         }
 
         // Initial S-orthonormalization of the start basis.
@@ -879,7 +910,12 @@ impl<T: RealScalar> DavidsonSolver<T> {
         // Full projected Gram matrices of the initial basis.
         {
             let Self {
-                v, hv, sv, h_proj, s_proj, ..
+                v,
+                hv,
+                sv,
+                h_proj,
+                s_proj,
+                ..
             } = self;
             metric.gram(v, hv, h_proj)?;
             let s_ref = sv.as_ref().map_or(&*v, |s| s);
@@ -909,7 +945,12 @@ impl<T: RealScalar> DavidsonSolver<T> {
             }
             self.ritz_values.reset(self.n_total);
             if generalized {
-                metric.solve(&self.h_proj, Some(&self.s_proj), &mut self.z_block, &mut self.ritz_values)?;
+                metric.solve(
+                    &self.h_proj,
+                    Some(&self.s_proj),
+                    &mut self.z_block,
+                    &mut self.ritz_values,
+                )?;
             } else {
                 metric.solve(&self.h_proj, None, &mut self.z_block, &mut self.ritz_values)?;
             }
@@ -919,7 +960,8 @@ impl<T: RealScalar> DavidsonSolver<T> {
                 let p = self.z_block.n_rows[slot];
                 for i in 0..q {
                     let mut best = i;
-                    let mut best_val = self.ritz_values.values[slot * self.ritz_values.max_band + i];
+                    let mut best_val =
+                        self.ritz_values.values[slot * self.ritz_values.max_band + i];
                     for j in (i + 1)..q {
                         let value = self.ritz_values.values[slot * self.ritz_values.max_band + j];
                         if value < best_val {
@@ -1031,8 +1073,8 @@ impl<T: RealScalar> DavidsonSolver<T> {
                                 continue;
                             }
                             let ov = self.gram_tmp.get(slot, new_band, old_band);
-                            let mag = ov.re.to_f64() * ov.re.to_f64()
-                                + ov.im.to_f64() * ov.im.to_f64();
+                            let mag =
+                                ov.re.to_f64() * ov.re.to_f64() + ov.im.to_f64() * ov.im.to_f64();
                             if mag > best_mag {
                                 best_mag = mag;
                                 best_old = old_band;
@@ -1220,8 +1262,7 @@ impl<T: RealScalar> DavidsonSolver<T> {
                         for spinor in 0..n_spinor {
                             for g in 0..g_valid {
                                 let r = g + g_max * spinor;
-                                let diag_idx = g
-                                    + g_max * (spinor + n_spinor * orig);
+                                let diag_idx = g + g_max * (spinor + n_spinor * orig);
                                 let h_diag = self.diag_h.data[diag_idx];
                                 let s_diag = match self.diag_s.as_ref() {
                                     Some(d) => d.data[diag_idx],
@@ -1230,8 +1271,8 @@ impl<T: RealScalar> DavidsonSolver<T> {
                                 let p = h_diag - eps_t * s_diag;
                                 let one = T::one();
                                 let diff = p - one;
-                                let denom = (one + p + (one + diff * diff).sqrt())
-                                    * T::from_f64(0.5);
+                                let denom =
+                                    (one + p + (one + diff * diff).sqrt()) * T::from_f64(0.5);
                                 dst_col[r] = c_div_real(src_col[r], denom);
                             }
                         }
@@ -1276,7 +1317,10 @@ impl<T: RealScalar> DavidsonSolver<T> {
             // Apply H and S to the new vectors.
             {
                 let Self {
-                    new_v, new_hv, new_sv, ..
+                    new_v,
+                    new_hv,
+                    new_sv,
+                    ..
                 } = self;
                 operator.apply(new_v, new_hv, new_sv.as_mut())?;
             }
@@ -1443,7 +1487,8 @@ impl<T: RealScalar> DavidsonSolver<T> {
                     converged: state.converged[band],
                 };
             }
-            self.result.slots[orig].converged = q == self.n_total && (0..q).all(|band| state.converged[band]);
+            self.result.slots[orig].converged =
+                q == self.n_total && (0..q).all(|band| state.converged[band]);
         }
         self.result.iterations = self.iterations;
         self.result.dropped_directions = self.dropped_total;
