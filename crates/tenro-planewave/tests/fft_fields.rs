@@ -936,23 +936,27 @@ fn book_nyquist_case_matches_dense_veff_matrix() {
 #[test]
 fn multithread_batch_repeatability_engine_width_and_subset_block() {
     let cell = cubic_cell(4.0);
-    let sphere = Arc::new(Sphere::new([0.1, -0.2, 0.05], 1.5, GSphere::Full, &cell).unwrap());
+    let sphere0 = Arc::new(Sphere::new([0.1, -0.2, 0.05], 1.5, GSphere::Full, &cell).unwrap());
+    let sphere1 = Arc::new(Sphere::new([-0.25, 0.1, 0.15], 2.0, GSphere::Full, &cell).unwrap());
+    assert_ne!(sphere0.len(), sphere1.len());
     let box_ = FftBox::new([10, 8, 12]).unwrap();
     let grid = ProcessGrid::serial();
     let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
     let g_map = Arc::new(
         GMap::partition(
             &[
-                (slots[0], Arc::clone(&sphere)),
-                (slots[1], Arc::clone(&sphere)),
+                (slots[0], Arc::clone(&sphere0)),
+                (slots[1], Arc::clone(&sphere1)),
             ],
             &grid,
         )
         .unwrap(),
     );
-    let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), box_).unwrap());
+    let map0 = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere0), box_).unwrap());
+    let map1 = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere1), box_).unwrap());
     let band_map = BandMap::block_cyclic(&[3usize, 3usize], &grid, 1, false).unwrap();
-    let n_g = sphere.len();
+    let n_g = [sphere0.len(), sphere1.len()];
+    let g_max = n_g[0].max(n_g[1]);
     let mut psi = WaveBlock::<f64>::zeros(
         slots.clone(),
         GSphere::Full,
@@ -963,10 +967,10 @@ fn multithread_batch_repeatability_engine_width_and_subset_block() {
     )
     .unwrap();
     let mut rng = 505u64;
-    for s in 0..2 {
+    for (s, &n_s) in n_g.iter().enumerate() {
         for b in 0..3 {
-            for g in 0..n_g {
-                psi.data_mut()[valid_index(n_g, 1, 3, g, 0, b, s)] = random_complex(&mut rng);
+            for g in 0..n_s {
+                psi.data_mut()[valid_index(g_max, 1, 3, g, 0, b, s)] = random_complex(&mut rng);
             }
         }
     }
@@ -997,7 +1001,7 @@ fn multithread_batch_repeatability_engine_width_and_subset_block() {
         Arc::clone(&grid),
         slots.clone(),
         Arc::clone(&g_map),
-        vec![(slots[0], Arc::clone(&map)), (slots[1], Arc::clone(&map))],
+        vec![(slots[1], Arc::clone(&map1)), (slots[0], Arc::clone(&map0))],
         2,
     )
     .unwrap();
@@ -1010,6 +1014,27 @@ fn multithread_batch_repeatability_engine_width_and_subset_block() {
         "apply_local must be bitwise repeatable"
     );
 
+    let psi_data = psi.data_slice().to_vec();
+    for (s, sphere) in [&*sphere0, &*sphere1].into_iter().enumerate() {
+        for b in 0..3 {
+            for g_idx in 0..sphere.len() {
+                let g = sphere.g_vecs()[g_idx];
+                let mut expected = Complex64::new(0.0, 0.0);
+                for (gp_idx, &gp) in sphere.g_vecs().iter().enumerate() {
+                    let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
+                    let vq = mode_coeff(0.9, &modes, q);
+                    let c = psi_data[valid_index(g_max, 1, 3, gp_idx, 0, b, s)];
+                    expected += vq * c;
+                }
+                let got = first[valid_index(g_max, 1, 3, g_idx, 0, b, s)];
+                assert!(
+                    (got - expected).norm() < 1e-10,
+                    "slot {s} band {b} G index {g_idx} mismatch"
+                );
+            }
+        }
+    }
+
     fft.accumulate_density(&mut engine, &psi, &weights, &mut rho)
         .unwrap();
     let rho_first = rho.as_slice().unwrap().to_vec();
@@ -1017,6 +1042,36 @@ fn multithread_batch_repeatability_engine_width_and_subset_block() {
     fft.accumulate_density(&mut engine, &psi, &weights, &mut rho2)
         .unwrap();
     assert_eq!(rho_first, rho2.as_slice().unwrap());
+    let [n0, n1, n2] = box_.dims();
+    for i2 in 0..n2 {
+        for i1 in 0..n1 {
+            for i0 in 0..n0 {
+                let mut expected = 0.0f64;
+                for (s, sphere) in [&*sphere0, &*sphere1].into_iter().enumerate() {
+                    for b in 0..3 {
+                        let mut value = Complex64::new(0.0, 0.0);
+                        for (g_idx, &g) in sphere.g_vecs().iter().enumerate() {
+                            let phase = 2.0
+                                * std::f64::consts::PI
+                                * (f64::from(g[0]) * i0 as f64 / n0 as f64
+                                    + f64::from(g[1]) * i1 as f64 / n1 as f64
+                                    + f64::from(g[2]) * i2 as f64 / n2 as f64);
+                            let (sin, cos) = phase.sin_cos();
+                            let c = psi_data[valid_index(g_max, 1, 3, g_idx, 0, b, s)];
+                            value += c * Complex64::new(cos, sin);
+                        }
+                        expected += weights[s][b] * value.norm_sqr();
+                    }
+                }
+                let r = i0 + n0 * (i1 + n1 * i2);
+                assert!(
+                    (rho_first[r] - expected).abs() < 1e-9,
+                    "density mismatch at {r}: {} vs {expected}",
+                    rho_first[r]
+                );
+            }
+        }
+    }
 
     // Serial reference agrees within tolerance.
     let mut serial_engine = CpuEngine::serial();
@@ -1026,7 +1081,7 @@ fn multithread_batch_repeatability_engine_width_and_subset_block() {
         Arc::clone(&grid),
         slots.clone(),
         Arc::clone(&g_map),
-        vec![(slots[0], Arc::clone(&map)), (slots[1], Arc::clone(&map))],
+        vec![(slots[1], Arc::clone(&map1)), (slots[0], Arc::clone(&map0))],
         2,
     )
     .unwrap();
@@ -1085,8 +1140,8 @@ fn multithread_batch_repeatability_engine_width_and_subset_block() {
     .unwrap();
     let mut rng = 606u64;
     for b in 0..2 {
-        for g in 0..n_g {
-            one.data_mut()[valid_index(n_g, 1, 2, g, 0, b, 0)] = random_complex(&mut rng);
+        for g in 0..n_g[1] {
+            one.data_mut()[valid_index(g_max, 1, 2, g, 0, b, 0)] = random_complex(&mut rng);
         }
     }
     let mut one_out = WaveBlock::<f64>::zeros(
@@ -1098,13 +1153,12 @@ fn multithread_batch_repeatability_engine_width_and_subset_block() {
         one_band_map,
     )
     .unwrap();
-    let [n0, n1, n2] = box_.dims();
     let v_const = TypedTensor::from_vec_col_major([n0, n1, n2], vec![0.9f64; box_.len()]).unwrap();
     fft.apply_local(&mut engine, &v_const, &one, &mut one_out)
         .unwrap();
     for b in 0..2 {
-        for g in 0..n_g {
-            let idx = valid_index(n_g, 1, 2, g, 0, b, 0);
+        for g in 0..n_g[1] {
+            let idx = valid_index(g_max, 1, 2, g, 0, b, 0);
             assert!((one_out.data_slice()[idx] - one.data_slice()[idx] * 0.9).norm() < 1e-10);
         }
     }

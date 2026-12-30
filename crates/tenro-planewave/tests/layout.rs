@@ -413,16 +413,27 @@ fn coarse_difference_rule_at_nonzero_k_and_s2_in_place_changes() {
             band_map,
         )?;
         let shape_before = block.data().shape().to_vec();
-        // Grow the map with two appended columns on the second slot and release
-        // a lock on one of them.
+        let stride = n_g * capacity;
+        for slot in 0..2 {
+            for k in 0..stride {
+                block.data_mut()[slot * stride + k] =
+                    tenferro_tensor::Complex64::new((slot * stride + k) as f64 + 1.0, 0.25);
+            }
+        }
+        // Grow the map with two appended columns on the second slot, lock one
+        // local band of slot 1 on each band rank, and check that n_band counts
+        // locked columns while n_unlocked does not.
         let mut grown = block.band_owner().clone();
         grown.append(1, 2)?;
         grown.lock(1, 0, true)?;
-        let locked_unlocked = block.n_unlocked(1);
-        let _ = locked_unlocked;
-        grown.unlock(1, 0)?;
+        grown.lock(1, 1, true)?;
         block.set_band_map(grown)?;
         let widths = block.n_band().to_vec();
+        let unlocked_with_locks = (block.n_unlocked(0), block.n_unlocked(1));
+        let mut unlocked = block.band_owner().clone();
+        unlocked.unlock(1, 0)?;
+        unlocked.unlock(1, 1)?;
+        block.set_band_map(unlocked)?;
         let unlocked_after_grow = (block.n_unlocked(0), block.n_unlocked(1));
         // A map exceeding the fixed capacity is rejected without changing data.
         let mut too_wide = block.band_owner().clone();
@@ -438,9 +449,15 @@ fn coarse_difference_rule_at_nonzero_k_and_s2_in_place_changes() {
         let err = block.set_band_width(0, capacity + 1).unwrap_err();
         assert!(matches!(err, PlanewaveError::BandCapacityExceeded { .. }));
         let shape_after_map = block.data().shape().to_vec();
-        // In-place slot removal shifts the remaining slot and keeps capacity.
+        // In-place slot removal shifts the remaining slot data and keeps capacity.
+        let expected_remaining = block.data_slice()[stride..2 * stride].to_vec();
         block.remove_slot(0)?;
         let shape_after_remove = block.data().shape().to_vec();
+        assert_eq!(
+            block.data_slice(),
+            expected_remaining.as_slice(),
+            "slot removal keeps the remaining slot data"
+        );
         let remaining = block.slots().to_vec();
         let err = block.remove_slot(3).unwrap_err();
         assert!(matches!(err, PlanewaveError::InvalidSlot { .. }));
@@ -454,6 +471,7 @@ fn coarse_difference_rule_at_nonzero_k_and_s2_in_place_changes() {
             unlocked_after_grow,
             width_after,
             remaining,
+            unlocked_with_locks,
         ))
     })
     .unwrap();
@@ -463,6 +481,12 @@ fn coarse_difference_rule_at_nonzero_k_and_s2_in_place_changes() {
         assert_eq!(rank.4[2], rank.1, "removal keeps the fixed capacity");
         assert_eq!(rank.4[3], 1);
         assert_eq!(rank.8, vec![KsId { k: 1, spin: 0 }]);
+        assert_eq!(rank.5, vec![1, 2], "n_band counts locked local bands");
+        assert_eq!(
+            rank.9,
+            (1, 1),
+            "n_unlocked excludes the locked local band of each rank"
+        );
     }
     // block_size 1 over P_b 2 gives even ids to rank 0 and odd ids to rank 1.
     let r0 = results.iter().find(|r| r.0 == 0).unwrap();
