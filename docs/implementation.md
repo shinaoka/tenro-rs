@@ -104,7 +104,19 @@ blocks and k slots from the start, so that nothing has to be rewritten for 2b.
 | 2a.7 | T2.6 | Hartree and LDA |
 | 2a.8 | T3.1 | smallest SCF loop as a serial test driver, without input file: random start vectors plus atomic density, fixed occupations, simple mixing, Ewald energy, energy terms; silicon |
 
-Order: 2a.1 → 2a.2 → 2a.3 → 2a.4 → 2a.8; 2a.2 → 2a.6 and 2a.7 → 2a.8; 2a.5 → 2a.8.
+Order: 2a.1 → 2a.2 → 2a.3 → 2a.4 → 2a.8; 2a.2 → 2a.6 → 2a.8; 2a.2 → 2a.7 → 2a.8; 2a.5 → 2a.8. Steps 2a.6 and 2a.7 do not need each other.
+
+What part 2a contains and what it leaves to 2b:
+
+- **Ranks.** The physics runs on one rank. Only the ownership maps and layout types of 2a.1 are tested on simulated ranks. MPI starts at 2b.7.
+- **H and S.** 2a.4 applies H for norm-conserving data. The argument for S exists from the start and is `None`. S, augmentation and the time gate of H **and** S belong to 2b.2; 2a.4 records the time of H.
+- **Real Γ.** 2a.1 has the half sphere in the types and the ownership tests. Transforms, H and densities with it come in 2b.2; in 2a they return an error.
+- **V_loc.** `atoms` computes the sum over atoms $V_{loc}(\mathbf G)$ on the dense sphere (2a.3). `potential` adds it to Hartree and XC and brings the sum to the wavefunction box (2a.7); this is what "local" means in T2.6.
+- **Projectors.** The interface with chunks exists, and the blocks are stored. The generation on demand is not written in 2a.
+- **Start.** 2a.8 uses random start vectors with a fixed seed and the start density of the book (Hamiltonian and density). Atomic orbitals as start states come in 3.1.
+- **Locking.** 2a.5 locks softly: a converged band gets no corrections and stays in the Rayleigh–Ritz step, the added bands included. 2b.6 adds the S-metric, the loss of rank and warm starts.
+- **The driver** of 2a.8 is an integration test of the crate `tenro`. Its loop is not public API.
+- **FFT.** Whole bands on one rank with threads over bands (variant (a)). The batch size is a parameter with the default from step 0.10.
 **Checkpoint.** Silicon agrees with QE within the tolerance of `testing.md`. The signatures are looked at once more; a change is cheap here.
 
 Part 2b widens the kernels. The lanes are independent after 2a.

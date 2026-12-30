@@ -66,6 +66,8 @@ programs to the same limit is shown instead.
 | Projectors, Q(G), q, D | 1e-6 of the largest element of the block |
 | Eigenvalues for a given potential | 1e-6 Ha |
 | Output density and occupation matrices of one step | relative norm of the difference 1e-5 |
+| Hartree, XC and local potential, XC energy density for a given density | 1e-6 of the largest value of the field (proposed) |
+| Each energy term for a given density and given states | 1e-6 Ha per atom (proposed) |
 
 SIRIUS interpolates radial tables, which limits the agreement. If a target is missed for this reason, direct quadrature decides which value is right.
 
