@@ -21,6 +21,7 @@ tenferro-linalg = { workspace = true, features = ["dtype-f64", "dtype-f32", "dty
 tenferro-tensor = { workspace = true }
 tsci-specials = { workspace = true }
 threadteam = { workspace = true }
+xcx = { workspace = true }
 
 [lints]
 workspace = true
