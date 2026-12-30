@@ -34,10 +34,14 @@
 
 use std::fmt;
 
-use crate::bessel::{BesselError, BesselTransformTable, FOUR_PI, effective_q_spacing};
+use crate::bessel::{
+    BesselError, BesselTransformTable, FOUR_PI, SharedTableRequest, build_shared_tables_with_eval,
+    effective_q_spacing, spherical_bessel_j,
+};
 use crate::gaunt::{GauntError, GauntTable};
 use crate::harmonics::{HarmonicError, MAX_HARMONIC_L, real_harmonics_into};
 use crate::radial_grid::RadialGrid;
+use crate::spline::CubicSpline;
 
 /// A pair radial function `f_{ij}^l(r)` to be transformed.
 ///
@@ -330,14 +334,12 @@ impl PairTransformTable {
         })
     }
 
-    fn set_pair_function(
-        &mut self,
-        grid: &RadialGrid,
+    fn slot_for_pair(
+        &self,
         channel_i: usize,
         channel_j: usize,
         l: usize,
-        values: &[f64],
-    ) -> Result<(), PairTransformError> {
+    ) -> Result<usize, PairTransformError> {
         let n = self.channel_l.len();
         if channel_i >= n {
             return Err(PairTransformError::InvalidChannel {
@@ -361,20 +363,10 @@ impl PairTransformTable {
             });
         }
         let pair = packed_pair_index(channel_i, channel_j);
-        let slot = pair * (self.l_max + 1) + l;
-        if self.transforms[slot].is_some() {
-            return Err(PairTransformError::DuplicatePairFunction {
-                channel_i,
-                channel_j,
-                l,
-            });
-        }
-        let table = BesselTransformTable::new(grid, values, l, self.q_max, self.q_spacing)?;
-        self.transforms[slot] = Some(table);
-        Ok(())
+        Ok(pair * (self.l_max + 1) + l)
     }
 
-    fn validate_complete(&self) -> Result<(), PairTransformError> {
+    fn validate_complete_slots(&self, seen: &[bool]) -> Result<(), PairTransformError> {
         let n = self.channel_l.len();
         for channel_i in 0..n {
             for channel_j in channel_i..n {
@@ -383,7 +375,7 @@ impl PairTransformTable {
                 let pair = packed_pair_index(channel_i, channel_j);
                 for l in allowed_pair_l(li, lj) {
                     let slot = pair * (self.l_max + 1) + l;
-                    if self.transforms[slot].is_none() {
+                    if !seen[slot] {
                         return Err(PairTransformError::MissingPairFunction {
                             channel_i,
                             channel_j,
@@ -394,6 +386,112 @@ impl PairTransformTable {
             }
         }
         Ok(())
+    }
+
+    fn from_pair_functions_with_eval(
+        grid: &RadialGrid,
+        channel_l: &[usize],
+        functions: &[PairRadialFunction],
+        q_max: f64,
+        spacing: f64,
+        eval_jn: impl FnMut(usize, f64) -> f64,
+    ) -> Result<Self, PairTransformError> {
+        let mut table = Self::allocate(channel_l, q_max, spacing)?;
+        let mut seen = vec![false; table.transforms.len()];
+        let mut slots = Vec::with_capacity(functions.len());
+        let mut splines = Vec::with_capacity(functions.len());
+        let mut requests = Vec::with_capacity(functions.len());
+        for function in functions {
+            let slot = table.slot_for_pair(function.channel_i, function.channel_j, function.l)?;
+            if seen[slot] {
+                return Err(PairTransformError::DuplicatePairFunction {
+                    channel_i: function.channel_i,
+                    channel_j: function.channel_j,
+                    l: function.l,
+                });
+            }
+            seen[slot] = true;
+            let spline = CubicSpline::new(grid, &function.values).map_err(BesselError::from)?;
+            let func_idx = splines.len();
+            splines.push(spline);
+            slots.push(slot);
+            requests.push(SharedTableRequest {
+                function: func_idx,
+                l: function.l,
+            });
+        }
+        table.validate_complete_slots(&seen)?;
+        let built =
+            build_shared_tables_with_eval(grid, &splines, &requests, q_max, spacing, eval_jn)?;
+        for (slot, bessel_table) in slots.into_iter().zip(built) {
+            table.transforms[slot] = Some(bessel_table);
+        }
+        Ok(table)
+    }
+
+    fn from_partial_waves_with_eval(
+        grid: &RadialGrid,
+        channel_l: &[usize],
+        all_electron: &[Vec<f64>],
+        smooth: &[Vec<f64>],
+        q_max: f64,
+        spacing: f64,
+        eval_jn: impl FnMut(usize, f64) -> f64,
+    ) -> Result<Self, PairTransformError> {
+        let n = channel_l.len();
+        if all_electron.len() != n || smooth.len() != n {
+            return Err(PairTransformError::PartialWaveCountMismatch {
+                channels: n,
+                all_electron: all_electron.len(),
+                smooth: smooth.len(),
+            });
+        }
+        for channel in 0..n {
+            for values in [&all_electron[channel], &smooth[channel]] {
+                if values.len() != grid.len() {
+                    return Err(PairTransformError::PartialWaveLengthMismatch {
+                        channel,
+                        grid: grid.len(),
+                        values: values.len(),
+                    });
+                }
+            }
+        }
+        let mut table = Self::allocate(channel_l, q_max, spacing)?;
+        let pairs = n * (n + 1) / 2;
+        let mut splines = Vec::with_capacity(pairs);
+        let mut slots = Vec::new();
+        let mut requests = Vec::new();
+        let mut difference = vec![0.0; grid.len()];
+        for channel_i in 0..n {
+            for channel_j in channel_i..n {
+                for index in 0..grid.len() {
+                    difference[index] = all_electron[channel_i][index]
+                        * all_electron[channel_j][index]
+                        - smooth[channel_i][index] * smooth[channel_j][index];
+                }
+                let spline = CubicSpline::new(grid, &difference).map_err(BesselError::from)?;
+                let func_idx = splines.len();
+                splines.push(spline);
+                let li = channel_l[channel_i];
+                let lj = channel_l[channel_j];
+                let pair = packed_pair_index(channel_i, channel_j);
+                for l in allowed_pair_l(li, lj) {
+                    let slot = pair * (table.l_max + 1) + l;
+                    slots.push(slot);
+                    requests.push(SharedTableRequest {
+                        function: func_idx,
+                        l,
+                    });
+                }
+            }
+        }
+        let built =
+            build_shared_tables_with_eval(grid, &splines, &requests, q_max, spacing, eval_jn)?;
+        for (slot, bessel_table) in slots.into_iter().zip(built) {
+            table.transforms[slot] = Some(bessel_table);
+        }
+        Ok(table)
     }
 
     fn channel_l(&self, channel: usize) -> Result<usize, PairTransformError> {
@@ -610,17 +708,14 @@ impl AugmentationTransform {
         q_max: f64,
         spacing: f64,
     ) -> Result<Self, PairTransformError> {
-        let mut inner = PairTransformTable::allocate(channel_l, q_max, spacing)?;
-        for function in functions {
-            inner.set_pair_function(
-                grid,
-                function.channel_i,
-                function.channel_j,
-                function.l,
-                &function.values,
-            )?;
-        }
-        inner.validate_complete()?;
+        let inner = PairTransformTable::from_pair_functions_with_eval(
+            grid,
+            channel_l,
+            functions,
+            q_max,
+            spacing,
+            spherical_bessel_j,
+        )?;
         Ok(Self { inner })
     }
 }
@@ -678,41 +773,15 @@ impl OverlapTransform {
         q_max: f64,
         spacing: f64,
     ) -> Result<Self, PairTransformError> {
-        let n = channel_l.len();
-        if all_electron.len() != n || smooth.len() != n {
-            return Err(PairTransformError::PartialWaveCountMismatch {
-                channels: n,
-                all_electron: all_electron.len(),
-                smooth: smooth.len(),
-            });
-        }
-        for channel in 0..n {
-            for values in [&all_electron[channel], &smooth[channel]] {
-                if values.len() != grid.len() {
-                    return Err(PairTransformError::PartialWaveLengthMismatch {
-                        channel,
-                        grid: grid.len(),
-                        values: values.len(),
-                    });
-                }
-            }
-        }
-        let mut inner = PairTransformTable::allocate(channel_l, q_max, spacing)?;
-        let mut difference = vec![0.0; grid.len()];
-        for channel_i in 0..n {
-            for channel_j in channel_i..n {
-                for index in 0..grid.len() {
-                    difference[index] = all_electron[channel_i][index]
-                        * all_electron[channel_j][index]
-                        - smooth[channel_i][index] * smooth[channel_j][index];
-                }
-                let li = channel_l[channel_i];
-                let lj = channel_l[channel_j];
-                for l in allowed_pair_l(li, lj) {
-                    inner.set_pair_function(grid, channel_i, channel_j, l, &difference)?;
-                }
-            }
-        }
+        let inner = PairTransformTable::from_partial_waves_with_eval(
+            grid,
+            channel_l,
+            all_electron,
+            smooth,
+            q_max,
+            spacing,
+            spherical_bessel_j,
+        )?;
         Ok(Self { inner })
     }
 }

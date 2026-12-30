@@ -658,3 +658,347 @@ pub fn radial_bessel_transform(
 
 /// The constant `4 pi` used by the reciprocal-space kernels.
 pub(crate) const FOUR_PI: f64 = 4.0 * PI;
+
+/// One requested table in a shared Bessel-transform build.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SharedTableRequest {
+    /// Index of the radial spline in the caller's slice.
+    pub function: usize,
+    /// Angular momentum `l` of the transform.
+    pub l: usize,
+}
+
+/// Weighted radial spline values for one function over its active segments in
+/// a shared quadrature mesh.
+struct FunctionQuadrature {
+    wr: Vec<f64>,
+    /// Contiguous runs `(node_start, node_end, wr_start)` into the shared `r`
+    /// array and this function's `wr` array.
+    runs: Vec<(usize, usize, usize)>,
+}
+
+/// Number of radial quadrature nodes processed per cache-resident chunk.
+const SHARED_NODE_CHUNK: usize = 128;
+
+/// Builds multiple [`BesselTransformTable`]s on one radial grid and `q` mesh
+/// while evaluating `j_k(q r)` at most once per `(k, q, r)` across all
+/// requested functions and angular momenta.
+///
+/// The resulting tables are bitwise identical to calling
+/// [`BesselTransformTable::new`] for each request individually.
+pub(crate) fn build_shared_tables_with_eval(
+    grid: &RadialGrid,
+    splines: &[CubicSpline],
+    requests: &[SharedTableRequest],
+    q_max: f64,
+    spacing: f64,
+    mut eval_jn: impl FnMut(usize, f64) -> f64,
+) -> Result<Vec<BesselTransformTable>, BesselError> {
+    if !q_max.is_finite() || q_max <= 0.0 {
+        return Err(BesselError::InvalidQRange { q_max });
+    }
+    if !spacing.is_finite() || spacing <= 0.0 {
+        return Err(BesselError::InvalidSpacing { spacing });
+    }
+    let intervals = q_intervals(q_max, spacing)?;
+    let num_points = intervals + 1;
+    let dq = q_max / intervals as f64;
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rule4 = tsci_specials::roots_legendre(4).map_err(|_| BesselError::Quadrature)?;
+    let rule8 = tsci_specials::roots_legendre(8).map_err(|_| BesselError::Quadrature)?;
+    let r_grid = grid.r();
+    let num_segments = grid.len() - 1;
+
+    let mut shared_r = Vec::new();
+    let mut funcs: Vec<FunctionQuadrature> = (0..splines.len())
+        .map(|_| FunctionQuadrature {
+            wr: Vec::new(),
+            runs: Vec::new(),
+        })
+        .collect();
+    let mut active_splines = Vec::with_capacity(splines.len());
+    let mut seg_base_weights = Vec::new();
+
+    for (segment, &x0) in r_grid.iter().enumerate().take(num_segments) {
+        active_splines.clear();
+        for (func_idx, spline) in splines.iter().enumerate() {
+            debug_assert_eq!(spline.len(), grid.len());
+            let coeffs = spline.coeffs(segment);
+            if !coeffs.iter().all(|&value| value == 0.0) {
+                active_splines.push(func_idx);
+            }
+        }
+        if active_splines.is_empty() {
+            continue;
+        }
+
+        let node_start = shared_r.len();
+        seg_base_weights.clear();
+
+        let width = grid.interval(segment);
+        let phase = q_max * width;
+        let (nodes, weights, subdivisions) = if phase <= SMALL_PHASE {
+            (rule4.nodes(), rule4.weights(), 1)
+        } else if phase <= MAX_SEGMENT_PHASE {
+            (rule8.nodes(), rule8.weights(), 1)
+        } else {
+            let subdivisions = (phase / MAX_SEGMENT_PHASE).ceil() as usize;
+            (rule8.nodes(), rule8.weights(), subdivisions)
+        };
+        let sub_width = width / subdivisions as f64;
+        for sub in 0..subdivisions {
+            let a = x0 + sub as f64 * sub_width;
+            let b = a + sub_width;
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            for (&node, &weight) in nodes.iter().zip(weights) {
+                let radius = mid + half * node;
+                shared_r.push(radius);
+                seg_base_weights.push(half * weight * radius * radius);
+            }
+        }
+        let node_end = shared_r.len();
+        let seg_r = &shared_r[node_start..node_end];
+
+        for &func_idx in &active_splines {
+            let spline = &splines[func_idx];
+            let func = &mut funcs[func_idx];
+            let wr_start = func.wr.len();
+            for (&radius, &base_weight) in seg_r.iter().zip(&seg_base_weights) {
+                let value = spline.value_local(segment, radius - x0);
+                func.wr.push(base_weight * value);
+            }
+            if let Some(last) = func.runs.last_mut()
+                && last.1 == node_start
+            {
+                last.1 = node_end;
+            } else {
+                func.runs.push((node_start, node_end, wr_start));
+            }
+        }
+    }
+
+    let num_tables = requests.len();
+    let max_l = requests.iter().map(|req| req.l).max().unwrap_or(0);
+    let mut l_groups: Vec<Vec<usize>> = vec![Vec::new(); max_l + 1];
+    for (table_idx, req) in requests.iter().enumerate() {
+        l_groups[req.l].push(table_idx);
+    }
+
+    let mut present_ls = Vec::new();
+    let mut needed_order_flag = vec![false; max_l + 2];
+    for (l, group) in l_groups.iter().enumerate() {
+        if !group.is_empty() {
+            present_ls.push(l);
+            needed_order_flag[l] = true;
+            needed_order_flag[l + 1] = true;
+        }
+    }
+    let needed_orders: Vec<usize> = needed_order_flag
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &needed)| needed.then_some(k))
+        .collect();
+    let mut order_slot = vec![0usize; max_l + 2];
+    for (slot, &k) in needed_orders.iter().enumerate() {
+        order_slot[k] = slot;
+    }
+
+    let mut l_max_node = vec![0usize; max_l + 1];
+    let mut order_max_node = vec![0usize; needed_orders.len()];
+    for req in requests {
+        let table_end = funcs[req.function]
+            .runs
+            .last()
+            .map_or(0, |&(_, end, _)| end);
+        l_max_node[req.l] = l_max_node[req.l].max(table_end);
+        let slot_l = order_slot[req.l];
+        let slot_lp1 = order_slot[req.l + 1];
+        order_max_node[slot_l] = order_max_node[slot_l].max(table_end);
+        order_max_node[slot_lp1] = order_max_node[slot_lp1].max(table_end);
+    }
+
+    let mut nodal_values: Vec<Vec<f64>> = (0..num_tables)
+        .map(|_| Vec::with_capacity(num_points))
+        .collect();
+    let mut nodal_derivatives: Vec<Vec<f64>> = (0..num_tables)
+        .map(|_| Vec::with_capacity(num_points))
+        .collect();
+    let mut nodal_second_derivatives: Vec<Vec<f64>> = (0..num_tables)
+        .map(|_| Vec::with_capacity(num_points))
+        .collect();
+
+    // q = 0 knot (iq = 0): matches RadialQuadrature::value_derivatives(l, 0.0).
+    for (table_idx, req) in requests.iter().enumerate() {
+        let func = &funcs[req.function];
+        let value = if req.l == 0 {
+            func.wr.iter().copied().sum()
+        } else {
+            0.0
+        };
+        let derivative = if req.l == 1 {
+            let mut sum = 0.0;
+            for &(node_start, node_end, wr_base) in &func.runs {
+                let len = node_end - node_start;
+                for (&wr, &r) in func.wr[wr_base..wr_base + len]
+                    .iter()
+                    .zip(&shared_r[node_start..node_end])
+                {
+                    sum += wr * r / 3.0;
+                }
+            }
+            sum
+        } else {
+            0.0
+        };
+        let jl_second = match req.l {
+            0 => -1.0 / 3.0,
+            2 => 2.0 / 15.0,
+            _ => 0.0,
+        };
+        let second_derivative = if jl_second == 0.0 {
+            0.0
+        } else {
+            let mut sum = 0.0;
+            for &(node_start, node_end, wr_base) in &func.runs {
+                let len = node_end - node_start;
+                for (&wr, &r) in func.wr[wr_base..wr_base + len]
+                    .iter()
+                    .zip(&shared_r[node_start..node_end])
+                {
+                    sum += wr * r * r * jl_second;
+                }
+            }
+            sum
+        };
+        nodal_values[table_idx].push(value);
+        nodal_derivatives[table_idx].push(derivative);
+        nodal_second_derivatives[table_idx].push(second_derivative);
+    }
+
+    let mut j_buf = vec![0.0_f64; needed_orders.len() * SHARED_NODE_CHUNK];
+    let mut jlp_buf = [0.0_f64; SHARED_NODE_CHUNK];
+    let mut jls_buf = [0.0_f64; SHARED_NODE_CHUNK];
+    let mut acc_val = vec![0.0_f64; num_tables];
+    let mut acc_der = vec![0.0_f64; num_tables];
+    let mut acc_sec = vec![0.0_f64; num_tables];
+    let mut run_cursor = vec![0usize; num_tables];
+
+    let total_nodes = shared_r.len();
+    for iq in 1..num_points {
+        let q = iq as f64 * dq;
+        acc_val.fill(0.0);
+        acc_der.fill(0.0);
+        acc_sec.fill(0.0);
+        run_cursor.fill(0);
+
+        let mut chunk_start = 0;
+        while chunk_start < total_nodes {
+            let chunk_end = (chunk_start + SHARED_NODE_CHUNK).min(total_nodes);
+            let r_chunk = &shared_r[chunk_start..chunk_end];
+
+            for (slot, &k) in needed_orders.iter().enumerate() {
+                let active_end = order_max_node[slot].min(chunk_end);
+                if active_end <= chunk_start {
+                    continue;
+                }
+                let active_len = active_end - chunk_start;
+                let j_slice = &mut j_buf[slot * SHARED_NODE_CHUNK..slot * SHARED_NODE_CHUNK + active_len];
+                for (dst, &radius) in j_slice.iter_mut().zip(&r_chunk[..active_len]) {
+                    *dst = eval_jn(k, q * radius);
+                }
+            }
+
+            for &l in &present_ls {
+                let active_end = l_max_node[l].min(chunk_end);
+                if active_end <= chunk_start {
+                    continue;
+                }
+                let active_len = active_end - chunk_start;
+                let lf = l as f64;
+                let jl_base = order_slot[l] * SHARED_NODE_CHUNK;
+                let jlp1_base = order_slot[l + 1] * SHARED_NODE_CHUNK;
+                let jl_chunk = &j_buf[jl_base..jl_base + active_len];
+                let jlp1_chunk = &j_buf[jlp1_base..jlp1_base + active_len];
+                for i in 0..active_len {
+                    let x = q * r_chunk[i];
+                    let jl = jl_chunk[i];
+                    let jlp1 = jlp1_chunk[i];
+                    // d j_l(x)/dx = l/x j_l(x) - j_{l+1}(x)
+                    jlp_buf[i] = (lf / x) * jl - jlp1;
+                    // Bessel equation: j_l'' = (l(l-1)/x^2 - 1) j_l + 2/x j_{l+1}
+                    jls_buf[i] = (lf * (lf - 1.0) / (x * x) - 1.0) * jl + 2.0 / x * jlp1;
+                }
+
+                for &table_idx in &l_groups[l] {
+                    let func = &funcs[requests[table_idx].function];
+                    let runs = &func.runs;
+                    let mut cursor = run_cursor[table_idx];
+                    while cursor < runs.len() && runs[cursor].1 <= chunk_start {
+                        cursor += 1;
+                    }
+                    let mut val = acc_val[table_idx];
+                    let mut der = acc_der[table_idx];
+                    let mut sec = acc_sec[table_idx];
+                    while cursor < runs.len() && runs[cursor].0 < active_end {
+                        let (run_start, run_end, wr_base) = runs[cursor];
+                        let lo = run_start.max(chunk_start);
+                        let hi = run_end.min(active_end);
+                        let local_lo = lo - chunk_start;
+                        let local_hi = hi - chunk_start;
+                        let wr_lo = wr_base + (lo - run_start);
+                        let len = hi - lo;
+                        let wr_slice = &func.wr[wr_lo..wr_lo + len];
+                        let r_slice = &r_chunk[local_lo..local_hi];
+                        let jl_slice = &jl_chunk[local_lo..local_hi];
+                        let jlp_slice = &jlp_buf[local_lo..local_hi];
+                        let jls_slice = &jls_buf[local_lo..local_hi];
+                        for i in 0..len {
+                            let wr = wr_slice[i];
+                            let radius = r_slice[i];
+                            val += wr * jl_slice[i];
+                            der += wr * radius * jlp_slice[i];
+                            sec += wr * radius * radius * jls_slice[i];
+                        }
+                        if run_end <= chunk_end {
+                            cursor += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    run_cursor[table_idx] = cursor;
+                    acc_val[table_idx] = val;
+                    acc_der[table_idx] = der;
+                    acc_sec[table_idx] = sec;
+                }
+            }
+
+            chunk_start = chunk_end;
+        }
+
+        for table_idx in 0..num_tables {
+            nodal_values[table_idx].push(acc_val[table_idx]);
+            nodal_derivatives[table_idx].push(acc_der[table_idx]);
+            nodal_second_derivatives[table_idx].push(acc_sec[table_idx]);
+        }
+    }
+
+    let tables = requests
+        .iter()
+        .zip(nodal_values)
+        .zip(nodal_derivatives)
+        .zip(nodal_second_derivatives)
+        .map(|(((req, values), derivatives), second_derivatives)| BesselTransformTable {
+            l: req.l,
+            q_max,
+            spacing: dq,
+            nodal_values: values,
+            nodal_derivatives: derivatives,
+            nodal_second_derivatives: second_derivatives,
+        })
+        .collect();
+    Ok(tables)
+}
