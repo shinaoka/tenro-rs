@@ -5,9 +5,11 @@
 //! - [`sphere`]: G and k+G spheres, FFT boxes, ownership maps, wavefunction blocks.
 //! - [`fft`]: one-rank wavefunction and dense-grid FFTs.
 //! - [`fields`]: dense-grid and G-space fields, map between the coarse and dense boxes.
+//! - [`density`]: smooth valence density on the coarse and dense boxes.
 //! - [`eigen`]: block Davidson eigensolver and dense test operators.
 
 pub mod comm;
+pub mod density;
 pub mod eigen;
 pub mod error;
 pub mod fft;
@@ -16,6 +18,7 @@ mod scalar;
 pub mod sphere;
 
 pub use comm::{Comm, ProcessGrid, SerialComm, SimulatedComm};
+pub use density::Density;
 pub use error::PlanewaveError;
 pub use fft::{DenseFft, DenseLayout, WavefunctionFft};
 pub use fields::{BoxMap, GField, RealField, g_to_real, real_to_g};
