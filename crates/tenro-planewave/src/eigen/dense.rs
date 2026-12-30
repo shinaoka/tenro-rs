@@ -836,8 +836,8 @@ fn solve_generalized_slot<T: RealScalar>(
         }
     }
     e.n_band[slot] = q_out;
-    for band in 0..q_out {
-        e.set(slot, band, scratch.eig_vals[band].to_f64());
+    for (band, &value) in scratch.eig_vals.iter().take(q_out).enumerate() {
+        e.set(slot, band, value.to_f64());
     }
     Ok(())
 }
