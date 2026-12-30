@@ -24,6 +24,15 @@
 //!
 //! with the real harmonics and Gaunt coefficients of this crate.
 //!
+//! Table construction shares the radial quadrature mesh and spherical Bessel
+//! evaluations `j_k(q r)` across all pair functions and angular-momentum
+//! orders of a species. For a species with largest expansion order `l_max`,
+//! `N_r` active radial quadrature nodes and `N_q` momentum knots, at most
+//! `(l_max + 2) * N_r * (N_q - 1)` spherical Bessel evaluations are performed,
+//! independent of the number of projector channels or pair functions. The
+//! resulting tables are bitwise identical to building each
+//! [`BesselTransformTable`] individually.
+//!
 //! Provenance: the augmentation-table and overlap-table conventions follow
 //! SIRIUS `src/radial/radial_integrals.hpp`,
 //! `src/radial/radial_integrals.cpp`,
@@ -980,5 +989,149 @@ impl OverlapTransform {
     ) -> Result<ComplexValue, PairTransformError> {
         self.inner
             .q_value(gaunt, channel_i, mu_i, channel_j, mu_j, vector)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_pair_functions(grid: &RadialGrid, channel_l: &[usize]) -> Vec<PairRadialFunction> {
+        let mut functions = Vec::new();
+        for i in 0..channel_l.len() {
+            for j in i..channel_l.len() {
+                let li = channel_l[i];
+                let lj = channel_l[j];
+                let a = 1.0 + 0.1 * (i + j) as f64;
+                for l in allowed_pair_l(li, lj) {
+                    let values = grid
+                        .r()
+                        .iter()
+                        .map(|&r| r.powi(l as i32) * (-a * r * r).exp())
+                        .collect();
+                    functions.push(PairRadialFunction {
+                        channel_i: i,
+                        channel_j: j,
+                        l,
+                        values,
+                    });
+                }
+            }
+        }
+        functions
+    }
+
+    #[test]
+    fn pair_transform_bessel_cost_is_bounded_independently_of_channel_count() {
+        let grid = RadialGrid::linear(41, 0.0, 4.0).unwrap();
+        let q_max = 1.0;
+        let spacing = 0.05;
+        // 40 segments * 4 nodes/segment = 160 active quadrature nodes, 20 non-zero q knots.
+        let active_nodes = 40 * 4;
+        let nonzero_q_knots = 20usize;
+        let l_max = 4usize;
+        let bound = (l_max + 2) * active_nodes * nonzero_q_knots;
+
+        // 1s1p1d (10 pair functions), 2s2p2d (34 pair functions), 3s3p3d (72 pair functions):
+        // all share l_max = 4 and perform the exact same number of j_k evaluations.
+        for channel_l in [
+            &[0usize, 1, 2][..],
+            &[0, 0, 1, 1, 2, 2][..],
+            &[0, 0, 0, 1, 1, 1, 2, 2, 2][..],
+        ] {
+            let functions = synthetic_pair_functions(&grid, channel_l);
+            let mut aug_calls = 0usize;
+            let table = PairTransformTable::from_pair_functions_with_eval(
+                &grid,
+                channel_l,
+                &functions,
+                q_max,
+                spacing,
+                |k, x| {
+                    aug_calls += 1;
+                    spherical_bessel_j(k, x)
+                },
+            )
+            .unwrap();
+            assert_eq!(table.l_max, l_max);
+            assert_eq!(
+                aug_calls,
+                bound,
+                "augmentation Bessel calls for {} channels ({} functions) must equal (l_max + 2) * N_r * (N_q - 1)",
+                channel_l.len(),
+                functions.len(),
+            );
+
+            let all_electron: Vec<Vec<f64>> = channel_l
+                .iter()
+                .enumerate()
+                .map(|(idx, &l)| {
+                    let a = 1.0 + 0.1 * idx as f64;
+                    grid.r()
+                        .iter()
+                        .map(|&r| r.powi(l as i32) * (-a * r * r).exp())
+                        .collect()
+                })
+                .collect();
+            let smooth: Vec<Vec<f64>> = channel_l
+                .iter()
+                .enumerate()
+                .map(|(idx, &l)| {
+                    let a = 1.5 + 0.1 * idx as f64;
+                    grid.r()
+                        .iter()
+                        .map(|&r| 0.5 * r.powi(l as i32) * (-a * r * r).exp())
+                        .collect()
+                })
+                .collect();
+            let mut ovl_calls = 0usize;
+            let ovl = PairTransformTable::from_partial_waves_with_eval(
+                &grid,
+                channel_l,
+                &all_electron,
+                &smooth,
+                q_max,
+                spacing,
+                |k, x| {
+                    ovl_calls += 1;
+                    spherical_bessel_j(k, x)
+                },
+            )
+            .unwrap();
+            assert_eq!(ovl.l_max, l_max);
+            assert_eq!(
+                ovl_calls,
+                bound,
+                "overlap Bessel calls for {} channels must equal (l_max + 2) * N_r * (N_q - 1)",
+                channel_l.len(),
+            );
+        }
+
+        // Zeroing all l = 4 pair functions eliminates j_5 evaluations completely.
+        let channel_l = [0usize, 0, 1, 1, 2, 2];
+        let mut functions = synthetic_pair_functions(&grid, &channel_l);
+        for function in &mut functions {
+            if function.l == 4 {
+                function.values.fill(0.0);
+            }
+        }
+        let mut calls_per_order = [0usize; 6];
+        PairTransformTable::from_pair_functions_with_eval(
+            &grid,
+            &channel_l,
+            &functions,
+            q_max,
+            spacing,
+            |k, x| {
+                calls_per_order[k] += 1;
+                spherical_bessel_j(k, x)
+            },
+        )
+        .unwrap();
+        let per_order = active_nodes * nonzero_q_knots;
+        assert_eq!(
+            calls_per_order,
+            [per_order, per_order, per_order, per_order, per_order, 0]
+        );
     }
 }

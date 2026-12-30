@@ -906,7 +906,8 @@ pub(crate) fn build_shared_tables_with_eval(
                     continue;
                 }
                 let active_len = active_end - chunk_start;
-                let j_slice = &mut j_buf[slot * SHARED_NODE_CHUNK..slot * SHARED_NODE_CHUNK + active_len];
+                let j_slice =
+                    &mut j_buf[slot * SHARED_NODE_CHUNK..slot * SHARED_NODE_CHUNK + active_len];
                 for (dst, &radius) in j_slice.iter_mut().zip(&r_chunk[..active_len]) {
                     *dst = eval_jn(k, q * radius);
                 }
@@ -991,14 +992,265 @@ pub(crate) fn build_shared_tables_with_eval(
         .zip(nodal_values)
         .zip(nodal_derivatives)
         .zip(nodal_second_derivatives)
-        .map(|(((req, values), derivatives), second_derivatives)| BesselTransformTable {
-            l: req.l,
-            q_max,
-            spacing: dq,
-            nodal_values: values,
-            nodal_derivatives: derivatives,
-            nodal_second_derivatives: second_derivatives,
-        })
+        .map(
+            |(((req, values), derivatives), second_derivatives)| BesselTransformTable {
+                l: req.l,
+                q_max,
+                spacing: dq,
+                nodal_values: values,
+                nodal_derivatives: derivatives,
+                nodal_second_derivatives: second_derivatives,
+            },
+        )
         .collect();
     Ok(tables)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_build_shares_bessel_evaluations_across_functions_and_orders() {
+        let grid = RadialGrid::linear(41, 0.0, 4.0).unwrap();
+        let q_max = 1.0;
+        let spacing = 0.05;
+        let nonzero_q_knots = 20usize;
+        // 40 segments with width 0.1 and q_max * width = 0.1 <= 0.25 -> 4 nodes each.
+        let active_nodes = 40 * 4;
+        let per_order = active_nodes * nonzero_q_knots;
+
+        let values: Vec<Vec<f64>> = [0.8_f64, 1.3, 1.9]
+            .into_iter()
+            .map(|a| grid.r().iter().map(|&r| (-a * r * r).exp()).collect())
+            .collect();
+        let splines: Vec<CubicSpline> = values
+            .iter()
+            .map(|v| CubicSpline::new(&grid, v).unwrap())
+            .collect();
+
+        // Case 1: adjacent orders l = 0, 1, 2 with two functions each (6 tables).
+        // Unshared would evaluate 2 * 6 = 12 orders per (q, r); sharing evaluates
+        // only k = 0, 1, 2, 3 (4 orders) once each.
+        let requests = [
+            SharedTableRequest { function: 0, l: 0 },
+            SharedTableRequest { function: 1, l: 0 },
+            SharedTableRequest { function: 0, l: 1 },
+            SharedTableRequest { function: 2, l: 1 },
+            SharedTableRequest { function: 1, l: 2 },
+            SharedTableRequest { function: 2, l: 2 },
+        ];
+        let mut calls_per_order = [0usize; 6];
+        let tables =
+            build_shared_tables_with_eval(&grid, &splines, &requests, q_max, spacing, |k, x| {
+                calls_per_order[k] += 1;
+                spherical_bessel_j(k, x)
+            })
+            .unwrap();
+        assert_eq!(
+            calls_per_order,
+            [per_order, per_order, per_order, per_order, 0, 0]
+        );
+
+        let qs = [0.0, 0.05, 0.23, 0.71, q_max];
+        for (req, table) in requests.iter().zip(&tables) {
+            let reference =
+                BesselTransformTable::new(&grid, &values[req.function], req.l, q_max, spacing)
+                    .unwrap();
+            assert_eq!(table.l(), reference.l());
+            assert_eq!(table.q_spacing().to_bits(), reference.q_spacing().to_bits());
+            for &q in &qs {
+                assert_eq!(
+                    table.value(q).unwrap().to_bits(),
+                    reference.value(q).unwrap().to_bits()
+                );
+                assert_eq!(
+                    table.derivative(q).unwrap().to_bits(),
+                    reference.derivative(q).unwrap().to_bits()
+                );
+            }
+        }
+
+        // Case 2: non-contiguous orders l = 0 and l = 4 must skip unused k = 2, 3.
+        let sparse_requests = [
+            SharedTableRequest { function: 0, l: 0 },
+            SharedTableRequest { function: 1, l: 0 },
+            SharedTableRequest { function: 1, l: 4 },
+            SharedTableRequest { function: 2, l: 4 },
+        ];
+        let mut sparse_calls = [0usize; 6];
+        let sparse_tables = build_shared_tables_with_eval(
+            &grid,
+            &splines,
+            &sparse_requests,
+            q_max,
+            spacing,
+            |k, x| {
+                sparse_calls[k] += 1;
+                spherical_bessel_j(k, x)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sparse_calls,
+            [per_order, per_order, 0, 0, per_order, per_order]
+        );
+        for (req, table) in sparse_requests.iter().zip(&sparse_tables) {
+            let reference =
+                BesselTransformTable::new(&grid, &values[req.function], req.l, q_max, spacing)
+                    .unwrap();
+            for &q in &qs {
+                assert_eq!(
+                    table.value(q).unwrap().to_bits(),
+                    reference.value(q).unwrap().to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_build_skips_inactive_functions_and_empty_requests() {
+        let grid = RadialGrid::linear(21, 0.0, 2.0).unwrap();
+        let q_max = 1.0;
+        let spacing = 0.1;
+        let active_nodes = 20 * 4;
+        let nonzero_q_knots = 10usize;
+        let per_order = active_nodes * nonzero_q_knots;
+
+        let nonzero: Vec<f64> = grid.r().iter().map(|&r| (-r * r).exp()).collect();
+        let zeros = vec![0.0; grid.len()];
+        let splines = [
+            CubicSpline::new(&grid, &nonzero).unwrap(),
+            CubicSpline::new(&grid, &zeros).unwrap(),
+        ];
+
+        // Empty requests evaluate nothing.
+        let mut calls = 0usize;
+        let empty = build_shared_tables_with_eval(&grid, &splines, &[], q_max, spacing, |k, x| {
+            calls += 1;
+            spherical_bessel_j(k, x)
+        })
+        .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(calls, 0);
+
+        // An identically zero function at l = 4 must not trigger j_4 or j_5 evaluations.
+        let requests = [
+            SharedTableRequest { function: 0, l: 0 },
+            SharedTableRequest { function: 1, l: 4 },
+        ];
+        let mut calls_per_order = [0usize; 6];
+        let tables =
+            build_shared_tables_with_eval(&grid, &splines, &requests, q_max, spacing, |k, x| {
+                calls_per_order[k] += 1;
+                spherical_bessel_j(k, x)
+            })
+            .unwrap();
+        assert_eq!(calls_per_order, [per_order, per_order, 0, 0, 0, 0]);
+        assert_eq!(tables[1].value(0.5).unwrap(), 0.0);
+        assert_eq!(tables[1].derivative(0.5).unwrap(), 0.0);
+
+        // All-zero batch evaluates nothing.
+        let mut zero_calls = 0usize;
+        let all_zero = build_shared_tables_with_eval(
+            &grid,
+            &splines,
+            &[SharedTableRequest { function: 1, l: 2 }],
+            q_max,
+            spacing,
+            |k, x| {
+                zero_calls += 1;
+                spherical_bessel_j(k, x)
+            },
+        )
+        .unwrap();
+        assert_eq!(zero_calls, 0);
+        assert_eq!(all_zero[0].value(0.5).unwrap(), 0.0);
+
+        // Mixed active support: a sharply localized function at l = 4 underflows
+        // to exact zero spline coefficients in the outer tail (~600 segments
+        // beyond the peak) while a broader l = 0 function remains active across
+        // the full grid. Verify j_4 and j_5 are only evaluated over the
+        // localized function's active nodes and match bitwise.
+        let wide_grid = RadialGrid::linear(701, 0.0, 20.0).unwrap();
+        let broad: Vec<f64> = wide_grid
+            .r()
+            .iter()
+            .map(|&r| (-0.01 * r * r).exp())
+            .collect();
+        let narrow: Vec<f64> = wide_grid
+            .r()
+            .iter()
+            .map(|&r| (-50.0 * r * r).exp())
+            .collect();
+        let broad_spline = CubicSpline::new(&wide_grid, &broad).unwrap();
+        let narrow_spline = CubicSpline::new(&wide_grid, &narrow).unwrap();
+        let narrow_active_segs = (0..wide_grid.len() - 1)
+            .filter(|&seg| !narrow_spline.coeffs(seg).iter().all(|&v| v == 0.0))
+            .count();
+        assert!(
+            narrow_active_segs < wide_grid.len() - 1,
+            "narrow spline should have exact-zero outer tail segments"
+        );
+        let mixed_spacing = 0.25;
+        let mixed_splines = [broad_spline, narrow_spline];
+        let mixed_requests = [
+            SharedTableRequest { function: 0, l: 0 },
+            SharedTableRequest { function: 1, l: 4 },
+        ];
+        let mut mixed_calls = [0usize; 6];
+        let mixed_tables = build_shared_tables_with_eval(
+            &wide_grid,
+            &mixed_splines,
+            &mixed_requests,
+            q_max,
+            mixed_spacing,
+            |k, x| {
+                mixed_calls[k] += 1;
+                spherical_bessel_j(k, x)
+            },
+        )
+        .unwrap();
+        assert!(
+            mixed_calls[4] < mixed_calls[0],
+            "j_4 calls ({}) should be fewer than j_0 calls ({}) due to shorter support",
+            mixed_calls[4],
+            mixed_calls[0],
+        );
+        assert_eq!(mixed_calls[4], mixed_calls[5]);
+        assert_eq!(mixed_calls[2], 0);
+        assert_eq!(mixed_calls[3], 0);
+        let ref_broad =
+            BesselTransformTable::new(&wide_grid, &broad, 0, q_max, mixed_spacing).unwrap();
+        let ref_narrow =
+            BesselTransformTable::new(&wide_grid, &narrow, 4, q_max, mixed_spacing).unwrap();
+        for &q in &[0.0, 0.25, 0.73, q_max] {
+            assert_eq!(
+                mixed_tables[0].value(q).unwrap().to_bits(),
+                ref_broad.value(q).unwrap().to_bits()
+            );
+            assert_eq!(
+                mixed_tables[0].derivative(q).unwrap().to_bits(),
+                ref_broad.derivative(q).unwrap().to_bits()
+            );
+            assert_eq!(
+                mixed_tables[1].value(q).unwrap().to_bits(),
+                ref_narrow.value(q).unwrap().to_bits()
+            );
+            assert_eq!(
+                mixed_tables[1].derivative(q).unwrap().to_bits(),
+                ref_narrow.derivative(q).unwrap().to_bits()
+            );
+        }
+
+        // Typed mesh validation still applies on empty batches.
+        assert!(matches!(
+            build_shared_tables_with_eval(&grid, &splines, &[], 0.0, spacing, spherical_bessel_j),
+            Err(BesselError::InvalidQRange { .. })
+        ));
+        assert!(matches!(
+            build_shared_tables_with_eval(&grid, &splines, &[], q_max, 0.0, spherical_bessel_j),
+            Err(BesselError::InvalidSpacing { .. })
+        ));
+    }
 }

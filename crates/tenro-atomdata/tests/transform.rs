@@ -1,6 +1,8 @@
 use std::f64::consts::PI;
 
-use tenro_atomdata::bessel::{DEFAULT_Q_SPACING, spherical_bessel_j_derivative};
+use tenro_atomdata::bessel::{
+    BesselTransformTable, DEFAULT_Q_SPACING, spherical_bessel_j_derivative,
+};
 use tenro_atomdata::transform::{
     AugmentationTransform, ComplexValue, OverlapTransform, PairRadialFunction, PairTransformError,
 };
@@ -755,4 +757,168 @@ fn pair_table_validation_is_typed() {
         Err(PairTransformError::PartialWaveCountMismatch { .. })
     ));
     let _ = ComplexValue::new(0.0, 0.0);
+}
+
+#[test]
+fn shared_pair_transforms_are_bitwise_equal_to_individual_bessel_tables() {
+    let grid = RadialGrid::linear(61, 0.0, 5.0).unwrap();
+    let channel_l = [0usize, 0, 1, 1, 2, 2];
+    let q_max = 2.0;
+    let spacing = 0.05;
+    let qs = [0.0, 0.05, 0.137, 0.725, 1.5, 1.999, q_max];
+
+    // Augmentation transform: 2s2p2d species with distinct pair functions and one
+    // identically zero function.
+    let mut functions = Vec::new();
+    for i in 0..channel_l.len() {
+        for j in i..channel_l.len() {
+            let li = channel_l[i];
+            let lj = channel_l[j];
+            let a = 0.8 + 0.15 * (i + j) as f64;
+            for l in (li.abs_diff(lj)..=li + lj).step_by(2) {
+                let values = if i == 4 && j == 5 && l == 4 {
+                    vec![0.0; grid.len()]
+                } else {
+                    grid.r()
+                        .iter()
+                        .map(|&r| r.powi(l as i32) * (-a * r * r).exp())
+                        .collect()
+                };
+                functions.push(PairRadialFunction {
+                    channel_i: i,
+                    channel_j: j,
+                    l,
+                    values,
+                });
+            }
+        }
+    }
+    let augmentation =
+        AugmentationTransform::from_pair_functions(&grid, &channel_l, &functions, q_max, spacing)
+            .unwrap();
+    for function in &functions {
+        let reference =
+            BesselTransformTable::new(&grid, &function.values, function.l, q_max, spacing).unwrap();
+        assert_eq!(
+            augmentation.q_spacing().to_bits(),
+            reference.q_spacing().to_bits()
+        );
+        for &q in &qs {
+            let got_v = augmentation
+                .radial_value(function.channel_i, function.channel_j, function.l, q)
+                .unwrap();
+            let exp_v = reference.value(q).unwrap();
+            assert_eq!(
+                got_v.to_bits(),
+                exp_v.to_bits(),
+                "augmentation value mismatch at ({}, {}, l={}, q={q})",
+                function.channel_i,
+                function.channel_j,
+                function.l,
+            );
+            let got_d = augmentation
+                .radial_derivative(function.channel_i, function.channel_j, function.l, q)
+                .unwrap();
+            let exp_d = reference.derivative(q).unwrap();
+            assert_eq!(
+                got_d.to_bits(),
+                exp_d.to_bits(),
+                "augmentation derivative mismatch at ({}, {}, l={}, q={q})",
+                function.channel_i,
+                function.channel_j,
+                function.l,
+            );
+        }
+    }
+
+    // Overlap transform from partial waves: 2s2p2d species with one channel
+    // having identical all-electron and smooth waves (identically zero diagonal
+    // difference).
+    let all_electron: Vec<Vec<f64>> = channel_l
+        .iter()
+        .enumerate()
+        .map(|(idx, &l)| {
+            let a = 0.9 + 0.12 * idx as f64;
+            grid.r()
+                .iter()
+                .map(|&r| r.powi(l as i32) * (-a * r * r).exp())
+                .collect()
+        })
+        .collect();
+    let mut smooth: Vec<Vec<f64>> = channel_l
+        .iter()
+        .enumerate()
+        .map(|(idx, &l)| {
+            let a = 1.4 + 0.12 * idx as f64;
+            grid.r()
+                .iter()
+                .map(|&r| 0.6 * r.powi(l as i32) * (-a * r * r).exp())
+                .collect()
+        })
+        .collect();
+    smooth[5] = all_electron[5].clone();
+
+    let overlap = OverlapTransform::from_partial_waves(
+        &grid,
+        &channel_l,
+        &all_electron,
+        &smooth,
+        q_max,
+        spacing,
+    )
+    .unwrap();
+    for i in 0..channel_l.len() {
+        for j in i..channel_l.len() {
+            let difference: Vec<f64> = (0..grid.len())
+                .map(|idx| {
+                    all_electron[i][idx] * all_electron[j][idx] - smooth[i][idx] * smooth[j][idx]
+                })
+                .collect();
+            let li = channel_l[i];
+            let lj = channel_l[j];
+            for l in (li.abs_diff(lj)..=li + lj).step_by(2) {
+                let reference =
+                    BesselTransformTable::new(&grid, &difference, l, q_max, spacing).unwrap();
+                for &q in &qs {
+                    assert_eq!(
+                        overlap.radial_value(i, j, l, q).unwrap().to_bits(),
+                        reference.value(q).unwrap().to_bits(),
+                        "overlap value mismatch at ({i}, {j}, l={l}, q={q})",
+                    );
+                    assert_eq!(
+                        overlap.radial_derivative(i, j, l, q).unwrap().to_bits(),
+                        reference.derivative(q).unwrap().to_bits(),
+                        "overlap derivative mismatch at ({i}, {j}, l={l}, q={q})",
+                    );
+                }
+            }
+        }
+    }
+
+    // Non-dividing spacing (q_max = 3.0, spacing = 3.0 / 29.0) matches
+    // BesselTransformTable::new bitwise.
+    let odd_q_max = 3.0;
+    let odd_spacing = 3.0 / 29.0;
+    let single = [PairRadialFunction {
+        channel_i: 0,
+        channel_j: 0,
+        l: 0,
+        values: gaussian(&grid, 1.0),
+    }];
+    let aug_odd =
+        AugmentationTransform::from_pair_functions(&grid, &[0], &single, odd_q_max, odd_spacing)
+            .unwrap();
+    let ref_odd =
+        BesselTransformTable::new(&grid, &single[0].values, 0, odd_q_max, odd_spacing).unwrap();
+    assert_eq!(aug_odd.q_spacing().to_bits(), ref_odd.q_spacing().to_bits());
+    for &q in &[0.0, 0.37, 1.5, odd_q_max] {
+        assert_eq!(
+            aug_odd.radial_value(0, 0, 0, q).unwrap().to_bits(),
+            ref_odd.value(q).unwrap().to_bits()
+        );
+        assert_eq!(
+            aug_odd.radial_derivative(0, 0, 0, q).unwrap().to_bits(),
+            ref_odd.derivative(q).unwrap().to_bits()
+        );
+    }
 }
