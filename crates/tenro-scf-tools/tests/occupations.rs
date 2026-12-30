@@ -1436,3 +1436,140 @@ fn subnormal_tail_gap_matches_independent_root() {
     assert_close(fd.chemical_potential / w, fd_expected / w, tol_w);
     assert_close(fd.electron_count, 4.0, 1e-12);
 }
+
+#[test]
+fn marzari_vanderbilt_wide_gap_minimum_matches_independent_derivative_zero() {
+    // Regression test for #59: in Marzari-Vanderbilt smearing, the residual
+    // inside a wide insulator gap is strictly positive and its minimum (where
+    // dN/du = 0) is selected as mu. Past ~53 w, raw `derivative_u` loses
+    // subnormal precision or underflows to 0.0, causing `bisect_derivative`
+    // (or the all-zero fallback) to stop far from the true minimum.
+    let inv_sqrt_2 = std::f64::consts::FRAC_1_SQRT_2;
+    let sqrt_2 = std::f64::consts::SQRT_2;
+    let log_add = |a: f64, b: f64| -> f64 {
+        if a == f64::NEG_INFINITY {
+            b
+        } else if b == f64::NEG_INFINITY {
+            a
+        } else if a >= b {
+            a + (b - a).exp().ln_1p()
+        } else {
+            b + (a - b).exp().ln_1p()
+        }
+    };
+
+    // Independent log-domain zero of dN/du = sum_nk W_nk (1 - sqrt(2)*y) / sqrt(pi) * exp(-y^2)
+    // with y = -x - 1/sqrt(2), x = (eps - mu) / w.
+    let independent_mv_minimum =
+        |slots: &[KsBands<'_>], spin_deg: f64, w: f64, lo_mu: f64, hi_mu: f64| -> f64 {
+            let mut lo = lo_mu;
+            let mut hi = hi_mu;
+            for _ in 0..120 {
+                let mid = 0.5 * (lo + hi);
+                let mut lp = f64::NEG_INFINITY;
+                let mut ln = f64::NEG_INFINITY;
+                for slot in slots {
+                    let lw = (slot.weight * spin_deg).ln();
+                    for &eps in slot.eigenvalues {
+                        let x = (eps - mid) / w;
+                        let y = -x - inv_sqrt_2;
+                        let factor = 1.0 - sqrt_2 * y;
+                        if factor == 0.0 {
+                            continue;
+                        }
+                        let log_mag = lw - y * y + factor.abs().ln();
+                        if factor > 0.0 {
+                            lp = log_add(lp, log_mag);
+                        } else {
+                            ln = log_add(ln, log_mag);
+                        }
+                    }
+                }
+                // Inside the gap, dN/du < 0 near VBM and dN/du > 0 near CBM.
+                if ln > lp {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+
+    let tol_w = 1e-11;
+    let w = 0.005;
+
+    // 1. Symmetric 2-level gaps from moderate (no underflow) to very wide.
+    for gap_w in [30.0, 50.0, 53.5, 54.0, 55.0, 60.0, 80.0, 100.0, 200.0] {
+        let e = [0.0, gap_w * w];
+        let slots = [KsBands {
+            k: 0,
+            spin: 0,
+            weight: 1.0,
+            eigenvalues: &e,
+        }];
+        let mv = occupations(&OccupationsInput {
+            slots: &slots,
+            spin_degeneracy: 2.0,
+            electron_count: 2.0,
+            smearing: Smearing::MarzariVanderbilt,
+            width: w,
+        })
+        .unwrap();
+        let expected = independent_mv_minimum(&slots, 2.0, w, 5.0 * w, (gap_w - 5.0) * w);
+        let err_w = (mv.chemical_potential - expected).abs() / w;
+        assert!(
+            err_w <= tol_w,
+            "symmetric gap {gap_w}w: mu/w {:.15}, expected/w {:.15}, err {err_w:.3e} w",
+            mv.chemical_potential / w,
+            expected / w
+        );
+        assert_close(mv.electron_count, 2.0, 1e-12);
+    }
+
+    // 2. Asymmetric 2-k-point insulators across subnormal and full-underflow
+    // gaps, with both moderate and strongly unequal weights.
+    for gap_w in [50.0, 53.0, 53.5, 54.0, 54.5, 55.0, 60.0, 80.0, 100.0] {
+        for k0_weight in [0.5, 0.25, 0.01, 1e-4, 1e-6] {
+            let k0 = [-0.1, 0.0, (gap_w + 4.0) * w, (gap_w + 8.0) * w];
+            let k1 = [-0.1, -4.0 * w, gap_w * w, (gap_w + 6.0) * w];
+            let slots = [
+                KsBands {
+                    k: 0,
+                    spin: 0,
+                    weight: k0_weight,
+                    eigenvalues: &k0,
+                },
+                KsBands {
+                    k: 1,
+                    spin: 0,
+                    weight: 1.0 - k0_weight,
+                    eigenvalues: &k1,
+                },
+            ];
+            let mv = occupations(&OccupationsInput {
+                slots: &slots,
+                spin_degeneracy: 2.0,
+                electron_count: 4.0,
+                smearing: Smearing::MarzariVanderbilt,
+                width: w,
+            })
+            .unwrap();
+            let expected = independent_mv_minimum(&slots, 2.0, w, 10.0 * w, (gap_w - 10.0) * w);
+            let err_w = (mv.chemical_potential - expected).abs() / w;
+            assert!(
+                err_w <= tol_w,
+                "asymmetric gap {gap_w}w weight {k0_weight}: mu/w {:.15}, expected/w {:.15}, err {err_w:.3e} w",
+                mv.chemical_potential / w,
+                expected / w
+            );
+            assert_close(mv.electron_count, 4.0, 1e-12);
+            assert!(
+                !mv.warnings
+                    .iter()
+                    .any(|warning| matches!(warning, Warning::NearlyEquidistantRoot { .. })),
+                "gap {gap_w}w weight {k0_weight}: warnings {:?}",
+                mv.warnings
+            );
+        }
+    }
+}
