@@ -42,6 +42,7 @@ pub struct ProjectorChunk {
 }
 
 impl ProjectorChunk {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         atom_start: usize,
         atom_basis: Vec<usize>,
@@ -585,8 +586,8 @@ mod tests {
             clean[row] = value;
             poisoned[row] = value;
         }
-        for row in valid..g_max {
-            poisoned[row] = Complex64::new(f64::NAN, f64::NAN);
+        for value in poisoned.iter_mut().skip(valid).take(g_max - valid) {
+            *value = Complex64::new(f64::NAN, f64::NAN);
         }
         let clean_chunk = ProjectorChunk::from_parts(
             0,

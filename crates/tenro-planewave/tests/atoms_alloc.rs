@@ -90,7 +90,7 @@ fn atoms_hot_paths_do_not_allocate_after_warmup() {
     let species = synthetic::norm_conserving().unwrap();
     let cell = cell();
     let grid = ProcessGrid::serial();
-    let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
+    let slots = [KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
     let sphere0 = Arc::new(Sphere::new([0.0, 0.0, 0.0], 1.0, GSphere::Full, &cell).unwrap());
     let sphere1 = Arc::new(Sphere::new([0.1, -0.2, 0.3], 1.0, GSphere::Full, &cell).unwrap());
     let entries = vec![

@@ -81,7 +81,7 @@ fn projector_chunks_match_formula_and_s_p_harmonic_order_and_signs() {
     let q_max = 2.0;
     let table = ProjectorTable::new(
         &cell,
-        &[species.clone()],
+        std::slice::from_ref(&species),
         Arc::clone(&grid),
         Arc::clone(&g_map),
         &entries,
@@ -204,12 +204,12 @@ fn projector_chunks_match_formula_and_s_p_harmonic_order_and_signs() {
     );
     let axis_sphere =
         Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.7, GSphere::Full, &axis_cell).unwrap());
-    let axis_slots = vec![KsId { k: 0, spin: 0 }];
+    let axis_slots = [KsId { k: 0, spin: 0 }];
     let axis_entries = vec![(axis_slots[0], Arc::clone(&axis_sphere))];
     let axis_map = Arc::new(GMap::partition(&axis_entries, &grid).unwrap());
     let axis_table = ProjectorTable::new(
         &axis_cell,
-        &[species.clone()],
+        std::slice::from_ref(&species),
         Arc::clone(&grid),
         axis_map,
         &axis_entries,
@@ -225,15 +225,15 @@ fn projector_chunks_match_formula_and_s_p_harmonic_order_and_signs() {
         let g = axis_sphere.g_vecs()[axis_chunk.global_g(0).unwrap()[row]];
         // Column 0 is s; columns 1, 2, 3 are p_x, p_y, p_z.
         if g == [1, 0, 0] {
-            assert!(axis_slice[row + g_max * 1].im < -1e-6);
+            assert!(axis_slice[row + g_max].im < -1e-6);
             assert!(axis_slice[row + g_max * 2].norm() < 1e-9);
             assert!(axis_slice[row + g_max * 3].norm() < 1e-9);
         } else if g == [0, 1, 0] {
-            assert!(axis_slice[row + g_max * 1].norm() < 1e-9);
+            assert!(axis_slice[row + g_max].norm() < 1e-9);
             assert!(axis_slice[row + g_max * 2].im < -1e-6);
             assert!(axis_slice[row + g_max * 3].norm() < 1e-9);
         } else if g == [0, 0, 1] {
-            assert!(axis_slice[row + g_max * 1].norm() < 1e-9);
+            assert!(axis_slice[row + g_max].norm() < 1e-9);
             assert!(axis_slice[row + g_max * 2].norm() < 1e-9);
             assert!(axis_slice[row + g_max * 3].im < -1e-6);
         }
@@ -354,8 +354,8 @@ fn projector_values_match_stored_sirius_records() {
         let mut indexb_l = Vec::new();
         let mut indexb_m = Vec::new();
         let mut indexb_idxrf = Vec::new();
-        for t in 0..num_types {
-            let nbf = type_nbf[t] as usize;
+        for (t, &nbf) in type_nbf.iter().enumerate().take(num_types) {
+            let nbf = nbf as usize;
             indexb_l.push(
                 record
                     .expect_i64_shape(&format!("atom_type.{t}_indexb_l"), &[nbf])
@@ -611,7 +611,7 @@ fn vloc_direct_quadrature_translation_and_permutation() {
         .integrate(0)
         .unwrap();
     assert!((table.zero_bracket() - zero_spline).abs() < 1e-12);
-    for q in [1.0e-4, 0.01357, 0.34567, 1.23456, 2.71828, 3.0] {
+    for q in [1.0e-4, 0.01357, 0.34567, 1.23456, 2.71, 3.0] {
         let transform = radial_bessel_transform(&grid, &short_values, 0, q).unwrap();
         let expected = transform - z * (-q * q / 4.0).exp() / (q * q);
         let actual = table.radial_bracket(q).unwrap();
