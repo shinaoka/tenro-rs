@@ -81,6 +81,10 @@ class InputGenerationTest(unittest.TestCase):
             self.assertIn("&CONTROL", qe)
             self.assertIn("&SYSTEM", qe)
             self.assertIn(f"  input_dft = '{RUNNER.QE_XC[calculation['functional']]}'", qe)
+            self.assertEqual(sirius["parameters"]["smearing"], "gaussian")
+            self.assertEqual(sirius["parameters"]["smearing_width"], RUNNER.SIRIUS_SMEARING_HA)
+            self.assertIn("  smearing = 'gaussian'", qe)
+            self.assertIn(f"  degauss = {RUNNER.QE_SMEARING_RY:.6f}", qe)
             self.assertIn(f"  ecutwfc = {RUNNER.ECUTWFC_RY:.6f}", qe)
             self.assertIn(f"  ecutrho = {RUNNER.ECUTRHO_RY:.6f}", qe)
             self.assertIn(f"  pseudo_dir = '{self.cache.resolve()}'", qe)
@@ -123,6 +127,34 @@ class InputGenerationTest(unittest.TestCase):
         self.assertIn("  starting_magnetization(2) = -0.5", qe)
         self.assertIn("Fe1 55.845 Fe.pbe-spn-kjpaw_psl.1.0.0.UPF", qe)
         self.assertIn("Fe2 55.845 Fe.pbe-spn-kjpaw_psl.1.0.0.UPF", qe)
+
+    def test_smearing_parameter_is_written_into_both_inputs(self) -> None:
+        by_id = {calculation["id"]: calculation for calculation in self.calculations}
+        smearing = RUNNER.resolve_smearing("fermi-dirac", 0.01)
+        sirius, qe = RUNNER.generate_inputs(
+            by_id["t4.3-srvo3"], self.datasets, self.cache, smearing
+        )
+        self.assertEqual(sirius["parameters"]["smearing"], "fermi_dirac")
+        self.assertEqual(sirius["parameters"]["smearing_width"], 0.01)
+        self.assertIn("  occupations = 'smearing'", qe)
+        self.assertIn("  smearing = 'fermi-dirac'", qe)
+        self.assertIn("  degauss = 0.020000", qe)
+
+        cold = RUNNER.resolve_smearing("cold", 0.0025)
+        sirius, qe = RUNNER.generate_inputs(
+            by_id["t4.3-srvo3"], self.datasets, self.cache, cold
+        )
+        self.assertEqual(sirius["parameters"]["smearing"], "cold")
+        self.assertEqual(sirius["parameters"]["smearing_width"], 0.0025)
+        self.assertIn("  smearing = 'marzari-vanderbilt'", qe)
+        self.assertIn("  degauss = 0.005000", qe)
+
+    def test_invalid_smearing_is_rejected(self) -> None:
+        with self.assertRaisesRegex(RUNNER.SweepError, "unsupported smearing model"):
+            RUNNER.resolve_smearing("unknown", 0.005)
+        for width in (0.0, -0.1, float("nan"), float("inf")):
+            with self.assertRaisesRegex(RUNNER.SweepError, "smearing width"):
+                RUNNER.resolve_smearing("gaussian", width)
 
     def test_missing_dataset_file_is_an_error(self) -> None:
         by_id = {calculation["id"]: calculation for calculation in self.calculations}
@@ -216,7 +248,7 @@ print("QE ok")
         path.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
         path.chmod(0o755)
 
-    def _run(self, only: str, timeout: float = 1.0) -> int:
+    def _run(self, only: str, timeout: float = 1.0, extra: list[str] | None = None) -> int:
         with contextlib.redirect_stdout(io.StringIO()):
             return RUNNER.main(
                 [
@@ -232,6 +264,7 @@ print("QE ok")
                     str(timeout),
                     "--only",
                     only,
+                    *(extra or []),
                 ]
             )
 
@@ -270,6 +303,35 @@ print("QE ok")
         self.assertEqual(summary["counts"]["sirius"], {"started": 2, "failed": 2})
         self.assertEqual(summary["counts"]["qe"], {"started": 3, "failed": 1})
         self.assertEqual(summary["mpi_ranks"], 1)
+
+    def test_sweep_records_smearing_in_summary_and_inputs(self) -> None:
+        result = self._run(
+            "2a.8-si-nc-lda",
+            extra=["--smearing", "fermi-dirac", "--smearing-width", "0.01"],
+        )
+        self.assertEqual(result, 0)
+        summary = json.loads((self.workdir / "sweep-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            summary["smearing"],
+            {
+                "model": "fermi-dirac",
+                "width_ha": 0.01,
+                "sirius": "fermi_dirac",
+                "qe": "fermi-dirac",
+            },
+        )
+        sirius_input = json.loads(
+            (self.workdir / "2a.8-si-nc-lda" / "sirius" / "sirius.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(sirius_input["parameters"]["smearing"], "fermi_dirac")
+        self.assertEqual(sirius_input["parameters"]["smearing_width"], 0.01)
+        qe_input = (self.workdir / "2a.8-si-nc-lda" / "qe" / "qe.in").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  smearing = 'fermi-dirac'", qe_input)
+        self.assertIn("  degauss = 0.020000", qe_input)
 
     def test_missing_dataset_is_recorded_not_hidden(self) -> None:
         (self.cache / "Si.pw-mt_fhi.UPF").unlink()

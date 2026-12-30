@@ -17,7 +17,13 @@ recorded in the table and summarized in sweep-summary.json.
 Usage:
   python3 scripts/run-reference-sweep.py --workdir DIR \
       --sirius PREFIX/bin/sirius.scf --qe QE/bin/pw.x \
-      [--cache DIR] [--timeout SECONDS] [--ranks N] [--only ID[,ID...]]
+      [--cache DIR] [--timeout SECONDS] [--ranks N] [--only ID[,ID...]] \
+      [--smearing MODEL] [--smearing-width HA]
+
+The smearing model (gaussian, fermi-dirac, methfessel-paxton or
+marzari-vanderbilt) and width in Hartree apply to both programs and are
+written into the generated inputs and sweep-summary.json.  The defaults are
+gaussian and 0.005 Ha (0.01 Ry for QE).
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ import argparse
 import datetime as dt
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -43,7 +50,9 @@ PW_CUTOFF_BOHR = 10.0
 ECUTWFC_RY = GK_CUTOFF_BOHR**2
 ECUTRHO_RY = PW_CUTOFF_BOHR**2
 SIRIUS_SMEARING_HA = 0.005
-QE_SMEARING_RY = 0.01
+QE_SMEARING_RY = 2.0 * SIRIUS_SMEARING_HA
+DEFAULT_SMEARING_MODEL = "gaussian"
+HA_TO_RY = 2.0
 KG_RID = [1, 1, 1]
 MAX_MPI_RANKS = 6
 
@@ -70,6 +79,17 @@ QE_XC = {
     "PBE": "PBE",
     "LDA-PW": "PW",
     "LDA-PZ": "PZ",
+}
+
+# canonical model -> (SIRIUS name, QE name)
+SMEARING_MODELS = {
+    "gaussian": ("gaussian", "gaussian"),
+    "fermi-dirac": ("fermi_dirac", "fermi-dirac"),
+    "methfessel-paxton": ("methfessel_paxton", "methfessel-paxton"),
+    "marzari-vanderbilt": ("cold", "marzari-vanderbilt"),
+}
+SMEARING_ALIASES = {
+    "cold": "marzari-vanderbilt",
 }
 
 SPIN_MARKERS = ("magnetic", "antiferromagnetic", "unequal-spins", "two-spins")
@@ -116,8 +136,32 @@ def outside_repo(path: Path, label: str) -> Path:
     return resolved
 
 
-def build_model(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -> dict:
+def resolve_smearing(model: str, width_ha: float) -> dict:
+    name = model.strip().lower().replace("_", "-")
+    name = SMEARING_ALIASES.get(name, name)
+    if name not in SMEARING_MODELS:
+        allowed = ", ".join(SMEARING_MODELS)
+        raise SweepError(f"unsupported smearing model {model!r}; expected one of: {allowed}")
+    if not math.isfinite(width_ha) or width_ha <= 0.0:
+        raise SweepError(f"smearing width must be positive and finite, got {width_ha}")
+    sirius_name, qe_name = SMEARING_MODELS[name]
+    return {
+        "model": name,
+        "width_ha": float(width_ha),
+        "sirius": sirius_name,
+        "qe": qe_name,
+    }
+
+
+def build_model(
+    calculation: dict,
+    datasets: dict[str, dict],
+    cache_dir: Path,
+    smearing: dict | None = None,
+) -> dict:
     calc_id = calculation["id"]
+    if smearing is None:
+        smearing = resolve_smearing(DEFAULT_SMEARING_MODEL, SIRIUS_SMEARING_HA)
     functional = calculation["functional"]
     if functional not in SIRIUS_XC or functional not in QE_XC:
         raise SweepError(f"{calc_id}: unsupported functional {functional!r}")
@@ -219,6 +263,7 @@ def build_model(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -
         "antiferromagnetic": antiferromagnetic,
         "sirius_xc": SIRIUS_XC[functional],
         "qe_xc": QE_XC[functional],
+        "smearing": dict(smearing),
     }
 
 
@@ -238,7 +283,8 @@ def generate_sirius_input(model: dict) -> dict:
         "parameters": {
             "electronic_structure_method": "pseudopotential",
             "xc_functionals": list(model["sirius_xc"]),
-            "smearing_width": SIRIUS_SMEARING_HA,
+            "smearing": model["smearing"]["sirius"],
+            "smearing_width": model["smearing"]["width_ha"],
             "use_symmetry": True,
             "gk_cutoff": GK_CUTOFF_BOHR,
             "pw_cutoff": PW_CUTOFF_BOHR,
@@ -285,8 +331,8 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
         f"  ecutrho = {ECUTRHO_RY:.6f}",
         f"  input_dft = '{model['qe_xc']}'",
         "  occupations = 'smearing'",
-        "  smearing = 'gaussian'",
-        f"  degauss = {QE_SMEARING_RY:.6f}",
+        f"  smearing = '{model['smearing']['qe']}'",
+        f"  degauss = {model['smearing']['width_ha'] * HA_TO_RY:.6f}",
     ]
     if model["spin"]:
         lines.append("  nspin = 2")
@@ -322,13 +368,24 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def generate_inputs(calculation: dict, datasets: dict[str, dict], cache_dir: Path) -> tuple[dict, str]:
-    model = build_model(calculation, datasets, cache_dir)
+def generate_inputs(
+    calculation: dict,
+    datasets: dict[str, dict],
+    cache_dir: Path,
+    smearing: dict | None = None,
+) -> tuple[dict, str]:
+    model = build_model(calculation, datasets, cache_dir, smearing)
     return generate_sirius_input(model), generate_qe_input(model, cache_dir)
 
 
-def write_inputs(workdir: Path, calculation: dict, datasets: dict[str, dict], cache_dir: Path) -> dict[str, Path]:
-    sirius_input, qe_input = generate_inputs(calculation, datasets, cache_dir)
+def write_inputs(
+    workdir: Path,
+    calculation: dict,
+    datasets: dict[str, dict],
+    cache_dir: Path,
+    smearing: dict | None = None,
+) -> dict[str, Path]:
+    sirius_input, qe_input = generate_inputs(calculation, datasets, cache_dir, smearing)
     calc_dir = workdir / calculation["id"]
     if calc_dir.exists():
         shutil.rmtree(calc_dir)
@@ -483,6 +540,7 @@ def run_sweep(args: argparse.Namespace) -> int:
         raise SweepError(f"--ranks must be between 1 and {MAX_MPI_RANKS}")
     if args.timeout <= 0:
         raise SweepError("--timeout must be positive")
+    smearing = resolve_smearing(args.smearing, args.smearing_width)
     sirius_exe = Path(args.sirius).resolve()
     qe_exe = Path(args.qe).resolve()
     if not sirius_exe.is_file():
@@ -502,7 +560,7 @@ def run_sweep(args: argparse.Namespace) -> int:
     for calculation in calculations:
         calc_id = calculation["id"]
         try:
-            paths = write_inputs(workdir, calculation, datasets, cache_dir)
+            paths = write_inputs(workdir, calculation, datasets, cache_dir, smearing)
         except Exception as error:
             for program in ("sirius", "qe"):
                 rows.append(
@@ -552,6 +610,7 @@ def run_sweep(args: argparse.Namespace) -> int:
         "timeout_seconds": args.timeout,
         "mpi_ranks": args.ranks,
         "threads_per_rank": 1,
+        "smearing": smearing,
         "counts": counts,
         "table": str(table_path),
     }
@@ -597,6 +656,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=15.0, help="seconds per program run")
     parser.add_argument("--ranks", type=int, default=1, help=f"MPI ranks per run (1..{MAX_MPI_RANKS})")
     parser.add_argument("--mpirun", default="mpirun", help="mpirun executable when --ranks > 1")
+    parser.add_argument(
+        "--smearing",
+        default=DEFAULT_SMEARING_MODEL,
+        help=f"occupation smearing model for both programs (default: %(default)s; "
+        f"choices: {', '.join(SMEARING_MODELS)})",
+    )
+    parser.add_argument(
+        "--smearing-width",
+        type=float,
+        default=SIRIUS_SMEARING_HA,
+        metavar="HA",
+        help="smearing width in Hartree for both programs (default: %(default)s)",
+    )
     parser.add_argument(
         "--only",
         action="append",

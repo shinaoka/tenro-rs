@@ -35,8 +35,9 @@ Each stored number records program, version or commit, input, dataset name and h
 The scripts of step 0.5 are `scripts/build-sirius.py` (SIRIUS at commit `035af6f`, built out of tree with a build manifest),
 `scripts/install-qe.py` (the released conda-forge `qe` binary package; QE source is never downloaded or read) and
 `scripts/run-reference-sweep.py` (generates the inputs of every calculation in `datasets/calculations.toml` for both programs and
-starts each combination once with a time limit, writing the table of started/failed rows). The work directory, dataset cache,
-build trees and install prefixes are outside the repository.
+starts each combination once with a time limit, writing the table of started/failed rows). Its smearing model and width
+(`--smearing`, `--smearing-width` in Ha; default Gaussian, 0.005 Ha) apply to both programs and are written into the generated
+inputs and `sweep-summary.json`. The work directory, dataset cache, build trees and install prefixes are outside the repository.
 
 The scripts of step 0.6 are `scripts/reference/sirius_reference.cpp` (the SIRIUS component driver),
 `scripts/build-sirius-driver.py` (builds it out of tree against the SIRIUS install), `scripts/run-sirius-reference.py`
