@@ -3,9 +3,13 @@
 //! Runs one of the three gate cases (small cell, slab, large Γ cell) through
 //! the timed H/S plan with variant (a) or (c) of `bench/fft`, on one or more
 //! simulated ranks, and prints the median time by part: FFT, projection,
-//! back-projection and rest.
+//! back-projection and rest, plus the maximum process-wide allocation count
+//! per timed iteration across all simulated ranks and worker threads.
+#![allow(unsafe_code)] // A counting global allocator reports steady-state allocations.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tenro_bench_fft::{SerialComm, SkipMode, WaveBlockG};
 use tenro_bench_hpsi::{
@@ -13,11 +17,49 @@ use tenro_bench_hpsi::{
     SphereMode, TimedConfig, TimedHpsiPlan,
 };
 
+static COUNT_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
+static ALLOCATION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct CountingAllocator;
+
+// SAFETY: forwards every method to the system allocator unchanged; the
+// process-wide counter only observes calls while armed.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            record_allocation();
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() {
+            record_allocation();
+        }
+        new_ptr
+    }
+}
+
+fn record_allocation() {
+    if COUNT_ALLOCATIONS.load(Ordering::Relaxed) {
+        ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
 #[derive(Clone, Copy, Debug)]
 struct GateCase {
     name: &'static str,
     box_dims: [usize; 3],
-    radius: f64,
+    radii: [f64; 3],
     n_band: usize,
     n_atoms: usize,
     n_chan: usize,
@@ -30,7 +72,7 @@ const CASES: [GateCase; 3] = [
     GateCase {
         name: "small",
         box_dims: [24, 24, 24],
-        radius: 5.99,
+        radii: [5.99; 3],
         n_band: 8,
         n_atoms: 2,
         n_chan: 4,
@@ -41,7 +83,7 @@ const CASES: [GateCase; 3] = [
     GateCase {
         name: "slab",
         box_dims: [24, 24, 48],
-        radius: 5.99,
+        radii: [5.99, 5.99, 11.99],
         n_band: 12,
         n_atoms: 8,
         n_chan: 4,
@@ -52,7 +94,7 @@ const CASES: [GateCase; 3] = [
     GateCase {
         name: "gamma",
         box_dims: [64, 64, 64],
-        radius: 15.99,
+        radii: [15.99; 3],
         n_band: 32,
         n_atoms: 64,
         n_chan: 4,
@@ -128,6 +170,20 @@ fn parse_k(raw: &str) -> Result<[f64; 3], String> {
     }
 }
 
+fn parse_radii(raw: &str) -> Result<[f64; 3], String> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    match parts.as_slice() {
+        [x, y, z] => {
+            let parse = |s: &str| {
+                s.parse::<f64>()
+                    .map_err(|_| format!("invalid --radii component {s:?}"))
+            };
+            Ok([parse(x)?, parse(y)?, parse(z)?])
+        }
+        _ => Err(format!("invalid --radii {raw:?} (expected rx,ry,rz)")),
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut cfg = Args::default();
     let mut args = std::env::args().skip(1);
@@ -157,9 +213,16 @@ fn parse_args() -> Result<Args, String> {
                 let raw = args
                     .next()
                     .ok_or_else(|| "missing value for --radius".to_string())?;
-                cfg.case.radius = raw
+                let radius = raw
                     .parse()
                     .map_err(|_| format!("invalid --radius {raw:?}"))?;
+                cfg.case.radii = [radius; 3];
+            }
+            "--radii" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "missing value for --radii".to_string())?;
+                cfg.case.radii = parse_radii(&raw)?;
             }
             "--bands" => {
                 let raw = args
@@ -288,7 +351,8 @@ fn print_usage() {
            --list-cases              Print the three provisional gate-case sizes\n\
            --case NAME               small|slab|gamma (default: small)\n\
            --box N|N0,N1,N2          FFT box dimensions (override)\n\
-           --radius R                Integer sphere radius (override)\n\
+           --radius R                Integer sphere radius (isotropic override)\n\
+           --radii RX,RY,RZ          Ellipsoidal integer G radii (override)\n\
            --bands B                 Bands per block (override)\n\
            --atoms A                 Atoms (override)\n\
            --channels C              Projector channels per atom (override)\n\
@@ -320,10 +384,10 @@ fn median(samples: &[f64]) -> f64 {
 fn print_cases() {
     for case in CASES {
         println!(
-            "{:<6} box={:?} radius={:.2} bands={} atoms={} channels={} chunk_atoms={} mode={} k={:?}",
+            "{:<6} box={:?} radii={:?} bands={} atoms={} channels={} chunk_atoms={} mode={} k={:?}",
             case.name,
             case.box_dims,
-            case.radius,
+            case.radii,
             case.n_band,
             case.n_atoms,
             case.n_chan,
@@ -343,7 +407,7 @@ fn run_rank<C: HpsiComm>(
     geometry: &Geometry,
     potential: &Potential<f64>,
     projectors: &Projectors<f64>,
-) -> Result<HpsiTiming, String> {
+) -> Result<(HpsiTiming, usize), String> {
     let timed_cfg = TimedConfig {
         variant: cfg.variant,
         n_threads: cfg.n_threads,
@@ -390,11 +454,24 @@ fn run_rank<C: HpsiComm>(
     ];
     let mut part_samples: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(cfg.iters));
     let mut total_samples = Vec::with_capacity(cfg.iters);
+    let mut max_allocations = 0usize;
     for _ in 0..cfg.iters {
         comm.barrier().map_err(|err| err.to_string())?;
-        let timing = plan
-            .apply_hs(comm, &psi, &mut h, Some(&mut s))
-            .map_err(|err| err.to_string())?;
+        // Rank zero owns the counter. Barriers keep setup and timing reductions
+        // outside the window and bracket apply_hs on every rank.
+        if comm.rank() == 0 {
+            ALLOCATION_COUNT.store(0, Ordering::Relaxed);
+            COUNT_ALLOCATIONS.store(true, Ordering::Relaxed);
+        }
+        comm.barrier().map_err(|err| err.to_string())?;
+        let applied = plan.apply_hs(comm, &psi, &mut h, Some(&mut s));
+        comm.barrier().map_err(|err| err.to_string())?;
+        if comm.rank() == 0 {
+            COUNT_ALLOCATIONS.store(false, Ordering::Relaxed);
+            max_allocations = max_allocations.max(ALLOCATION_COUNT.load(Ordering::Relaxed));
+        }
+        comm.barrier().map_err(|err| err.to_string())?;
+        let timing = applied.map_err(|err| err.to_string())?;
         let total = comm
             .all_reduce_max_f64(timing.total.as_secs_f64())
             .map_err(|err| err.to_string())?;
@@ -415,13 +492,13 @@ fn run_rank<C: HpsiComm>(
         rest: std::time::Duration::from_secs_f64(median(&part_samples[5])),
         total: std::time::Duration::from_secs_f64(median(&total_samples)),
     };
-    Ok(median_timing)
+    Ok((median_timing, max_allocations))
 }
 
 fn run_case(cfg: &Args) -> Result<(), String> {
-    let geometry = Geometry::new(
+    let geometry = Geometry::with_g_radii(
         cfg.case.box_dims,
-        cfg.case.radius,
+        cfg.case.radii,
         cfg.case.mode,
         1,
         cfg.case.n_band,
@@ -439,7 +516,7 @@ fn run_case(cfg: &Args) -> Result<(), String> {
     .map_err(|err| err.to_string())?;
 
     println!(
-        "case={} variant={} mode={} box={:?} radius={:.2} n_g_full={} n_g_stored={} bands={} atoms={} channels={} chunk_atoms={} ranks={} threads={} batch={} warmup={} iters={} seed={}",
+        "case={} variant={} mode={} box={:?} radii={:?} n_g_full={} n_g_stored={} bands={} atoms={} channels={} chunk_atoms={} ranks={} threads={} batch={} warmup={} iters={} seed={}",
         cfg.case.name,
         cfg.variant.as_str(),
         match cfg.case.mode {
@@ -447,7 +524,7 @@ fn run_case(cfg: &Args) -> Result<(), String> {
             SphereMode::RealGamma => "gamma",
         },
         cfg.case.box_dims,
-        cfg.case.radius,
+        cfg.case.radii,
         geometry.full_n_g(),
         geometry.stored_n_g(),
         cfg.case.n_band,
@@ -466,7 +543,7 @@ fn run_case(cfg: &Args) -> Result<(), String> {
         run_rank(&SerialComm, cfg, &geometry, &potential, &projectors)
     } else {
         let comms = SimulatedHpsiComm::group(cfg.n_ranks).map_err(|err| err.to_string())?;
-        let results: Vec<Result<HpsiTiming, String>> = std::thread::scope(|scope| {
+        let results: Vec<Result<(HpsiTiming, usize), String>> = std::thread::scope(|scope| {
             let handles: Vec<_> = comms
                 .iter()
                 .map(|comm| {
@@ -490,9 +567,9 @@ fn run_case(cfg: &Args) -> Result<(), String> {
             .next()
             .unwrap_or_else(|| Err("no ranks".into()))
     };
-    let timing = result?;
+    let (timing, allocations) = result?;
     println!(
-        "ms: total={:.3} fft={:.3} (transpose={:.3} local_fft={:.3}) projection={:.3} back_projection={:.3} rest={:.3}",
+        "ms: total={:.3} fft={:.3} (transpose={:.3} local_fft={:.3}) projection={:.3} back_projection={:.3} rest={:.3} allocations={}",
         timing.total.as_secs_f64() * 1e3,
         timing.fft.as_secs_f64() * 1e3,
         timing.fft_transpose.as_secs_f64() * 1e3,
@@ -500,6 +577,7 @@ fn run_case(cfg: &Args) -> Result<(), String> {
         timing.projection.as_secs_f64() * 1e3,
         timing.back_projection.as_secs_f64() * 1e3,
         timing.rest.as_secs_f64() * 1e3,
+        allocations,
     );
     Ok(())
 }
