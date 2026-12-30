@@ -178,6 +178,11 @@ fn validate_potential<T: WaveScalar>(
     }
     let box_len = coarse.len();
     let data = potential.as_slice().map_err(PlanewaveError::Tensor)?;
+    for &value in data {
+        if !value.is_finite() {
+            return Err(PlanewaveError::NonFinite { what: "potential" });
+        }
+    }
     let mut averages = Vec::with_capacity(ncomp);
     for comp in 0..ncomp {
         let mut sum = 0.0f64;
@@ -365,6 +370,12 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                             expected,
                             actual: block.len(),
                         });
+                    }
+                    if block
+                        .iter()
+                        .any(|value| !value.re.is_finite() || !value.im.is_finite())
+                    {
+                        return Err(PlanewaveError::NonFinite { what: "D" });
                     }
                     atom_total += 1;
                 }
@@ -876,6 +887,9 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
     }
 
     fn compute_slot_diagonal(&self, id: KsId) -> Result<Vec<T>, PlanewaveError> {
+        // Hand-written contraction: each G row of B D B^H is a single-row
+        // bilinear form over the atom projectors; the cached per-slot diagonal
+        // path evaluates it directly to avoid a tenferro GEMM dispatch per row.
         let table_slot = *self
             .table_slots
             .get(&id)

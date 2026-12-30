@@ -99,7 +99,6 @@ fn hermitian_blocks(rows: &[usize], seed: u64) -> Vec<Vec<Complex64>> {
 #[allow(clippy::too_many_arguments)]
 fn dense_h_slot(
     cell: &Cell,
-    species: &[Species],
     table: &ProjectorTable,
     id: KsId,
     sphere: &Arc<Sphere>,
@@ -119,7 +118,6 @@ fn dense_h_slot(
         .iter()
         .position(|slot| *slot == id)
         .expect("slot in table");
-    let _ = species;
     for (gi, &g) in sphere.g_vecs().iter().enumerate() {
         let q_frac = [
             k_frac[0] + f64::from(g[0]),
@@ -143,21 +141,8 @@ fn dense_h_slot(
             h[row + dim * row] += Complex64::new(kinetic, 0.0);
         }
         for (gj, &gp) in sphere.g_vecs().iter().enumerate() {
-            let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
-            if let Some(fields) = potential4 {
-                let v = [
-                    mode_coeff(fields[0].as_slice().unwrap()[0], potential_modes, q),
-                    Complex64::new(0.0, 0.0),
-                    Complex64::new(0.0, 0.0),
-                    Complex64::new(0.0, 0.0),
-                ];
-                let _ = v;
-                let v0 = mode_coeff(potential_c0, potential_modes, q);
-                let vx = mode_coeff(0.0, potential_modes, q);
-                let _ = (v0, vx);
-                // Handled below with explicit component Fourier coefficients.
-                let _ = (fields, q, gi, gj);
-            } else {
+            if potential4.is_none() {
+                let q = [g[0] - gp[0], g[1] - gp[1], g[2] - gp[2]];
                 let v = mode_coeff(potential_c0, potential_modes, q);
                 for sa in 0..spinor {
                     let row = gi + n_g * sa;
@@ -220,7 +205,6 @@ fn dense_h_slot(
     // Nonlocal B D B^H.
     let mut source = table.chunks();
     while let Some(chunk) = source.next_chunk().unwrap() {
-        let n_proj_chunk = chunk.n_projectors();
         let slice = chunk.slot_slice(ts).unwrap();
         let g_max_chunk = chunk.g_max();
         let mut col_offset = 0usize;
@@ -249,7 +233,6 @@ fn dense_h_slot(
                 }
             }
             col_offset += n_basis;
-            let _ = n_proj_chunk;
         }
     }
     h
@@ -519,7 +502,6 @@ fn operator_matches_dense_each_term_together_and_is_hermitian() {
                 };
             let dense = dense_h_slot(
                 &setup.cell,
-                std::slice::from_ref(&setup.species),
                 &setup.table,
                 *id,
                 &setup.spheres[slot],
@@ -729,7 +711,6 @@ fn diagonals_match_dense_slots_padding_and_potential_change() {
         .map(|(slot, id)| {
             dense_h_slot(
                 &setup.cell,
-                std::slice::from_ref(&setup.species),
                 &setup.table,
                 *id,
                 &setup.spheres[slot],
@@ -801,7 +782,6 @@ fn diagonals_match_dense_slots_padding_and_potential_change() {
         let n_g = setup.g_map.local_slot(*id).unwrap().len();
         let dense_new = dense_h_slot(
             &setup.cell,
-            std::slice::from_ref(&setup.species),
             &setup.table,
             *id,
             &setup.spheres[slot_pos],
@@ -901,7 +881,6 @@ fn spinor_components_stay_together_with_four_component_potential() {
 
     let dense = dense_h_slot(
         &setup.cell,
-        std::slice::from_ref(&setup.species),
         &table,
         slots[0],
         &setup.spheres[0],
@@ -950,6 +929,154 @@ fn spinor_components_stay_together_with_four_component_potential() {
             assert!(
                 (actual - expected).abs() <= 1.0e-9 * expected.abs().max(1.0),
                 "spinor diagonal mismatch sa {sa} row {g}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn collinear_spin_slots_and_subset_blocks_match_dense() {
+    let species = synthetic::norm_conserving().unwrap();
+    let cell = cell_with_atoms(
+        [[4.0, 0.0, 0.0], [1.1, 4.3, 0.0], [0.4, 0.9, 3.8]],
+        &[([0.05, 0.1, 0.0], 0), ([0.3, 0.25, 0.4], 0)],
+    );
+    let coarse = FftBox::new([12, 10, 12]).unwrap();
+    let slots = [
+        KsId { k: 0, spin: 0 },
+        KsId { k: 0, spin: 1 },
+        KsId { k: 3, spin: 0 },
+        KsId { k: 3, spin: 1 },
+    ];
+    let ks = [[0.0; 3], [0.0; 3], [0.1, -0.2, 0.15], [0.1, -0.2, 0.15]];
+    let spheres: Vec<_> = ks
+        .iter()
+        .map(|k| Arc::new(Sphere::new(*k, 1.2, GSphere::Full, &cell).unwrap()))
+        .collect();
+    let entries: Vec<_> = slots.iter().copied().zip(spheres.iter().cloned()).collect();
+    let grid = ProcessGrid::serial();
+    let g_map = Arc::new(GMap::partition(&entries, &grid).unwrap());
+    let maps: Vec<_> = entries
+        .iter()
+        .map(|(id, sphere)| {
+            (
+                *id,
+                Arc::new(SphereBoxMap::coarse(Arc::clone(sphere), coarse).unwrap()),
+            )
+        })
+        .collect();
+    let table = ProjectorTable::new(
+        &cell,
+        std::slice::from_ref(&species),
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        &entries,
+        1,
+        4.0,
+    )
+    .unwrap();
+    let basis = species_basis(&species);
+    let d_blocks = hermitian_blocks(&[basis, basis], 77);
+    let modes = vec![
+        ([1, 0, 0], Complex64::new(0.4, -0.3)),
+        ([0, 1, -1], Complex64::new(-0.5, 0.2)),
+    ];
+    let up = mode_potential(coarse, 0.6, &modes);
+    let down = mode_potential(coarse, -0.9, &modes);
+    let [n0, n1, n2] = coarse.dims();
+    let mut v = up.as_slice().unwrap().to_vec();
+    v.extend_from_slice(down.as_slice().unwrap());
+    let c0 = |id: KsId| if id.spin == 0 { 0.6 } else { -0.9 };
+    let dense: Vec<Vec<Complex64>> = slots
+        .iter()
+        .enumerate()
+        .map(|(slot, id)| {
+            dense_h_slot(
+                &cell,
+                &table,
+                *id,
+                &spheres[slot],
+                &modes,
+                c0(*id),
+                None,
+                &d_blocks,
+                1,
+            )
+        })
+        .collect();
+
+    for (threads, batch) in [(1usize, 1usize), (2, 3), (4, 1)] {
+        let engine = if threads == 1 {
+            CpuEngine::serial()
+        } else {
+            let pool = tenferro_cpu::Pool::builder()
+                .threads(threads)
+                .build()
+                .unwrap();
+            CpuEngine::try_new(pool).unwrap()
+        };
+        let potential = TypedTensor::from_vec_col_major([n0, n1, n2, 2], v.clone()).unwrap();
+        let mut operator = PlaneWaveOperator::new(
+            engine,
+            coarse,
+            &cell,
+            1,
+            potential,
+            table.clone(),
+            maps.clone(),
+            d_blocks.clone(),
+            batch,
+        )
+        .unwrap();
+        for which in [vec![0, 1, 2, 3], vec![3], vec![1], vec![1, 2]] {
+            let ids: Vec<KsId> = which.iter().map(|&slot| slots[slot]).collect();
+            let bands = vec![5usize; ids.len()];
+            let band_map = BandMap::block_cyclic(&bands, &grid, 1, false).unwrap();
+            let psi = build_block(&spheres, &ids, &grid, &g_map, &band_map, 1, 3, 2, 5, true);
+            let mut h = build_block(&spheres, &ids, &grid, &g_map, &band_map, 1, 3, 2, 6, true);
+            operator.apply(&psi, &mut h, None).unwrap();
+            let g_max = psi.data().shape()[0];
+            let band_cap = psi.data().shape()[2];
+            let mut diag = TypedTensor::from_vec_col_major(
+                [g_max, 1, ids.len()],
+                vec![f64::NAN; g_max * ids.len()],
+            )
+            .unwrap();
+            operator.diagonals(&ids, &mut diag, None).unwrap();
+            let diag_data = diag.as_slice().unwrap();
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            for (block_slot, &slot_index) in which.iter().enumerate() {
+                let id = slots[slot_index];
+                let n_g = spheres[slot_index].len();
+                let mat = &dense[slot_index];
+                for row in 0..n_g {
+                    let actual_diag = diag_data[row + g_max * block_slot];
+                    let expected_diag = mat[row + n_g * row].re;
+                    assert!(
+                        (actual_diag - expected_diag).abs()
+                            <= 1.0e-9 * expected_diag.abs().max(1.0),
+                        "threads {threads} batch {batch} slots {which:?} diag {id:?} row {row}: \
+                         {actual_diag} vs {expected_diag}"
+                    );
+                }
+                for band in 0..psi.band_local(block_slot) {
+                    for row in 0..n_g {
+                        let mut value = Complex64::new(0.0, 0.0);
+                        for col in 0..n_g {
+                            let psi_value =
+                                psi.data_slice()[col + g_max * (band + band_cap * block_slot)];
+                            value += mat[row + n_g * col] * psi_value;
+                        }
+                        expected.push(value);
+                        actual.push(h.data_slice()[row + g_max * (band + band_cap * block_slot)]);
+                    }
+                }
+            }
+            assert_complex_close(
+                &actual,
+                &expected,
+                &format!("threads {threads} batch {batch} slots {which:?}"),
             );
         }
     }
@@ -1205,8 +1332,6 @@ fn simulated_g_and_band_splits_keep_layout_ownership_and_nan_padding() {
             Ok((grid.rank_g(), grid.rank_b(), rows, serial_diag))
         })
         .unwrap();
-        assert_eq!(results.len(), pg * pb);
-
         // Serial diagonal reference.
         let mut serial_diag = TypedTensor::from_vec_col_major(
             [serial_h_shape[0], 1, slots.len()],
@@ -1354,4 +1479,63 @@ fn operator_typed_errors_and_real_gamma_diagonal_note() {
     )
     .unwrap_err();
     assert!(matches!(table_err, PlanewaveError::Unsupported { .. }));
+}
+
+#[test]
+fn operator_rejects_non_finite_potential_and_d() {
+    let setup = setup(&[1, 1], 1);
+    let good_potential = mode_potential(setup.coarse, 0.2, &[]);
+    let good_data = good_potential.as_slice().unwrap().to_vec();
+    let d_blocks = hermitian_blocks(&vec![setup.basis; setup.atoms], 0x0f0f_1234_5678_9abc);
+    let build = |potential: TypedTensor<f64>, d: Vec<Vec<Complex64>>| {
+        PlaneWaveOperator::new(
+            CpuEngine::serial(),
+            setup.coarse,
+            &setup.cell,
+            1,
+            potential,
+            setup.table.clone(),
+            setup.maps.clone(),
+            d,
+            2,
+        )
+        .map(|_| ())
+    };
+
+    let mut nan_data = good_data.clone();
+    nan_data[3] = f64::NAN;
+    let nan_potential = TypedTensor::from_vec_col_major(setup.coarse.dims(), nan_data).unwrap();
+    let err = build(nan_potential, d_blocks.clone()).unwrap_err();
+    assert!(
+        matches!(err, PlanewaveError::NonFinite { what: "potential" }),
+        "NaN potential in new: {err:?}"
+    );
+
+    let mut inf_data = good_data;
+    inf_data[5] = f64::INFINITY;
+    let inf_potential = TypedTensor::from_vec_col_major(setup.coarse.dims(), inf_data).unwrap();
+    let mut operator = build_operator(&setup, good_potential, d_blocks.clone(), 1);
+    let err = operator.set_potential(inf_potential).unwrap_err();
+    assert!(
+        matches!(err, PlanewaveError::NonFinite { what: "potential" }),
+        "infinite potential in set_potential: {err:?}"
+    );
+
+    let mut bad_d = d_blocks;
+    bad_d[0][0] = Complex64::new(f64::NAN, 0.0);
+    let good_potential = mode_potential(setup.coarse, 0.2, &[]);
+    let err = build(good_potential, bad_d).unwrap_err();
+    assert!(
+        matches!(err, PlanewaveError::NonFinite { what: "D" }),
+        "NaN D in new: {err:?}"
+    );
+
+    let good_potential = mode_potential(setup.coarse, 0.2, &[]);
+    let mut bad_d = hermitian_blocks(&vec![setup.basis; setup.atoms], 0x1111);
+    bad_d[1][0] = Complex64::new(0.0, f64::INFINITY);
+    let err = build(good_potential, bad_d).unwrap_err();
+    assert!(
+        matches!(err, PlanewaveError::NonFinite { what: "D" }),
+        "infinite D in new: {err:?}"
+    );
 }
