@@ -118,15 +118,15 @@ Part 2b widens the kernels. The lanes are independent after 2a.
 | 2b.5 | T2.6 | GGA, collinear spin, core correction, cut of negative densities |
 | 2b.6 | T2.4 | S-metric, soft locking, loss of rank, warm start after a level crossing |
 | 2b.7 | T2.1 | MPI: process grid G × bands with ownership maps and collectives of rows and columns, spheres, FFT and box map |
-| 2b.8 | T2.2, T2.3 | MPI: projector blocks, H and S |
-| 2b.9 | T2.4 | MPI: overlaps and rotations across band columns, tested on 2 × 2 and an uneven grid with nonzero off-diagonal tiles and a rotation that mixes columns, against the result of one rank; a pair broken by locking and a column without active bands; Davidson with replicated subspace matrices; block-cyclic bands with locking |
+| 2b.8 | T2.2, T2.3 | MPI: projector chunks with a memory budget checked before allocation, H and S |
+| 2b.9 | T2.4 | MPI: overlaps and rotations across band columns, tested on 2 × 2 and an uneven grid with nonzero off-diagonal tiles and a rotation that mixes columns, against the result of one rank; a pair broken by locking and a column without active bands; adapter to the products of dlinalg-rs (panels); grids 1 × 1, 1 × P, P × 1, 2 × 2 and 2 × 3; Davidson with replicated subspace matrices; block-cyclic bands with locking |
 | 2b.10 | T2.5, T2.6 | MPI: density with matching planes before the row sum, augmentation, potentials and their way back |
-| 2b.11 | T2.4 | distributed subspace problem on its own grid, with the test cases of 2b.9 |
+| 2b.11 | T2.4 | distributed subspace problem on its own grid, also smaller than the process grid, with the test cases of 2b.9 |
 | 2b.12 | T2.7 | `onsite`: Coulomb tensors, against stored values |
 | 2b.13 | T2.7 | `onsite`: LDA, then GGA on the angular grid |
 | 2b.14 | T2.7 | `onsite`: grids symmetric under the group; covariance of D |
 | 2b.15 | all | replay of the stored SCF step (gate) |
-| 2b.16 | T0.5 | on at least two nodes, after the implementation: local part, projection with reduction, Gram matrix, rotation and eigenproblem for several shapes at the target sizes; time of the slowest rank, memory per rank and node, agreement of the numbers; compared with 0.14. Fixes the default shape |
+| 2b.16 | T0.5 | on at least two nodes, after the implementation: local part, projection with reduction, Gram matrix, rotation and eigenproblem for several shapes at the target sizes; time of the slowest rank, memory per rank and node, agreement of the numbers; compared with 0.14. Panel products and, if available, the COSMA schedule with the same placement, threads and memory, as complete calls including packing. Fixes the default shape |
 
 Order: 2b.1 → 2b.2, 2b.3; 2b.3 → 2b.4; 2b.7 → 2b.8 → 2b.9 → 2b.11; 2b.2 → 2b.8; 2b.6 → 2b.9; 2b.3 to 2b.5 and 2b.7 → 2b.10; 2b.12 → 2b.13 → 2b.14;
 serial steps and 2b.14 → 2b.15; 2b.10, 2b.11 → 2b.16, which may follow the gate of this stage. Each MPI step is tested first with simulated ranks, then with real ones. Steps 2b.12 to 2b.14 need only stage 1
@@ -139,7 +139,7 @@ density and output occupation matrices for one norm-conserving, one ultrasoft an
 
 | Step | Task | Content |
 |---|---|---|
-| 3.1 | T3.1 | complete NC loop: metals, mixing with preconditioner, k groups, restart |
+| 3.1 | T3.1 | complete NC loop: metals, mixing, preconditioner as a separate step (none, Kerker), k groups, restart; a metal, an insulator and a metal–vacuum slab as cases for decision 23 |
 | 3.2 | T3.6 | `pw.x` input for `scf`, result file, `tenro-cli` |
 | 3.3 | T3.2 | ultrasoft |
 | 3.4 | T3.3 | PAW without spin; energy zero from isolated atoms |
@@ -159,7 +159,7 @@ of the code and can start with stage 2.
 The nightly set of difficult metals and magnets starts with 3.5.
 
 **Gate.** T3.1 to T3.8 are closed; in particular `relax` and `vc-relax` end with a verified fresh SCF from the written files (T3.7). All cases of the first set agree with QE in energy, forces and stress; forces and stress agree with finite differences; the CPU gates of
-`performance.md` hold for one node. From here the program is useful, and a first release is possible.
+`performance.md` hold for one node, and for several nodes once such a machine is available. From here the program is useful, and a first release is possible.
 
 ## Stage 4: Wannier functions
 

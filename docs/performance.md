@@ -61,7 +61,7 @@ FFTs dominate small cells, GEMM and the eigensolver large ones. Everything else 
 ## Layouts
 
 - Wavefunctions: `[G, spinor, band]`, column-major, complex; one block per k point and spin. The spinor axis has length 1 or 2.
-- Projectors: `[G, projector]` in chunks of atoms, as in SIRIUS, to bound the memory.
+- Projectors: `[G, projector]` in chunks of atoms, as in SIRIUS (decision 22). The caller gets a chunk with its valid rows and returns it before the next one; it cannot tell whether the chunk was stored or generated. Chunks alone do not reduce the memory while everything is stored.
 - Dense-grid fields: real; distributed over ranks as a pencil-rs array in MPI runs.
 - On-site data: `[pair, component, atom]`, grouped by species, so that all atoms of a species form one batch.
 
@@ -296,6 +296,7 @@ Checked on 2026-12-28 (tenferro-rs fdb685c1d, tenferro-sci-rs 9f8f3f9, pencil-rs
 | MPI collectives on tensors | host point-to-point only ([tenferro-rs#2655](https://github.com/tensor4all/tenferro-rs/issues/2655)) | tenferro-mpi |
 | Block Davidson for generalized problems | re-exported but not validated; one process | `tenro-planewave::eigen` |
 | Large distributed subspace eigenproblem | CPU version exists, tuning open ([dlinalg-rs#14](https://github.com/tensor4all/dlinalg-rs/issues/14)) | dlinalg-rs |
+| Distributed products AB and AᴴB | panel products available ([dlinalg-rs#35](https://github.com/tensor4all/dlinalg-rs/pull/35)); COSMA schedule planned ([dlinalg-rs#44](https://github.com/tensor4all/dlinalg-rs/issues/44)) | dlinalg-rs |
 | User-written device kernels | open (decision 17) | T5.0, or the GPU prototype |
 | Distributed FFT on device buffers, GPU-aware MPI | missing; needed for several GPUs, after stage 5 | pencil-rs, tenferro-mpi |
 | AMD GPUs | not supported | later |
