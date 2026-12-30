@@ -1,11 +1,12 @@
 //! Variant (b): full box with pencil-rs distributed FFT.
 //!
 //! `InsideFft` uses `pencil_fft::MpiFftPlan` with a multi-threaded engine.
-//! `OverBands` runs the pencil-array distributed transposes on the calling
-//! thread and threads the local axis transforms over band batches.
+//! `OverBands` keeps the MPI collectives on the calling thread while packing,
+//! unpacking, the local unpack of each pencil transpose, and the local axis
+//! transforms run on the thread team over band batches.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
@@ -21,7 +22,7 @@ use pencil_fft::{
 use tenferro_cpu::CpuEngine as LocalCpuEngine;
 use tenferro_fft::{FftExecutor, FftOptions};
 use tenferro_tensor::{TypedTensorViewMut, TypedTensorWrite};
-use threadteam::Pool;
+use threadteam::{Exec, Pool};
 
 use crate::comm::Comm;
 use crate::error::FftBenchError;
@@ -301,6 +302,7 @@ impl OverBandsBatch {
     fn transpose_g_to_r(
         &mut self,
         buffers: &mut OverBandsBatchBuffers,
+        exec: Exec<'_>,
     ) -> Result<Duration, FftBenchError> {
         let Self {
             extra,
@@ -315,7 +317,7 @@ impl OverBandsBatch {
         let dst = PencilArrayViewMut::from_slice_mut(r_pencil, extra, &mut buffers.r_storage)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
         let timing = g_to_r_plan
-            .execute_views_with_timing(src, dst, g_to_r_workspace)
+            .execute_views_with_timing_and_exec(src, dst, g_to_r_workspace, exec)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
         Ok(timing.total)
     }
@@ -323,6 +325,7 @@ impl OverBandsBatch {
     fn transpose_r_to_g(
         &mut self,
         buffers: &mut OverBandsBatchBuffers,
+        exec: Exec<'_>,
     ) -> Result<Duration, FftBenchError> {
         let Self {
             extra,
@@ -337,7 +340,7 @@ impl OverBandsBatch {
         let dst = PencilArrayViewMut::from_slice_mut(g_pencil, extra, &mut buffers.g_storage)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
         let timing = r_to_g_plan
-            .execute_views_with_timing(src, dst, r_to_g_workspace)
+            .execute_views_with_timing_and_exec(src, dst, r_to_g_workspace, exec)
             .map_err(|e| FftBenchError::Pencil(e.to_string()))?;
         Ok(timing.total)
     }
@@ -840,6 +843,146 @@ fn run_over_bands_local(
     }
 }
 
+/// Element range in a band-major output buffer for `n_lanes` lanes starting
+/// at `lane_start` (two bands per lane in real-Γ mode, clipped to `n_bands`).
+fn out_element_range(
+    mode: WavefunctionMode,
+    lane_start: usize,
+    n_lanes: usize,
+    n_bands: usize,
+    n_g_local: usize,
+) -> Range<usize> {
+    let (band_start, band_end) = match mode {
+        WavefunctionMode::Full => (lane_start, lane_start + n_lanes),
+        WavefunctionMode::RealGamma => (2 * lane_start, (2 * (lane_start + n_lanes)).min(n_bands)),
+    };
+    band_start * n_g_local..band_end * n_g_local
+}
+
+struct BatchIoSlot<'a> {
+    lane_start: usize,
+    exchange: &'a mut ExchangeBuffers,
+    buffers: &'a mut OverBandsBatchBuffers,
+    out: &'a mut [Complex64],
+}
+
+/// Run `f` over disjoint per-batch I/O on the over-bands thread team.
+/// `out_data` is partitioned by each batch's lane range when non-empty;
+/// callers that do not write an output buffer pass an empty slice.
+#[allow(clippy::too_many_arguments)]
+fn run_batch_groups(
+    state: &mut OverBandsState,
+    batches: &mut [OverBandsBatch],
+    buffers: &mut [OverBandsBatchBuffers],
+    out_data: &mut [Complex64],
+    mode: WavefunctionMode,
+    n_bands: usize,
+    n_g_local: usize,
+    f: impl Fn(usize, &mut ExchangeBuffers, &mut OverBandsBatchBuffers, &mut [Complex64]) + Sync,
+) -> Result<(), FftBenchError> {
+    debug_assert_eq!(batches.len(), buffers.len());
+    let OverBandsState { pool, shares, .. } = state;
+    let has_out = !out_data.is_empty();
+    let active_workers = shares.len();
+    let mut rest_batches = batches;
+    let mut rest_buffers = buffers;
+    let mut rest_out = out_data;
+    while !rest_batches.is_empty() {
+        let chunk_len = rest_batches.len().min(MAX_STACK_SLOTS);
+        let (chunk_batches, tail_batches) = rest_batches.split_at_mut(chunk_len);
+        let (chunk_buffers, tail_buffers) = rest_buffers.split_at_mut(chunk_len);
+        let mut slots: [Option<BatchIoSlot<'_>>; MAX_STACK_SLOTS] = std::array::from_fn(|_| None);
+        for (i, (batch, batch_buffers)) in chunk_batches
+            .iter_mut()
+            .zip(chunk_buffers.iter_mut())
+            .enumerate()
+        {
+            let out_len = if has_out {
+                out_element_range(
+                    mode,
+                    batch.lane_start,
+                    batch.exchange.n_lanes,
+                    n_bands,
+                    n_g_local,
+                )
+                .len()
+            } else {
+                0
+            };
+            let (out, tail_out) = rest_out.split_at_mut(out_len);
+            rest_out = tail_out;
+            slots[i] = Some(BatchIoSlot {
+                lane_start: batch.lane_start,
+                exchange: &mut batch.exchange,
+                buffers: batch_buffers,
+                out,
+            });
+        }
+        let jobs = active_workers.min(chunk_len);
+        if let Some(pool) = pool
+            && jobs > 1
+        {
+            let slot_iter = Mutex::new(slots[..chunk_len].iter_mut());
+            pool.with_exec(jobs, |exec| {
+                exec.fork(jobs, |_, _| {
+                    loop {
+                        let next = {
+                            let mut guard = slot_iter.lock().unwrap();
+                            guard.next()
+                        };
+                        let Some(slot) = next else { break };
+                        let slot = slot.as_mut().expect("batch I/O slot initialized");
+                        f(slot.lane_start, slot.exchange, slot.buffers, slot.out);
+                    }
+                });
+            })?;
+        } else {
+            for slot in slots[..chunk_len].iter_mut() {
+                let slot = slot.as_mut().expect("batch I/O slot initialized");
+                f(slot.lane_start, slot.exchange, slot.buffers, slot.out);
+            }
+        }
+        rest_batches = tail_batches;
+        rest_buffers = tail_buffers;
+    }
+    Ok(())
+}
+
+/// Execute the per-batch pencil transpose collectively on the calling thread,
+/// lending the over-bands team to its local unpack.
+fn transpose_over_bands(
+    state: &mut OverBandsState,
+    batches: &mut [OverBandsBatch],
+    buffers: &mut [OverBandsBatchBuffers],
+    g_to_r: bool,
+) -> Result<Duration, FftBenchError> {
+    let OverBandsState { pool, shares, .. } = state;
+    if let Some(pool) = pool {
+        let width = shares.len();
+        pool.with_exec(width, |mut exec| -> Result<Duration, FftBenchError> {
+            let mut total = Duration::ZERO;
+            for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
+                total += if g_to_r {
+                    batch.transpose_g_to_r(batch_buffers, exec.reborrow())?
+                } else {
+                    batch.transpose_r_to_g(batch_buffers, exec.reborrow())?
+                };
+            }
+            Ok(total)
+        })?
+    } else {
+        let mut total = Duration::ZERO;
+        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
+            total += if g_to_r {
+                batch.transpose_g_to_r(batch_buffers, Exec::serial())?
+            } else {
+                batch.transpose_r_to_g(batch_buffers, Exec::serial())?
+            };
+        }
+        Ok(total)
+    }
+}
+
 fn agree_result<T, C: mpi::traits::Communicator>(
     world: &C,
     local: Result<T, FftBenchError>,
@@ -1047,14 +1190,12 @@ fn pack_reverse_send(
 #[allow(clippy::too_many_arguments)]
 fn unpack_reverse_recv(
     exchange: &mut ExchangeBuffers,
+    out_data: &mut [Complex64],
     map: &SphereMap,
     g_layout: &GDistributedLayout,
     g_decomp: &GDecompInfo,
     mode: WavefunctionMode,
-    lane_start: usize,
-    n_bands: usize,
     n_g_local: usize,
-    out_data: &mut [Complex64],
 ) {
     let nranks = g_layout.nranks();
     let n_lanes = exchange.n_lanes;
@@ -1082,18 +1223,17 @@ fn unpack_reverse_recv(
         let is_origin = map.minus_box(canon_idx).is_none();
         let has_minus = map.minus_box(canon_idx).is_some();
         for local_lane in 0..n_lanes {
-            let global_lane = lane_start + local_lane;
             let tmp_idx = lg * n_lanes + local_lane;
             let z_plus = exchange.z_plus_tmp[tmp_idx];
             let z_minus = has_minus.then(|| exchange.z_minus_tmp[tmp_idx]);
             match mode {
                 WavefunctionMode::Full => {
-                    out_data[global_lane * n_g_local + lg] = z_plus;
+                    out_data[local_lane * n_g_local + lg] = z_plus;
                 }
                 WavefunctionMode::RealGamma => {
-                    let b0 = 2 * global_lane;
+                    let b0 = 2 * local_lane;
                     let b1 = b0 + 1;
-                    let has_second = b1 < n_bands;
+                    let has_second = (b1 + 1) * n_g_local <= out_data.len();
                     let (c0, c1) = map.unpack_coeff(z_plus, z_minus, is_origin, has_second);
                     out_data[b0 * n_g_local + lg] = c0;
                     if let Some(c1) = c1 {
@@ -1363,16 +1503,15 @@ impl VariantBPlan {
                 &batch.exchange.rev_recv_counts,
                 &batch.exchange.rev_recv_displs,
             )?;
+            let out_range = out_element_range(mode, lane_start, n_lanes, n_bands, n_g_local);
             unpack_reverse_recv(
                 &mut batch.exchange,
+                &mut out.as_mut_slice()[out_range],
                 map,
                 g_layout,
                 g_decomp,
                 mode,
-                lane_start,
-                n_bands,
                 n_g_local,
-                out.as_mut_slice(),
             );
             transpose_backward += t_bwd.elapsed();
 
@@ -1433,19 +1572,29 @@ impl VariantBPlan {
         };
 
         let t_fwd = Instant::now();
-        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
-            let lane_start = batch.lane_start;
-            pack_forward_send(
-                &mut batch.exchange,
-                map,
-                g_layout,
-                g_decomp,
-                mode,
-                lane_start,
-                n_bands,
-                n_g_local,
-                psi.as_slice(),
-            );
+        run_batch_groups(
+            state,
+            batches,
+            buffers,
+            &mut [],
+            mode,
+            n_bands,
+            n_g_local,
+            |lane_start, exchange, _buffers, _out| {
+                pack_forward_send(
+                    exchange,
+                    map,
+                    g_layout,
+                    g_decomp,
+                    mode,
+                    lane_start,
+                    n_bands,
+                    n_g_local,
+                    psi.as_slice(),
+                );
+            },
+        )?;
+        for batch in batches.iter_mut() {
             let fwd_send_len: usize = batch.exchange.fwd_send_counts.iter().sum();
             let fwd_recv_len: usize = batch.exchange.fwd_recv_counts.iter().sum();
             comm.all_to_all_v(
@@ -1456,14 +1605,25 @@ impl VariantBPlan {
                 &batch.exchange.fwd_recv_counts,
                 &batch.exchange.fwd_recv_displs,
             )?;
-            unpack_forward_recv(
-                &mut batch.exchange,
-                &mut batch_buffers.g_storage,
-                map,
-                g_layout,
-                g_decomp,
-            );
         }
+        run_batch_groups(
+            state,
+            batches,
+            buffers,
+            &mut [],
+            mode,
+            n_bands,
+            n_g_local,
+            |_lane_start, exchange, batch_buffers, _out| {
+                unpack_forward_recv(
+                    exchange,
+                    &mut batch_buffers.g_storage,
+                    map,
+                    g_layout,
+                    g_decomp,
+                );
+            },
+        )?;
         transpose_forward += t_fwd.elapsed();
 
         let t_local_g = Instant::now();
@@ -1477,9 +1637,7 @@ impl VariantBPlan {
         )?;
         local_fft += t_local_g.elapsed();
 
-        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
-            internal_transpose += batch.transpose_g_to_r(batch_buffers)?;
-        }
+        internal_transpose += transpose_over_bands(state, batches, buffers, true)?;
 
         let t_local_r = Instant::now();
         run_over_bands_local(
@@ -1492,9 +1650,7 @@ impl VariantBPlan {
         )?;
         local_fft += t_local_r.elapsed();
 
-        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
-            internal_transpose += batch.transpose_r_to_g(batch_buffers)?;
-        }
+        internal_transpose += transpose_over_bands(state, batches, buffers, false)?;
 
         let t_local_g2 = Instant::now();
         run_over_bands_local(
@@ -1512,15 +1668,19 @@ impl VariantBPlan {
         load_imbalance += t_imb.elapsed();
 
         let t_bwd = Instant::now();
-        for (batch, batch_buffers) in batches.iter_mut().zip(buffers.iter_mut()) {
-            let lane_start = batch.lane_start;
-            pack_reverse_send(
-                &mut batch.exchange,
-                &batch_buffers.g_storage,
-                map,
-                g_layout,
-                g_decomp,
-            );
+        run_batch_groups(
+            state,
+            batches,
+            buffers,
+            &mut [],
+            mode,
+            n_bands,
+            n_g_local,
+            |_lane_start, exchange, batch_buffers, _out| {
+                pack_reverse_send(exchange, &batch_buffers.g_storage, map, g_layout, g_decomp);
+            },
+        )?;
+        for batch in batches.iter_mut() {
             let rev_send_len: usize = batch.exchange.rev_send_counts.iter().sum();
             let rev_recv_len: usize = batch.exchange.rev_recv_counts.iter().sum();
             comm.all_to_all_v(
@@ -1531,18 +1691,21 @@ impl VariantBPlan {
                 &batch.exchange.rev_recv_counts,
                 &batch.exchange.rev_recv_displs,
             )?;
-            unpack_reverse_recv(
-                &mut batch.exchange,
-                map,
-                g_layout,
-                g_decomp,
-                mode,
-                lane_start,
-                n_bands,
-                n_g_local,
-                out.as_mut_slice(),
-            );
         }
+        run_batch_groups(
+            state,
+            batches,
+            buffers,
+            out.as_mut_slice(),
+            mode,
+            n_bands,
+            n_g_local,
+            |_lane_start, exchange, _buffers, batch_out| {
+                unpack_reverse_recv(
+                    exchange, batch_out, map, g_layout, g_decomp, mode, n_g_local,
+                );
+            },
+        )?;
         transpose_backward += t_bwd.elapsed();
 
         let local_lines = [

@@ -56,8 +56,9 @@ impl FftBackendKind {
 pub enum ThreadingMode {
     /// Parallelize over bands (or packed band pairs at Γ): each worker thread
     /// runs serial local transforms on its own bands or band batches. For
-    /// variant (b) the distributed exchanges stay on the calling thread while
-    /// the local axis transforms run over lane batches.
+    /// variant (b) the MPI collectives stay on the calling thread while the
+    /// exchange pack/unpack, local transpose unpack, and local axis transforms
+    /// run on the thread team over lane batches.
     OverBands,
     /// Parallelize inside each FFT: one multi-threaded engine processes local
     /// bands sequentially in batches. Variant (a) also threads the surrounding
