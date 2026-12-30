@@ -92,13 +92,17 @@ pub enum SpinMode { Unpolarized, Collinear, Spinor }
 pub struct KsId { k: usize, spin: usize }
 pub enum GSphere { Full, RealGamma }         // performance.md, "Full sphere and Γ"
 
-/// Wavefunctions of one or more k points: [G_max, n_spinor, band, slot].
+/// Wavefunctions of one or more k points: [G_local_max, n_spinor, band_local, slot]. The block of this rank in the
+/// process grid G × bands (performance.md, "Process grid of a k group"); on one rank it is the whole block.
 pub struct WaveBlock<T> {
     data: Tensor<Complex<T>>, sphere: GSphere,
     slots: Vec<KsId>,        // which k and spin each slot holds
+    grid: Arc<ProcessGrid>,  // row and column communicators; 1 x 1 in a serial run
+    g_owner: Arc<GMap>,      // global index of each local row, per slot
+    band_owner: BandMap,     // global index of each local band, per slot (block-cyclic)
     n_g: Vec<usize>,         // rows on this rank per slot; the rest is padding
     dim: Vec<usize>,         // independent coefficients over all ranks per slot
-    n_band: Vec<usize>,      // active bands per slot
+    n_band: Vec<usize>,      // active bands on this rank per slot
 }
 
 /// On-site matrices of all atoms of one species: [pair, component, atom], pairs packed (i <= j).
@@ -106,7 +110,7 @@ pub struct WaveBlock<T> {
 pub struct OnsiteBatch { species: SpeciesId, data: Tensor<Complex64> /* f64 where real */ }
 
 /// Inner products over all plane waves of a k group: weights of the sphere mode and the sum over ranks
-/// are inside. `eigen` never forms a product, a norm or a decision from local rows.
+/// and bands are inside. `eigen` never forms a product, a norm or a decision from local rows or local bands.
 pub trait BlockMetric<T> {
     /// A^† B per slot. `out` is either replicated on the group (small problems) or distributed in
     /// tiles (large ones); then no rank ever holds the whole matrix.
@@ -114,7 +118,7 @@ pub trait BlockMetric<T> {
     /// [band, slot], on the device of the block.
     /// Solves the projected problem in the layout of `h`; `z` stays in that layout.
     fn solve(&self, h: &SubspaceBlock<T>, s: Option<&SubspaceBlock<T>>, z: &mut SubspaceBlock<T>, e: &mut RitzValues) -> Result<()>;
-    /// x = a Z for psi, H psi and S psi. Collective: a rank owns rows of `a` but only tiles of `z`.
+    /// x = a Z for psi, H psi and S psi. Collective: a rank owns rows of some bands of `a`, and only tiles of `z`.
     /// Workspace is bounded; no rank gathers all of `z` in the distributed layout.
     fn rotate(&self, a: &WaveBlock<T>, z: &SubspaceBlock<T>, x: &mut WaveBlock<T>) -> Result<()>;
     fn norms_sq(&self, a: &WaveBlock<T>, out: &mut Tensor<T>) -> Result<()>;
