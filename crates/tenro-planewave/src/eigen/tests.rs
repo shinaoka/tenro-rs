@@ -1,0 +1,648 @@
+use tenferro_cpu::CpuEngine;
+use tenferro_tensor::Complex;
+
+use crate::eigen::davidson::{DavidsonOptions, DavidsonSolver};
+use crate::eigen::dense::{DenseMetric, DenseOperator};
+use crate::eigen::error::EigenError;
+use crate::eigen::linalg::SubspaceLinalg;
+use crate::eigen::scalar::{RealScalar, c_add, c_conj, c_mul, c_new, c_zero};
+use crate::eigen::traits::{BlockMetric, BlockOperator};
+use crate::eigen::types::{GSphere, KsId, SubspaceBlock, WaveBlock};
+
+fn lcg(state: &mut u64) -> f64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let bits = *state >> 11;
+    (bits as f64) / ((1u64 << 53) as f64)
+}
+
+fn random_complex<T: RealScalar>(state: &mut u64) -> Complex<T> {
+    c_new(T::from_f64(2.0 * lcg(state) - 1.0), T::from_f64(2.0 * lcg(state) - 1.0))
+}
+
+fn hermitian<T: RealScalar>(n: usize, seed: u64, shift: f64) -> Vec<Complex<T>> {
+    let mut state = seed;
+    let mut raw: Vec<Complex<T>> = vec![c_zero(); n * n];
+    for v in &mut raw {
+        *v = random_complex(&mut state);
+    }
+    let mut h: Vec<Complex<T>> = vec![c_zero(); n * n];
+    for col in 0..n {
+        for row in 0..n {
+            let a = raw[row + n * col];
+            let b = c_conj(raw[col + n * row]);
+            h[row + n * col] = c_new(
+                T::from_f64(0.5) * (a.re + b.re),
+                T::from_f64(0.5) * (a.im + b.im),
+            );
+        }
+        h[col + n * col] = c_add(h[col + n * col], c_new(T::from_f64(shift), T::zero()));
+    }
+    h
+}
+
+fn spd<T: RealScalar>(n: usize, seed: u64, shift: f64) -> Vec<Complex<T>> {
+    let mut state = seed;
+    let mut a: Vec<Complex<T>> = vec![c_zero(); n * n];
+    for v in &mut a {
+        *v = random_complex(&mut state);
+    }
+    let mut s: Vec<Complex<T>> = vec![c_zero(); n * n];
+    for col in 0..n {
+        for row in 0..n {
+            let mut sum: Complex<T> = c_zero();
+            for k in 0..n {
+                sum = c_add(sum, c_mul(a[row + n * k], c_conj(a[col + n * k])));
+            }
+            s[row + n * col] = c_new(
+                sum.re / T::from_f64(n as f64),
+                sum.im / T::from_f64(n as f64),
+            );
+        }
+        s[col + n * col] = c_add(s[col + n * col], c_new(T::from_f64(shift), T::zero()));
+    }
+    s
+}
+
+fn dense_generalized_values<T: RealScalar>(
+    h: &[Complex<T>],
+    s: Option<&[Complex<T>]>,
+    n: usize,
+) -> Vec<f64> {
+    let mut engine = CpuEngine::serial();
+    let mut vals = vec![T::zero(); n];
+    if let Some(s_mat) = s {
+        let mut linalg = SubspaceLinalg::<T>::new(n);
+        let mut c = vec![c_zero(); n * n];
+        let mut dropped = 0usize;
+        let kept = linalg
+            .orthonormalize_raw(n, s_mat, &mut c, KsId { k: 0, spin: 0 }, &mut dropped)
+            .unwrap();
+        assert_eq!(kept, n);
+        // hc = h * c, shape [n, n]
+        let mut hc = vec![c_zero(); n * n];
+        for col in 0..n {
+            for row in 0..n {
+                let mut sum = c_zero();
+                for k in 0..n {
+                    sum = c_add(sum, c_mul(h[row + n * k], c[k + n * col]));
+                }
+                hc[row + n * col] = sum;
+            }
+        }
+        // h_orth = c^H hc
+        let mut horth = vec![c_zero(); n * n];
+        for col in 0..n {
+            for row in 0..n {
+                let mut sum = c_zero();
+                for k in 0..n {
+                    sum = c_add(sum, c_mul(c_conj(c[k + n * row]), hc[k + n * col]));
+                }
+                horth[row + n * col] = sum;
+            }
+        }
+        let mut vecs = vec![c_zero(); n * n];
+        T::linalg_eigh(n, &horth, &mut vals, &mut vecs, &mut engine).unwrap();
+        vals.into_iter().map(|v| v.to_f64()).collect()
+    } else {
+        let mut vecs = vec![c_zero(); n * n];
+        T::linalg_eigh(n, h, &mut vals, &mut vecs, &mut engine).unwrap();
+        vals.into_iter().map(|v| v.to_f64()).collect()
+    }
+}
+
+fn make_start<T: RealScalar>(
+    slots: &[KsId],
+    n_g: usize,
+    n_spinor: usize,
+    max_band: usize,
+    slot_columns: &[Vec<Vec<Complex<T>>>],
+) -> WaveBlock<T> {
+    let mut block = WaveBlock::new(
+        slots.to_vec(),
+        vec![n_g; slots.len()],
+        n_spinor,
+        max_band,
+        GSphere::Full,
+    );
+    for slot in 0..slots.len() {
+        block.n_band[slot] = slot_columns[slot].len();
+        for (band, col) in slot_columns[slot].iter().enumerate() {
+            block.column_mut(slot, band)[..col.len()].copy_from_slice(col);
+        }
+    }
+    block
+}
+
+fn random_columns<T: RealScalar>(n: usize, count: usize, seed: u64) -> Vec<Vec<Complex<T>>> {
+    let mut state = seed;
+    let mut cols = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut col = Vec::with_capacity(n);
+        for _ in 0..n {
+            col.push(random_complex(&mut state));
+        }
+        cols.push(col);
+    }
+    cols
+}
+
+fn unit<T: RealScalar>(n: usize, index: usize) -> Vec<Complex<T>> {
+    let mut v = vec![c_zero(); n];
+    v[index] = c_new(T::one(), T::zero());
+    v
+}
+
+fn assert_close(a: f64, b: f64, tol: f64, what: &str) {
+    assert!((a - b).abs() <= tol, "{what}: {a} vs {b} (tol {tol})");
+}
+
+#[test]
+fn random_hermitian_pencil_matches_dense_diagonalization() {
+    let n = 8usize;
+    let h: Vec<Complex<f64>> = hermitian(n, 11, 0.0);
+    let s: Vec<Complex<f64>> = spd(n, 22, 0.5);
+    let mut slots = Vec::new();
+    slots.push(KsId { k: 0, spin: 0 });
+    let start_cols = vec![random_columns::<f64>(n, 3, 33)];
+    let start = make_start(&slots, n, 1, 4, &start_cols);
+    let mut options = DavidsonOptions::new(3);
+    options.tol_wanted = 1e-10;
+    options.has_overlap = true;
+    options.max_iter = 60;
+    let metric = DenseMetric::<f64>::new();
+    let mut op = DenseOperator::new(slots, vec![n], 1, vec![h.clone()], Some(vec![s.clone()])).unwrap();
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    let reference = dense_generalized_values(&h, Some(&s), n);
+    assert!(result.all_converged, "solver did not converge: {result:?}");
+    for band in 0..3 {
+        assert_close(result.slots[0].bands[band].value, reference[band], 1e-8, "Ritz value");
+        assert!(result.slots[0].bands[band].converged);
+        assert!(result.slots[0].bands[band].residual_norm <= 1e-10);
+    }
+    // S-orthonormality of the returned Ritz vectors.
+    let ritz = &result.ritz;
+    for a in 0..3 {
+        for b in 0..3 {
+            let ca = ritz.column(0, a);
+            let cb = ritz.column(0, b);
+            let mut sum = c_zero();
+            for i in 0..n {
+                for j in 0..n {
+                    let term = c_mul(c_conj(ca[i]), c_mul(s[i + n * j], cb[j]));
+                    sum = c_add(sum, term);
+                }
+            }
+            let want = if a == b { 1.0 } else { 0.0 };
+            assert!((sum.re - want).abs() < 1e-8 && sum.im.abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn clustered_and_degenerate_eigenvalues_match_dense() {
+    let n = 8usize;
+    // Build H = U diag(values) U^H with repeated and clustered values.
+    let values = [0.0, 0.0, 1.0e-6, 1.0e-6, 2.0, 2.0 + 1e-7, 5.0, 10.0];
+    let mut state = 101u64;
+    let mut u = vec![c_zero(); n * n];
+    for col in 0..n {
+        for row in 0..n {
+            u[row + n * col] = random_complex(&mut state);
+        }
+        // Gram-Schmidt.
+        for prev in 0..col {
+            let mut dot = c_zero();
+            for r in 0..n {
+                dot = c_add(dot, c_mul(c_conj(u[r + n * prev]), u[r + n * col]));
+            }
+            for r in 0..n {
+                let p = u[r + n * prev];
+                let sub = c_mul(dot, p);
+                u[r + n * col] = c_new(u[r + n * col].re - sub.re, u[r + n * col].im - sub.im);
+            }
+        }
+        let mut norm = 0.0;
+        for r in 0..n {
+            norm += u[r + n * col].re * u[r + n * col].re + u[r + n * col].im * u[r + n * col].im;
+        }
+        let inv = 1.0 / norm.sqrt();
+        for r in 0..n {
+            u[r + n * col] = c_new(u[r + n * col].re * inv, u[r + n * col].im * inv);
+        }
+    }
+    let mut h = vec![c_zero(); n * n];
+    for col in 0..n {
+        for row in 0..n {
+            let mut sum = c_zero();
+            // Direct U diag U^H.
+            for k in 0..n {
+                let a = u[row + n * k];
+                let b = c_conj(u[col + n * k]);
+                let term = c_mul(a, c_new(values[k], 0.0));
+                sum = c_add(sum, c_mul(term, b));
+            }
+            h[row + n * col] = sum;
+        }
+    }
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let start_cols = vec![random_columns::<f64>(n, 4, 77)];
+    let start = make_start(&slots, n, 1, 5, &start_cols);
+    let mut options = DavidsonOptions::new(4);
+    options.tol_wanted = 1e-9;
+    options.max_iter = 80;
+    let metric = DenseMetric::<f64>::new();
+    let mut op = DenseOperator::new(slots, vec![n], 1, vec![h.clone()], None).unwrap();
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    let reference = dense_generalized_values(&h, None, n);
+    assert!(result.all_converged);
+    for band in 0..4 {
+        assert_close(result.slots[0].bands[band].value, reference[band], 1e-7, "clustered value");
+    }
+}
+
+#[test]
+fn duplicated_exact_eigenvectors_in_start_are_dropped_and_counted() {
+    let n = 6usize;
+    let h: Vec<Complex<f64>> = (0..n * n)
+        .map(|idx| {
+            let row = idx % n;
+            let col = idx / n;
+            c_new(if row == col { (row + 1) as f64 } else { 0.0 }, 0.0)
+        })
+        .collect();
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    // Columns e0, e0 (duplicate), e1. Rank 2 < n_band 3; solver must fill.
+    let start_cols = vec![vec![unit::<f64>(n, 0), unit::<f64>(n, 0), unit::<f64>(n, 1)]];
+    let start = make_start(&slots, n, 1, 4, &start_cols);
+    let mut options = DavidsonOptions::new(3);
+    options.tol_wanted = 1e-10;
+    let metric = DenseMetric::<f64>::new();
+    let mut op = DenseOperator::new(slots, vec![n], 1, vec![h], None).unwrap();
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    assert!(result.all_converged);
+    assert!(result.dropped_directions >= 1);
+    for band in 0..3 {
+        assert_close(result.slots[0].bands[band].value, (band + 1) as f64, 1e-8, "value");
+    }
+}
+
+#[test]
+fn unchanged_non_invariant_block_is_not_converged() {
+    let n = 3usize;
+    let h: Vec<Complex<f64>> = vec![
+        c_new(1.0, 0.0), c_new(0.0, 0.0), c_new(0.0, 0.0),
+        c_new(0.0, 0.0), c_new(2.0, 0.0), c_new(0.0, 0.0),
+        c_new(0.0, 0.0), c_new(0.0, 0.0), c_new(3.0, 0.0),
+    ];
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let inv_sqrt2 = 1.0 / 2.0f64.sqrt();
+    let v = vec![c_new(inv_sqrt2, 0.0), c_new(inv_sqrt2, 0.0), c_zero()];
+    let start_cols = vec![vec![v]];
+    let start = make_start(&slots, n, 1, 2, &start_cols);
+    let mut options = DavidsonOptions::new(1);
+    options.tol_wanted = 1e-14;
+    options.max_iter = 1;
+    let metric = DenseMetric::<f64>::new();
+    let mut op = DenseOperator::new(slots, vec![n], 1, vec![h], None).unwrap();
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    let band = &result.slots[0].bands[0];
+    assert!(!band.converged);
+    assert!(band.residual_norm > 1e-10, "residual was {}", band.residual_norm);
+    assert!(!result.all_converged);
+}
+
+#[test]
+fn two_slots_lock_at_different_rates_and_ignore_unused_columns() {
+    let n = 6usize;
+    let h0: Vec<Complex<f64>> = (0..n * n)
+        .map(|idx| {
+            let row = idx % n;
+            let col = idx / n;
+            c_new(if row == col { row as f64 } else { 0.0 }, 0.0)
+        })
+        .collect();
+    let h1: Vec<Complex<f64>> = hermitian(n, 909, 0.0);
+    let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
+    let mut c0 = vec![unit::<f64>(n, 0), unit::<f64>(n, 1)];
+    // Slot 1 has a wider start block; extra columns are inactive.
+    let c1 = random_columns::<f64>(n, 3, 55);
+    c0.truncate(2);
+    let start_cols = vec![c0, c1];
+    let mut start = make_start(&slots, n, 1, 4, &start_cols);
+    // Put NaNs into the unused columns of both slots.
+    for slot in 0..2 {
+        for band in start.n_band[slot]..start.max_band {
+            start.column_mut(slot, band).fill(c_new(f64::NAN, f64::NAN));
+        }
+    }
+    let mut options = DavidsonOptions::new(2);
+    options.tol_wanted = 1e-9;
+    options.max_iter = 80;
+    options.max_subspace = Some(5);
+    let metric = DenseMetric::<f64>::new();
+    let mut op = DenseOperator::new(slots, vec![n, n], 1, vec![h0, h1.clone()], None).unwrap();
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    assert!(result.all_converged);
+    assert!(result.iterations >= 2, "slot 0 should converge earlier and be compacted");
+    assert!(result.slots[0].converged && result.slots[1].converged);
+    assert_close(result.slots[0].bands[0].value, 0.0, 1e-8, "slot0 band0");
+    assert_close(result.slots[0].bands[1].value, 1.0, 1e-8, "slot0 band1");
+    let reference = dense_generalized_values(&h1, None, n);
+    for band in 0..2 {
+        assert_close(result.slots[1].bands[band].value, reference[band], 1e-7, "slot1 value");
+    }
+}
+
+#[test]
+fn dense_metric_solves_mixed_active_widths_in_batches() {
+    let metric = DenseMetric::<f64>::new();
+    let mut h = SubspaceBlock::<f64>::zeros(3, 4, 4);
+    // Slots 0 and 1 have p=2, slot 2 has p=3.
+    h.n_rows.copy_from_slice(&[2, 2, 3]);
+    h.n_cols.copy_from_slice(&[2, 2, 3]);
+    for (slot, diag) in [vec![1.0, 3.0], vec![-2.0, 4.0], vec![5.0, 1.0, 2.0]]
+        .into_iter()
+        .enumerate()
+    {
+        for (i, value) in diag.iter().enumerate() {
+            h.set(slot, i, i, c_new(*value, 0.0));
+        }
+    }
+    let mut z = SubspaceBlock::<f64>::zeros(3, 4, 4);
+    z.n_rows.copy_from_slice(&[2, 2, 3]);
+    z.n_cols.copy_from_slice(&[2, 2, 3]);
+    let mut e = crate::eigen::types::RitzValues::new(3, 3);
+    e.n_band.copy_from_slice(&[2, 2, 3]);
+    metric.solve(&h, None, &mut z, &mut e).unwrap();
+    let got0 = e.slot_values(0);
+    let got1 = e.slot_values(1);
+    let got2 = e.slot_values(2);
+    assert_close(got0[0], 1.0, 1e-10, "slot0");
+    assert_close(got0[1], 3.0, 1e-10, "slot0");
+    assert_close(got1[0], -2.0, 1e-10, "slot1");
+    assert_close(got1[1], 4.0, 1e-10, "slot1");
+    assert_close(got2[0], 1.0, 1e-10, "slot2");
+    assert_close(got2[1], 2.0, 1e-10, "slot2");
+    assert_close(got2[2], 5.0, 1e-10, "slot2");
+}
+
+#[test]
+fn added_bands_use_looser_tolerance_and_never_false_converge() {
+    let n = 3usize;
+    let h: Vec<Complex<f64>> = vec![
+        c_new(0.0, 0.0), c_zero(), c_zero(),
+        c_zero(), c_new(1.0, 0.0), c_zero(),
+        c_zero(), c_zero(), c_new(2.0, 0.0),
+    ];
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let eps = 1e-3;
+    let v = vec![c_zero(), c_new((1.0 - eps * eps).sqrt(), 0.0), c_new(eps, 0.0)];
+    let start_cols = vec![vec![unit::<f64>(n, 0), v]];
+    let start = make_start(&slots, n, 1, 3, &start_cols);
+    let metric = DenseMetric::<f64>::new();
+    let mut op = DenseOperator::new(slots.clone(), vec![n], 1, vec![h.clone()], None).unwrap();
+    // Looser tolerance accepts the added band whose residual is above the wanted tol.
+    let mut options = DavidsonOptions::new(1);
+    options.n_added = 1;
+    options.tol_wanted = 1e-12;
+    options.tol_added = 1e-2;
+    options.max_iter = 1;
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    let wanted = &result.slots[0].bands[0];
+    let added = &result.slots[0].bands[1];
+    assert!(wanted.converged);
+    assert!(added.converged);
+    assert!(added.residual_norm > 1e-12);
+    assert!(added.residual_norm <= 1e-2);
+    assert!(result.all_converged);
+
+    // Stricter tolerance for the added band rejects the same residual.
+    let mut options = DavidsonOptions::new(1);
+    options.n_added = 1;
+    options.tol_wanted = 1e-12;
+    options.tol_added = 1e-5;
+    options.max_iter = 1;
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    assert!(!result.slots[0].bands[1].converged);
+    assert!(!result.slots[0].converged);
+    assert!(!result.all_converged);
+}
+
+#[test]
+fn book_added_vector_finds_lower_state_and_identities_survive_sorting() {
+    let n = 3usize;
+    let h: Vec<Complex<f64>> = vec![
+        c_new(0.0, 0.0), c_zero(), c_zero(),
+        c_zero(), c_new(1.0, 0.0), c_zero(),
+        c_zero(), c_zero(), c_new(100.0, 0.0),
+    ];
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let inv_sqrt2 = 1.0 / 2.0f64.sqrt();
+    let carried = unit::<f64>(n, 1); // e2 in 1-based notation (eigenvalue 1)
+    let added = vec![c_new(inv_sqrt2, 0.0), c_zero(), c_new(inv_sqrt2, 0.0)];
+    let start_cols = vec![vec![carried, added]];
+    let start = make_start(&slots, n, 1, 3, &start_cols);
+    let mut options = DavidsonOptions::new(1);
+    options.n_added = 1;
+    options.tol_wanted = 1e-10;
+    options.tol_added = 1e-8;
+    options.max_iter = 80;
+    options.max_subspace = Some(3);
+    let metric = DenseMetric::<f64>::new();
+    let mut op = DenseOperator::new(slots, vec![n], 1, vec![h], None).unwrap();
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    assert!(result.all_converged, "result: {result:?}");
+    assert_close(result.slots[0].bands[0].value, 0.0, 1e-8, "lowest value");
+    assert_close(result.slots[0].bands[1].value, 1.0, 1e-8, "second value");
+    let mut ids: Vec<usize> = result.slots[0].bands.iter().map(|b| b.identity).collect();
+    ids.sort();
+    assert_eq!(ids, vec![0, 1]);
+    // The carried exact state keeps its identity 0 at value 1.
+    assert_eq!(result.slots[0].bands[1].identity, 0);
+}
+
+#[test]
+fn restart_uses_current_psi_without_reapplying_h_and_s() {
+    struct CountingOperator<T: RealScalar> {
+        inner: DenseOperator<T>,
+        apply_calls: usize,
+        columns_applied: usize,
+    }
+    impl<T: RealScalar> BlockOperator<T> for CountingOperator<T> {
+        fn apply(
+            &mut self,
+            psi: &WaveBlock<T>,
+            h: &mut WaveBlock<T>,
+            s: Option<&mut WaveBlock<T>>,
+        ) -> Result<(), EigenError> {
+            self.apply_calls += 1;
+            self.columns_applied += psi.n_band.iter().sum::<usize>();
+            self.inner.apply(psi, h, s)
+        }
+        fn diagonals(
+            &self,
+            slots: &[KsId],
+            h: &mut crate::eigen::types::Tensor<T>,
+            s: Option<&mut crate::eigen::types::Tensor<T>>,
+        ) -> Result<(), EigenError> {
+            self.inner.diagonals(slots, h, s)
+        }
+    }
+    let n = 6usize;
+    let h: Vec<Complex<f64>> = (0..n * n)
+        .map(|idx| {
+            let row = idx % n;
+            let col = idx / n;
+            c_new(if row == col { row as f64 } else { 0.0 }, 0.0)
+        })
+        .collect();
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let start_cols = vec![random_columns::<f64>(n, 2, 123)];
+    let start = make_start(&slots, n, 1, 3, &start_cols);
+    let mut options = DavidsonOptions::new(2);
+    options.tol_wanted = 1e-10;
+    options.max_iter = 100;
+    options.max_subspace = Some(3);
+    let metric = DenseMetric::<f64>::new();
+    let inner = DenseOperator::new(slots, vec![n], 1, vec![h], None).unwrap();
+    let mut op = CountingOperator {
+        inner,
+        apply_calls: 0,
+        columns_applied: 0,
+    };
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    solver.solve(&metric, &mut op, &start).unwrap();
+    let result = solver.result();
+    assert!(result.all_converged);
+    assert!(result.iterations > 2, "restarts should have happened");
+    assert!(op.apply_calls > 2);
+    // Start block has 2 columns, every restart expansion adds one column.
+    assert_eq!(op.columns_applied, op.apply_calls + 1);
+    for band in 0..2 {
+        assert_close(result.slots[0].bands[band].value, band as f64, 1e-8, "value");
+    }
+    assert!(result.slots[0].bands[0].value <= result.slots[0].bands[1].value);
+}
+
+#[test]
+fn orthonormalization_falls_back_and_counts_dropped_directions() {
+    // Near-parallel vectors: Cholesky passes the pivot test but its result is
+    // not orthonormal to tolerance, so the eigenvalue fallback is used.
+    let delta = 1e-5f64;
+    let s = vec![
+        c_new(1.0, 0.0),
+        c_new(1.0, 0.0),
+        c_new(1.0, 0.0),
+        c_new(1.0 + delta * delta, 0.0),
+    ];
+    let mut linalg = SubspaceLinalg::<f64>::new(2);
+    let mut c = vec![c_zero(); 4];
+    let mut dropped = 0usize;
+    let kept = linalg
+        .orthonormalize_raw(2, &s, &mut c, KsId { k: 0, spin: 0 }, &mut dropped)
+        .unwrap();
+    assert_eq!(kept, 2);
+    assert_eq!(dropped, 0);
+    // C^H S C = I to tight tolerance.
+    let mut prod = vec![c_zero(); 4];
+    for col in 0..2 {
+        for row in 0..2 {
+            let mut sum = c_zero();
+            for i in 0..2 {
+                for j in 0..2 {
+                    sum = c_add(
+                        sum,
+                        c_mul(c_conj(c[i + 2 * row]), c_mul(s[i + 2 * j], c[j + 2 * col])),
+                    );
+                }
+            }
+            prod[row + 2 * col] = sum;
+        }
+    }
+    let w = delta * delta / 4.0;
+    let bound = 100.0 * f64::EPSILON / w;
+    for col in 0..2 {
+        for row in 0..2 {
+            let want = if row == col { 1.0 } else { 0.0 };
+            assert!(
+                (prod[row + 2 * col].re - want).abs() <= bound,
+                "prod({row},{col}) = {:?}, bound {bound:e}",
+                prod[row + 2 * col]
+            );
+            assert!(prod[row + 2 * col].im.abs() <= bound);
+        }
+    }
+
+    // Small pivot: the near-zero overlap direction is dropped and counted.
+    let s2 = vec![
+        c_new(1.0, 0.0),
+        c_zero(),
+        c_zero(),
+        c_new(1e-14, 0.0),
+    ];
+    let mut linalg2 = SubspaceLinalg::<f64>::new(2);
+    let mut c2 = vec![c_zero(); 4];
+    let mut dropped2 = 0usize;
+    let kept2 = linalg2
+        .orthonormalize_raw(2, &s2, &mut c2, KsId { k: 0, spin: 0 }, &mut dropped2)
+        .unwrap();
+    assert_eq!(kept2, 1);
+    assert_eq!(dropped2, 1);
+}
+
+#[test]
+fn negative_overlap_eigenvalue_and_too_many_bands_are_typed_errors() {
+    let n = 3usize;
+    let h: Vec<Complex<f64>> = vec![
+        c_new(1.0, 0.0), c_zero(), c_zero(),
+        c_zero(), c_new(2.0, 0.0), c_zero(),
+        c_zero(), c_zero(), c_new(3.0, 0.0),
+    ];
+    let s: Vec<Complex<f64>> = vec![
+        c_new(1.0, 0.0), c_zero(), c_zero(),
+        c_zero(), c_new(1.0, 0.0), c_zero(),
+        c_zero(), c_zero(), c_new(-1.0, 0.0),
+    ];
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let start_cols = vec![vec![unit::<f64>(n, 0), unit::<f64>(n, 1), unit::<f64>(n, 2)]];
+    let start = make_start(&slots, n, 1, 3, &start_cols);
+    let mut options = DavidsonOptions::new(2);
+    options.has_overlap = true;
+    options.max_subspace = Some(3);
+    let metric = DenseMetric::<f64>::new();
+    let mut op = DenseOperator::new(slots.clone(), vec![n], 1, vec![h], Some(vec![s])).unwrap();
+    let mut solver = DavidsonSolver::new(options, &start).unwrap();
+    let err = solver.solve(&metric, &mut op, &start).unwrap_err();
+    assert!(
+        matches!(err, EigenError::NegativeOverlapEigenvalue { .. }),
+        "expected negative overlap error, got {err:?}"
+    );
+
+    // More requested plus added bands than the dimension.
+    let too_many = DavidsonOptions::new(2);
+    let mut opts = too_many;
+    opts.n_added = 2;
+    let err = DavidsonSolver::<f64>::new(opts, &start).err().unwrap();
+    assert!(
+        matches!(err, EigenError::TooManyBands { requested: 4, dimension: 3, .. }),
+        "expected too-many-bands error, got {err:?}"
+    );
+}
