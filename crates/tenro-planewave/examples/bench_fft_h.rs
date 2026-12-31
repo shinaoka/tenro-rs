@@ -508,6 +508,12 @@ struct TimingRow {
     bwd_max_diff: f64,
 }
 
+struct VariantOutcome {
+    row: TimingRow,
+    fwd_out: Vec<Complex64>,
+    bwd_out: Vec<Complex64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn time_variant(
     variant: &str,
@@ -520,7 +526,7 @@ fn time_variant(
     ref_bwd_g: Option<&[Complex64]>,
     warmup: usize,
     iters: usize,
-) -> Result<(TimingRow, Vec<Complex64>, Vec<Complex64>), Box<dyn std::error::Error>> {
+) -> Result<VariantOutcome, Box<dyn std::error::Error>> {
     let mut executor = FftExecutor::default();
     let opts_3d = FftnOptions::default()
         .axes(vec![0, 1, 2])
@@ -632,8 +638,8 @@ fn time_variant(
     let bwd_min_ms = bwd_samples[0];
     let bwd_max_ms = bwd_samples[bwd_samples.len() - 1];
 
-    Ok((
-        TimingRow {
+    Ok(VariantOutcome {
+        row: TimingRow {
             variant: variant.to_owned(),
             fwd_median_ms,
             fwd_min_ms,
@@ -646,7 +652,7 @@ fn time_variant(
         },
         fwd_out,
         bwd_out,
-    ))
+    })
 }
 
 fn rustfft_version_from_lock() -> String {
@@ -668,6 +674,7 @@ fn rustfft_version_from_lock() -> String {
     "unknown".to_owned()
 }
 
+#[cfg(feature = "fftw")]
 fn read_pc_version(pc_path: &Path) -> Option<String> {
     let text = fs::read_to_string(pc_path).ok()?;
     for line in text.lines() {
@@ -681,6 +688,7 @@ fn read_pc_version(pc_path: &Path) -> Option<String> {
     None
 }
 
+#[cfg(feature = "fftw")]
 fn detect_fftw_version(fftw_dir: Option<&Path>) -> String {
     if let Some(dir) = fftw_dir
         && let Some(version) = read_pc_version(&dir.join("pkgconfig/fftw3.pc"))
@@ -807,7 +815,7 @@ fn run_case(
             .map(|(&z, &v)| z * v)
             .collect();
 
-        let (full_row, ref_fwd, ref_bwd) = time_variant(
+        let full_out = time_variant(
             "full_rustfft",
             false,
             &mut serial_engine,
@@ -819,7 +827,9 @@ fn run_case(
             warmup,
             iters,
         )?;
-        let (skip_row, _, _) = time_variant(
+        let ref_fwd = full_out.fwd_out;
+        let ref_bwd = full_out.bwd_out;
+        let skip_out = time_variant(
             "skipped_rustfft",
             true,
             &mut serial_engine,
@@ -832,7 +842,8 @@ fn run_case(
             iters,
         )?;
 
-        let mut rows = vec![full_row, skip_row];
+        #[cfg_attr(not(feature = "fftw"), allow(unused_mut))]
+        let mut rows = vec![full_out.row, skip_out.row];
 
         #[cfg(feature = "fftw")]
         {
@@ -856,7 +867,7 @@ fn run_case(
                     Ok(fftw) => {
                         let mut fftw_engine = CpuEngine::serial();
                         fftw.install(&mut fftw_engine);
-                        let (row_full, _, _) = time_variant(
+                        let row_full = time_variant(
                             &format!("full_{label}"),
                             false,
                             &mut fftw_engine,
@@ -867,8 +878,9 @@ fn run_case(
                             Some(&ref_bwd),
                             warmup,
                             iters,
-                        )?;
-                        let (row_skip, _, _) = time_variant(
+                        )?
+                        .row;
+                        let row_skip = time_variant(
                             &format!("skipped_{label}"),
                             true,
                             &mut fftw_engine,
@@ -879,7 +891,8 @@ fn run_case(
                             Some(&ref_bwd),
                             warmup,
                             iters,
-                        )?;
+                        )?
+                        .row;
                         rows.push(row_full);
                         rows.push(row_skip);
                     }
