@@ -49,6 +49,13 @@ and `reference/stage2-gate-manifest.tsv`. The committed excerpt `reference/level
 `potential` and `energy-terms` records of one small norm-conserving silicon cell; the potential test falls back
 to it when the full stored records are absent, and a missing excerpt is an error in CI.
 
+The scripts and records of step 0.7 are `scripts/write-gate-case-inputs.py` (writes the committed SIRIUS and QE
+input decks of the step-0.7 gate cases, SrVO3 and the eight isolated atoms under `reference/gate-cases/inputs/`;
+`--check` verifies them), the explicit-geometry fields of `datasets/calculations.toml` and
+`scripts/run-reference-sweep.py`, the per-number manifest `reference/gate-case-manifest.tsv` and the p385.1
+second-run status table `reference/gate-case-rerun.tsv`. `reference/README.md` describes the stored cases,
+settings and sources. No dataset file and no QE source are in the repository.
+
 ## Tolerances against QE at equal settings
 
 | Quantity | Target |
