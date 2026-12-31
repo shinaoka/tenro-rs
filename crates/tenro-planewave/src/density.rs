@@ -29,6 +29,15 @@ struct SlotOwners {
     recv_displs: Vec<usize>,
 }
 
+/// Gathered simulated-rank path for `P_G > 1`.
+///
+/// Known limitation (issue #82, to be fixed or replaced in step 2b.10): every
+/// rank in the column receives and transforms all of the column's bands and
+/// then gives weight 0 to the bands it does not own, so the FFT work is `P_G`
+/// times too large.  The `global_band % pg` weight split can also give one
+/// rank all bands (for example `P_G = P_b = 2` with block size 1).  This path
+/// exists for the simulated ownership tests only and must not become the
+/// step 2b.10 MPI implementation.
 struct GatherState<T: WaveScalar> {
     pg: usize,
     rank_g: usize,
@@ -50,6 +59,11 @@ enum Kernel<T: WaveScalar> {
 }
 
 /// Smooth valence density plan on the coarse and dense boxes.
+///
+/// Accumulation uses the scalar `T`, so `Density<f32>` accumulates in `f32`
+/// (electron-number error around 1e-7).  `docs/performance.md` keeps the
+/// density in `f64`; `f32` is not used in part 2a, and callers that need a
+/// `f64` density use `Density<f64>`.  See issue #82.
 pub struct Density<T: WaveScalar> {
     volume: f64,
     coarse: FftBox,
@@ -286,14 +300,23 @@ impl<T: WaveScalar> Density<T> {
                 actual: weights.len(),
             });
         }
+        let band_owner = psi.band_owner();
+        let rank_b = band_owner.rank_b();
         for (slot, slot_weights) in weights.iter().enumerate() {
-            let expected = psi.band_owner().global_slot(slot).len();
+            let entries = band_owner.global_slot(slot);
+            let expected = entries.len();
             if slot_weights.len() != expected {
                 return Err(PlanewaveError::ShapeMismatch {
                     what: "density weights bands",
                     expected,
                     actual: slot_weights.len(),
                 });
+            }
+            let local = band_owner.local_slot(slot);
+            for (band, (&entry, &weight)) in entries.iter().zip(slot_weights.iter()).enumerate() {
+                if entry.owner == rank_b && weight != 0.0 && local.binary_search(&band).is_err() {
+                    return Err(PlanewaveError::OccupiedBandNotLocal { slot, band });
+                }
             }
         }
         Ok(())

@@ -801,3 +801,367 @@ fn spinor_density_charge_and_magnetization_components() {
         assert!(out.data_slice()[r + 3 * box_len].abs() < 1e-12);
     }
 }
+
+#[test]
+fn compacted_occupied_band_is_a_typed_error() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.0, GSphere::Full, &cell).unwrap());
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let id = slots[0];
+    let coarse = FftBox::new([4, 4, 4]).unwrap();
+    let dense = FftBox::new([4, 4, 4]).unwrap();
+    let grid = ProcessGrid::serial();
+    let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&sphere))], &grid).unwrap());
+    let mut band_map = BandMap::block_cyclic(&[3usize], &grid, 1, false).unwrap();
+    // Keep only global band 1: band 0 is owned by this column and dropped.
+    band_map.compact(0, &[1]).unwrap();
+    let block = WaveBlock::<f64>::zeros(
+        slots.clone(),
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map,
+    )
+    .unwrap();
+    let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), coarse).unwrap());
+    let mut engine = CpuEngine::serial();
+    let mut density = Density::new(
+        &mut engine,
+        cell.volume(),
+        coarse,
+        dense,
+        DenseLayout::serial(),
+        Arc::clone(&grid),
+        slots.clone(),
+        Arc::clone(&g_map),
+        vec![(id, map)],
+        1,
+    )
+    .unwrap();
+    let mut out = RealField::zeros(coarse, 1).unwrap();
+    let err = density
+        .compute_coarse(&mut engine, &block, &[vec![1.0, 0.5, 0.0]], &mut out)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PlanewaveError::OccupiedBandNotLocal { slot: 0, band: 0 }
+        ),
+        "expected OccupiedBandNotLocal, got {err:?}"
+    );
+    // A dropped band with zero weight contributes nothing and is allowed.
+    density
+        .compute_coarse(&mut engine, &block, &[vec![0.0, 0.5, 0.0]], &mut out)
+        .unwrap();
+
+    // With P_b = 2 the weight of a band owned by another column is ignored.
+    // Both columns compact to keep only band 0: rank 1 owns band 1 and keeps
+    // no local bands, but band 0 (owned by rank 0) has nonzero weight on rank
+    // 1 and must not raise there.
+    let sphere_c = Arc::clone(&sphere);
+    let slots_c = slots.clone();
+    let volume = cell.volume();
+    let results = ProcessGrid::run_simulated(1, 2, move |grid| {
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&sphere_c))], &grid)?);
+        let mut band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false)?;
+        band_map.compact(0, &[0])?;
+        let block = WaveBlock::<f64>::zeros(
+            slots_c.clone(),
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map,
+        )?;
+        let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere_c), coarse)?);
+        let mut engine = CpuEngine::serial();
+        let mut density = Density::new(
+            &mut engine,
+            volume,
+            coarse,
+            dense,
+            DenseLayout::serial(),
+            Arc::clone(&grid),
+            slots_c.clone(),
+            Arc::clone(&g_map),
+            vec![(id, map)],
+            1,
+        )?;
+        let mut out = RealField::zeros(coarse, 1)?;
+        density.compute_coarse(&mut engine, &block, &[vec![1.0, 0.0]], &mut out)?;
+        Ok(grid.rank_b())
+    })
+    .unwrap();
+    assert_eq!(results.len(), 2);
+
+    // Dropping every band makes each column report its own owned band.
+    let sphere_c = Arc::clone(&sphere);
+    let slots_c = slots.clone();
+    let results = ProcessGrid::run_simulated(1, 2, move |grid| {
+        let id = KsId { k: 0, spin: 0 };
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&sphere_c))], &grid)?);
+        let mut band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false)?;
+        band_map.compact(0, &[])?;
+        let block = WaveBlock::<f64>::zeros(
+            slots_c.clone(),
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map,
+        )?;
+        let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere_c), coarse)?);
+        let mut engine = CpuEngine::serial();
+        let mut density = Density::new(
+            &mut engine,
+            volume,
+            coarse,
+            dense,
+            DenseLayout::serial(),
+            Arc::clone(&grid),
+            slots_c.clone(),
+            Arc::clone(&g_map),
+            vec![(id, map)],
+            1,
+        )?;
+        let mut out = RealField::zeros(coarse, 1)?;
+        let error = density
+            .compute_coarse(&mut engine, &block, &[vec![1.0, 1.0]], &mut out)
+            .unwrap_err();
+        Ok((grid.rank_b(), error))
+    })
+    .unwrap();
+    for (rank_b, error) in results {
+        assert!(
+            matches!(
+                error,
+                PlanewaveError::OccupiedBandNotLocal { slot: 0, band } if band == rank_b
+            ),
+            "rank {rank_b} must report its own dropped band, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn permuted_g_rows_match_serial_density() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::Full, &cell).unwrap());
+    let spheres = vec![Arc::clone(&sphere)];
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let n_bands = 2;
+    let coeffs = Arc::new(make_coeffs(&spheres, n_bands, 2024));
+    let weights = vec![vec![1.5, 0.5]];
+    let coarse = FftBox::new([6, 6, 6]).unwrap();
+    let dense = FftBox::new([8, 8, 8]).unwrap();
+
+    // Serial reference.
+    let serial_grid = ProcessGrid::serial();
+    let serial_g_map =
+        Arc::new(GMap::partition(&[(slots[0], Arc::clone(&sphere))], &serial_grid).unwrap());
+    let serial_band_map = BandMap::block_cyclic(&[n_bands], &serial_grid, 1, false).unwrap();
+    let serial_block = build_block(
+        &spheres,
+        &slots,
+        &serial_grid,
+        &serial_g_map,
+        &serial_band_map,
+        &coeffs,
+        1,
+        0,
+        0,
+    );
+    let serial_map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), coarse).unwrap());
+    let mut serial_engine = CpuEngine::serial();
+    let mut serial_density = Density::new(
+        &mut serial_engine,
+        cell.volume(),
+        coarse,
+        dense,
+        DenseLayout::serial(),
+        Arc::clone(&serial_grid),
+        slots.clone(),
+        Arc::clone(&serial_g_map),
+        vec![(slots[0], Arc::clone(&serial_map))],
+        1,
+    )
+    .unwrap();
+    let mut ref_coarse = RealField::zeros(coarse, 1).unwrap();
+    let mut ref_dense = RealField::zeros(dense, 1).unwrap();
+    serial_density
+        .compute_coarse(&mut serial_engine, &serial_block, &weights, &mut ref_coarse)
+        .unwrap();
+    serial_density
+        .compute_dense(&mut serial_engine, &serial_block, &weights, &mut ref_dense)
+        .unwrap();
+    let ref_coarse = ref_coarse.data_slice().to_vec();
+    let ref_dense = ref_dense.data_slice().to_vec();
+
+    // P_G = 2, P_b = 1: whole sticks alternate between the two columns, so the
+    // local G rows of each rank are a permuted (interleaved) subset of the
+    // canonical sphere order, not a contiguous block.
+    let sphere_c = Arc::clone(&sphere);
+    let slots_c = slots.clone();
+    let coeffs_c = Arc::clone(&coeffs);
+    let weights_c = weights.clone();
+    let volume = cell.volume();
+    let results = ProcessGrid::run_simulated(2, 1, move |grid| {
+        let id = slots_c[0];
+        let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&sphere_c))], &grid)?);
+        let band_map = BandMap::block_cyclic(&[n_bands], &grid, 1, false)?;
+        let block = build_block(
+            &[Arc::clone(&sphere_c)],
+            &slots_c,
+            &grid,
+            &g_map,
+            &band_map,
+            &coeffs_c,
+            1,
+            0,
+            0,
+        );
+        let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere_c), coarse)?);
+        let mut engine = CpuEngine::serial();
+        let mut density = Density::new(
+            &mut engine,
+            volume,
+            coarse,
+            dense,
+            DenseLayout::serial(),
+            Arc::clone(&grid),
+            slots_c.clone(),
+            Arc::clone(&g_map),
+            vec![(id, map)],
+            1,
+        )?;
+        let mut out_coarse = RealField::zeros(coarse, 1)?;
+        let mut out_dense = RealField::zeros(dense, 1)?;
+        density.compute_coarse(&mut engine, &block, &weights_c, &mut out_coarse)?;
+        density.compute_dense(&mut engine, &block, &weights_c, &mut out_dense)?;
+        Ok((
+            grid.rank_g(),
+            g_map.local_slot(id)?.to_vec(),
+            g_map.owner_slot(id)?.to_vec(),
+            out_coarse.data_slice().to_vec(),
+            out_dense.data_slice().to_vec(),
+        ))
+    })
+    .unwrap();
+    let owner = &results[0].2;
+    let transitions = owner.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    assert!(
+        transitions >= 2,
+        "P_G = 2 split must interleave G rows, got owner sequence {owner:?}"
+    );
+    for rank in &results {
+        let rank_g = rank.0;
+        assert!(!rank.1.is_empty(), "both G columns must own rows");
+        let expected_local: Vec<usize> = owner
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| **o == rank_g)
+            .map(|(g, _)| g)
+            .collect();
+        assert_eq!(rank.1, expected_local, "local G rows are a permuted subset");
+        assert_field_close(&rank.3, &ref_coarse, "permuted-G coarse density");
+        assert_field_close(&rank.4, &ref_dense, "permuted-G dense density");
+    }
+}
+
+#[test]
+fn spinor_density_beyond_one_rank_at_gamma_g0() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.0, GSphere::Full, &cell).unwrap());
+    assert_eq!(sphere.len(), 1);
+    let g0 = sphere.g0_index().unwrap();
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let coarse = FftBox::new([4, 4, 4]).unwrap();
+    let dense = FftBox::new([4, 4, 4]).unwrap();
+    let mut rng = 5150u64;
+    let coeffs: Vec<Vec<[Complex64; 2]>> = vec![
+        (0..2)
+            .map(|_| [random_complex(&mut rng), random_complex(&mut rng)])
+            .collect(),
+    ];
+    let weights = vec![vec![1.5, 0.5]];
+    let volume = cell.volume();
+    let mut expected = [0.0f64; 4];
+    for (band, &weight) in weights[0].iter().enumerate() {
+        let [a, c] = coeffs[0][band];
+        expected[0] += weight * (a.norm_sqr() + c.norm_sqr());
+        expected[1] += weight * 2.0 * (a.re * c.re + a.im * c.im);
+        expected[2] += weight * 2.0 * (a.re * c.im - a.im * c.re);
+        expected[3] += weight * (a.norm_sqr() - c.norm_sqr());
+    }
+    for value in &mut expected {
+        *value /= volume;
+    }
+    let coeffs = Arc::new(coeffs);
+    let weights_c = weights.clone();
+    for (pg, pb) in [(1usize, 1usize), (1, 2), (2, 1), (2, 2)] {
+        let sphere_c = Arc::clone(&sphere);
+        let slots_c = slots.clone();
+        let coeffs_c = Arc::clone(&coeffs);
+        let weights_c = weights_c.clone();
+        let results = ProcessGrid::run_simulated(pg, pb, move |grid| {
+            let id = slots_c[0];
+            let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&sphere_c))], &grid)?);
+            let band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false)?;
+            let local_g = g_map.local_slot(id)?;
+            let local_bands = band_map.local_slot(0);
+            let g_max = local_g.len().max(1);
+            let band_max = local_bands.len().max(1);
+            let mut data = vec![Complex64::new(0.0, 0.0); g_max * 2 * band_max];
+            for (b_idx, &global_band) in local_bands.iter().enumerate() {
+                for (row, &global_g) in local_g.iter().enumerate() {
+                    if global_g == g0 {
+                        let [a, c] = coeffs_c[0][global_band];
+                        data[index(g_max, 2, band_max, row, 0, b_idx, 0)] = a;
+                        data[index(g_max, 2, band_max, row, 1, b_idx, 0)] = c;
+                    }
+                }
+            }
+            let tensor = TypedTensor::from_vec_col_major([g_max, 2, band_max, 1], data)?;
+            let block = WaveBlock::from_data(
+                tensor,
+                slots_c.clone(),
+                GSphere::Full,
+                2,
+                Arc::clone(&grid),
+                Arc::clone(&g_map),
+                band_map,
+            )?;
+            let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere_c), coarse)?);
+            let mut engine = CpuEngine::serial();
+            let mut density = Density::new(
+                &mut engine,
+                volume,
+                coarse,
+                dense,
+                DenseLayout::serial(),
+                Arc::clone(&grid),
+                slots_c.clone(),
+                Arc::clone(&g_map),
+                vec![(id, map)],
+                1,
+            )?;
+            let mut out = RealField::zeros(coarse, 4)?;
+            density.compute_coarse(&mut engine, &block, &weights_c, &mut out)?;
+            Ok(out.data_slice().to_vec())
+        })
+        .unwrap();
+        for out in results {
+            let box_len = coarse.len();
+            for r in 0..box_len {
+                for (comp, &want) in expected.iter().enumerate() {
+                    let got = out[r + box_len * comp];
+                    assert!(
+                        (got - want).abs() < 1e-12,
+                        "spinor G=0 ({pg}x{pb}) comp {comp} at {r}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+}

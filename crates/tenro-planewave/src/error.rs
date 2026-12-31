@@ -116,6 +116,14 @@ pub enum PlanewaveError {
         /// Number of bands in the slot.
         n_bands: usize,
     },
+    /// A band owned by this column has a nonzero weight but is not local,
+    /// for example because compaction removed it.
+    OccupiedBandNotLocal {
+        /// Slot index.
+        slot: usize,
+        /// Global band id.
+        band: usize,
+    },
     /// Slots are not in strictly increasing `(k, spin)` order or repeat.
     InvalidSlots,
     /// A component count is not supported.
@@ -272,6 +280,10 @@ impl fmt::Display for PlanewaveError {
             } => write!(
                 f,
                 "band {band} is out of range for slot {slot} with {n_bands} bands"
+            ),
+            Self::OccupiedBandNotLocal { slot, band } => write!(
+                f,
+                "band {band} of slot {slot} is owned by this column but not local"
             ),
             Self::InvalidSlots => write!(f, "slots must be unique and ordered by (k, spin)"),
             Self::InvalidComponentCount { ncomp } => {
