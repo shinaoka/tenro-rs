@@ -14,6 +14,7 @@ use std::thread;
 use common::random_complex;
 use tenferro_cpu::CpuEngine;
 use tenferro_tensor::{Complex64, TypedTensor};
+use tenro_atomdata::bessel::extended_q_max;
 use tenro_atomdata::synthetic;
 use tenro_crystal::{Atom, Cell};
 use tenro_planewave::atoms::ProjectorTable;
@@ -496,4 +497,216 @@ fn operator_apply_eight_threads_does_not_allocate_after_warmup() {
         h_1t.data_slice(),
         "8-thread H must match 1-thread H bitwise"
     );
+}
+
+#[test]
+fn operator_apply_g_row_split_small_bands_does_not_allocate_at_8_and_12_threads() {
+    // Issue #105: 16 atoms x 18 projectors, n_g large enough that the projector
+    // table exceeds the G-row split table-size floor (4 MiB).  With 8 bands
+    // at 8 and 12 threads, the nonlocal stage must use the G-row split path and
+    // stay allocation-free after warm-up.
+    let species = species_18_projectors();
+    let basis: usize = species
+        .projectors
+        .iter()
+        .map(|channel| 2 * channel.l + 1)
+        .sum();
+    assert_eq!(basis, 18);
+
+    let n_atoms = 16usize;
+    let n_bands = 8usize;
+    let a = 9.0;
+    let mut atoms = Vec::with_capacity(n_atoms);
+    for n2 in 0..2 {
+        for n1 in 0..2 {
+            for n0 in 0..2 {
+                for b in [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]] {
+                    atoms.push(
+                        Atom::new(
+                            [
+                                (n0 as f64 + b[0]) / 2.0,
+                                (n1 as f64 + b[1]) / 2.0,
+                                (n2 as f64 + b[2]) / 2.0,
+                            ],
+                            0,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+    let cell = Cell::new([[a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]], atoms).unwrap();
+    let coarse = FftBox::new([36, 36, 36]).unwrap();
+    let grid = ProcessGrid::serial();
+    let slot = KsId { k: 0, spin: 0 };
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 17.0, GSphere::Full, &cell).unwrap());
+    let n_g = sphere.len();
+    let table_bytes = n_g * n_atoms * basis * std::mem::size_of::<Complex64>();
+    assert!(
+        table_bytes >= (4 << 20),
+        "test shape must exceed the G-row split threshold (n_g={n_g}, table_bytes={table_bytes})"
+    );
+    let entries = vec![(slot, Arc::clone(&sphere))];
+    let g_map = Arc::new(GMap::partition(&entries, &grid).unwrap());
+    let maps = vec![(
+        slot,
+        Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), coarse).unwrap()),
+    )];
+    let reciprocal = *cell.reciprocal();
+    let max_q = sphere
+        .g_vecs()
+        .iter()
+        .map(|&g| {
+            let q = [f64::from(g[0]), f64::from(g[1]), f64::from(g[2])];
+            let q_cart = [
+                q[0] * reciprocal[0][0] + q[1] * reciprocal[1][0] + q[2] * reciprocal[2][0],
+                q[0] * reciprocal[0][1] + q[1] * reciprocal[1][1] + q[2] * reciprocal[2][1],
+                q[0] * reciprocal[0][2] + q[1] * reciprocal[1][2] + q[2] * reciprocal[2][2],
+            ];
+            (q_cart[0] * q_cart[0] + q_cart[1] * q_cart[1] + q_cart[2] * q_cart[2]).sqrt()
+        })
+        .fold(0.0f64, f64::max);
+    let table = ProjectorTable::new(
+        &cell,
+        std::slice::from_ref(&species),
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        &entries,
+        n_atoms,
+        extended_q_max(max_q),
+    )
+    .unwrap();
+    let d_blocks: Vec<Vec<Complex64>> = (0..n_atoms)
+        .map(|atom| hermitian(basis, 301 + atom as u64))
+        .collect();
+    let band_map = BandMap::block_cyclic(&[n_bands], &grid, 1, false).unwrap();
+
+    let mut psi = WaveBlock::<f64>::zeros(
+        vec![slot],
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    let mut rng = 0x1050_5eedu64;
+    for value in psi.data_mut() {
+        *value = random_complex(&mut rng);
+    }
+
+    let mut serial_operator = PlaneWaveOperator::new(
+        CpuEngine::serial(),
+        coarse,
+        &cell,
+        1,
+        potential(coarse),
+        table.clone(),
+        maps.clone(),
+        d_blocks.clone(),
+        1,
+    )
+    .unwrap();
+    let mut h_serial = WaveBlock::<f64>::zeros(
+        vec![slot],
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    serial_operator.apply(&psi, &mut h_serial, None).unwrap();
+
+    for threads in [8usize, 12] {
+        let pool = tenferro_cpu::Pool::builder()
+            .threads(threads)
+            .build()
+            .unwrap();
+        let engine = CpuEngine::try_new(pool).unwrap();
+        assert_eq!(engine.num_threads(), threads);
+        let mut operator = PlaneWaveOperator::new(
+            engine,
+            coarse,
+            &cell,
+            1,
+            potential(coarse),
+            table.clone(),
+            maps.clone(),
+            d_blocks.clone(),
+            1,
+        )
+        .unwrap();
+        let shared_engine = operator.engine();
+        let mut h = WaveBlock::<f64>::zeros(
+            vec![slot],
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map.clone(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            operator.apply(&psi, &mut h, None).unwrap();
+        }
+        let untimed_allocs = measure_with_engine(&shared_engine, || {
+            operator.apply(&psi, &mut h, None).unwrap();
+        });
+        assert_eq!(
+            untimed_allocs, 0,
+            "{threads}-thread G-row split apply allocated after warm-up"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            operator.nonlocal_g_row_split_taken(),
+            "{threads}-thread G-row split path was not taken"
+        );
+        operator.enable_stage_timing();
+        let timed_allocs = measure_with_engine(&shared_engine, || {
+            operator.apply(&psi, &mut h, None).unwrap();
+        });
+        assert_eq!(
+            timed_allocs, 0,
+            "{threads}-thread timed G-row split apply allocated after warm-up"
+        );
+        let timings = operator.take_stage_timings().unwrap();
+        assert!(timings.nonlocal_ns > 0);
+        assert!(timings.nonlocal_projection_ns > 0);
+        assert!(timings.nonlocal_d_ns > 0);
+        assert!(timings.nonlocal_back_projection_ns > 0);
+
+        let mut h_repeat = WaveBlock::<f64>::zeros(
+            vec![slot],
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map.clone(),
+        )
+        .unwrap();
+        operator.apply(&psi, &mut h_repeat, None).unwrap();
+        assert_eq!(
+            h.data_slice(),
+            h_repeat.data_slice(),
+            "repeated {threads}-thread G-row split apply calls must be bitwise identical"
+        );
+
+        let scale = h_serial
+            .data_slice()
+            .iter()
+            .map(|value| value.norm())
+            .fold(1.0f64, f64::max);
+        let max_err = h
+            .data_slice()
+            .iter()
+            .zip(h_serial.data_slice())
+            .map(|(actual, expected)| (*actual - *expected).norm())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err <= 1.0e-12 * scale,
+            "{threads}-thread G-row split mismatch: max_err={max_err:e}, scale={scale:e}"
+        );
+    }
 }

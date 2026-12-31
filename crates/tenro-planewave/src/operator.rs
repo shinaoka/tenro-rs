@@ -131,12 +131,71 @@ impl<T: WaveScalar> ChunkData<T> {
 /// Kept as a stack-allocated slot bound so task dispatch never heap-allocates.
 const MAX_NONLOCAL_TASKS: usize = 256;
 
+/// Minimum projector-table footprint (bytes) for the G-row split fallback.
+///
+/// Below this the table is small enough to stay cache-resident and the
+/// band-parallel path avoids the split's extra partial reductions and staging
+/// add.  Measured on evo against the band-parallel path, the split was as fast
+/// or faster from about 4 MiB upward (a `45^3` box, `n_g = 5,497`, 4 atoms x 18
+/// projectors table is 6.3 MB (6.0 MiB); the `132^3` box, `n_g = 103,379`, 8
+/// atoms x 18 projectors table is 238 MB (227 MiB) and spills L3).
+const NONLOCAL_G_SPLIT_MIN_TABLE_BYTES: usize = 4 << 20;
+
+/// Upper limit on the per-worker staging buffers (bytes) of the G-row split.
+///
+/// The staging buffers hold a second copy of the H block (`n_g * spinor *
+/// n_bands` elements), so this caps them at about 1 GiB, reached at 640 bands
+/// for the `132^3` box with one spinor component.
+const NONLOCAL_G_SPLIT_MAX_STAGING_BYTES: usize = 1 << 30;
+
+/// Measured band limit for the G-row split against the band-parallel path.
+///
+/// On evo, `132^3` box, `n_g = 103,379`, 8 atoms x 18 projectors, the split was
+/// faster than band-parallel from 8 through 256 bands at 8 threads, while at
+/// 12 threads it stayed faster through the staging-memory cap at 640 bands.
+/// Fewer threads get a proportionally smaller limit.
+fn nonlocal_g_split_max_bands(threads: usize) -> usize {
+    if threads <= 1 {
+        0
+    } else if threads <= 8 {
+        threads.saturating_mul(32).min(256)
+    } else {
+        640
+    }
+}
+
+/// Whether the nonlocal stage should split the local G rows across workers
+/// instead of splitting the bands.
+fn nonlocal_split_g_rows(
+    threads: usize,
+    n_bands: usize,
+    n_g: usize,
+    total_projectors: usize,
+    spinor: usize,
+    elem_bytes: usize,
+) -> bool {
+    if threads <= 1 || n_g == 0 || total_projectors == 0 || spinor == 0 {
+        return false;
+    }
+    let table_bytes = n_g
+        .saturating_mul(total_projectors)
+        .saturating_mul(elem_bytes);
+    let staging_bytes = n_g
+        .saturating_mul(spinor)
+        .saturating_mul(n_bands)
+        .saturating_mul(elem_bytes);
+    table_bytes >= NONLOCAL_G_SPLIT_MIN_TABLE_BYTES
+        && staging_bytes <= NONLOCAL_G_SPLIT_MAX_STAGING_BYTES
+        && n_bands <= nonlocal_g_split_max_bands(threads)
+}
+
 type NonlocalTaskSlot<'a, T> = Option<(&'a mut NonlocalWorker<T>, &'a mut [Complex<T>])>;
 
 struct NonlocalWorker<T: WaveScalar> {
     engine: CpuEngine,
     p_buf: Vec<Complex<T>>,
     x_buf: Vec<Complex<T>>,
+    h_part: Vec<Complex<T>>,
     err: Option<PlanewaveError>,
 }
 
@@ -146,6 +205,7 @@ impl<T: WaveScalar> NonlocalWorker<T> {
             engine: CpuEngine::serial(),
             p_buf: Vec::new(),
             x_buf: Vec::new(),
+            h_part: Vec::new(),
             err: None,
         }
     }
@@ -170,8 +230,12 @@ pub struct PlaneWaveOperator<T: WaveScalar> {
     kernel: LocalKernel<T>,
     nonlocal_workers: Vec<NonlocalWorker<T>>,
     nonlocal_shares: Vec<usize>,
+    p_full_buf: Vec<Complex<T>>,
+    x_full_buf: Vec<Complex<T>>,
     reduce_buf: Vec<f64>,
     stage_timer: Option<StageTimer>,
+    #[cfg(debug_assertions)]
+    nonlocal_g_row_split: bool,
 }
 
 fn validate_potential<T: WaveScalar>(
@@ -566,8 +630,12 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             kernel,
             nonlocal_workers,
             nonlocal_shares,
+            p_full_buf: Vec::new(),
+            x_full_buf: Vec::new(),
             reduce_buf: Vec::new(),
             stage_timer: None,
+            #[cfg(debug_assertions)]
+            nonlocal_g_row_split: false,
         })
     }
 
@@ -595,6 +663,14 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
     /// call, or `None` when timing is disabled.
     pub fn take_stage_timings(&mut self) -> Option<StageTimings> {
         self.stage_timer.as_ref().map(StageTimer::take)
+    }
+
+    /// Test-only path marker: whether the last nonlocal stage took the G-row
+    /// split path.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn nonlocal_g_row_split_taken(&self) -> bool {
+        self.nonlocal_g_row_split
     }
 
     /// Coarse wavefunction box.
@@ -798,13 +874,21 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             kinetic: _,
             nonlocal_workers,
             nonlocal_shares,
+            p_full_buf,
+            x_full_buf,
             reduce_buf,
             engine,
             stage_timer,
+            #[cfg(debug_assertions)]
+            nonlocal_g_row_split,
             ..
         } = self;
         let mut engine = engine.borrow_mut();
         let timer_ref = stage_timer.as_ref();
+        #[cfg(debug_assertions)]
+        {
+            *nonlocal_g_row_split = false;
+        }
         let band_stride = g_max * spinor;
         let psi_band_stride = band_stride as isize;
         let max_tasks = nonlocal_workers.len().min(MAX_NONLOCAL_TASKS);
@@ -834,6 +918,180 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             let slot_len = band_stride * n_bands;
             let psi_slot = &psi_data[slot_offset_base..slot_offset_base + slot_len];
             let h_slot = &mut h_data[slot_offset_base..slot_offset_base + slot_len];
+
+            let split_g = tasks > 1
+                && nonlocal_split_g_rows(
+                    max_tasks,
+                    n_bands,
+                    n_g,
+                    *total_projectors,
+                    spinor,
+                    std::mem::size_of::<Complex<T>>(),
+                );
+            if split_g {
+                #[cfg(debug_assertions)]
+                {
+                    *nonlocal_g_row_split = true;
+                }
+                let g_tasks = max_tasks.min(n_g);
+                let p_len = total_projectors
+                    .checked_mul(spinor)
+                    .and_then(|value| value.checked_mul(n_bands))
+                    .ok_or(PlanewaveError::BoxOverflow)?;
+                if p_full_buf.len() < p_len {
+                    p_full_buf.resize(p_len, Complex::new(T::zero(), T::zero()));
+                }
+                if x_full_buf.len() < p_len {
+                    x_full_buf.resize(p_len, Complex::new(T::zero(), T::zero()));
+                }
+
+                // Phase 1: partial P = B^H psi over each worker's G-row range.
+                for worker in nonlocal_workers[..g_tasks].iter_mut() {
+                    worker.err = None;
+                }
+                let shares_ref = &nonlocal_shares[..g_tasks];
+                let worker_slots = &mut nonlocal_workers[..g_tasks];
+                let chunks_ref: &[ChunkData<T>] = chunks;
+                let total_proj = *total_projectors;
+                let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
+                    exec.token()
+                        .fork_sized_slots(shares_ref, worker_slots, |task, worker, _child| {
+                            let g_start = task * n_g / g_tasks;
+                            let g_end = (task + 1) * n_g / g_tasks;
+                            if let Err(error) = nonlocal_g_split_project(
+                                worker,
+                                chunks_ref,
+                                total_proj,
+                                table_slot,
+                                n_g,
+                                g_max,
+                                spinor,
+                                psi_band_stride,
+                                psi_slot,
+                                n_bands,
+                                g_start,
+                                g_end,
+                                task,
+                                timer_ref,
+                            ) {
+                                worker.err = Some(error);
+                            }
+                        })
+                        .map_err(PlanewaveError::ThreadPool)?;
+                    Ok(())
+                });
+                result.map_err(PlanewaveError::Tensor)??;
+                for worker in nonlocal_workers[..g_tasks].iter_mut() {
+                    if let Some(error) = worker.err.take() {
+                        return Err(error);
+                    }
+                }
+                // Sum the worker partials in fixed worker order into the
+                // canonical [atom][band][spinor][basis] layout.
+                let reduce_start = timer_ref.map(|_| Instant::now());
+                p_full_buf[..p_len].copy_from_slice(&nonlocal_workers[0].p_buf[..p_len]);
+                for worker in nonlocal_workers[1..g_tasks].iter() {
+                    for (dst, src) in p_full_buf[..p_len].iter_mut().zip(&worker.p_buf[..p_len]) {
+                        *dst = cadd(*dst, *src);
+                    }
+                }
+                if let (Some(timer), Some(start)) = (timer_ref, reduce_start) {
+                    timer.add_nonlocal_stage_all(
+                        STAGE_NONLOCAL_PROJECTION,
+                        start.elapsed().as_nanos() as u64,
+                    );
+                }
+
+                // Phase 2: sum P over the G-sharing ranks of the process column.
+                if pg > 1 {
+                    let reduce_len = p_len.checked_mul(2).ok_or(PlanewaveError::BoxOverflow)?;
+                    if reduce_buf.len() < reduce_len {
+                        reduce_buf.resize(reduce_len, 0.0);
+                    }
+                    for (index, value) in p_full_buf[..p_len].iter().enumerate() {
+                        reduce_buf[2 * index] = value.re.to_f64();
+                        reduce_buf[2 * index + 1] = value.im.to_f64();
+                    }
+                    grid.column()
+                        .all_reduce_sum_f64(&mut reduce_buf[..reduce_len])?;
+                    for (index, value) in p_full_buf[..p_len].iter_mut().enumerate() {
+                        *value = Complex::new(
+                            T::from_f64(reduce_buf[2 * index]),
+                            T::from_f64(reduce_buf[2 * index + 1]),
+                        );
+                    }
+                }
+
+                // Phase 3: X = D P, then H psi += B X over each G-row range.
+                let d_start = timer_ref.map(|_| Instant::now());
+                nonlocal_apply_d(
+                    &mut nonlocal_workers[0].engine,
+                    chunks,
+                    d_blocks,
+                    spinor,
+                    n_bands,
+                    &p_full_buf[..p_len],
+                    &mut x_full_buf[..p_len],
+                )?;
+                if let (Some(timer), Some(start)) = (timer_ref, d_start) {
+                    timer.add_nonlocal_stage_all(
+                        STAGE_NONLOCAL_D,
+                        start.elapsed().as_nanos() as u64,
+                    );
+                }
+                for worker in nonlocal_workers[..g_tasks].iter_mut() {
+                    worker.err = None;
+                }
+                let shares_ref = &nonlocal_shares[..g_tasks];
+                let worker_slots = &mut nonlocal_workers[..g_tasks];
+                let chunks_ref: &[ChunkData<T>] = chunks;
+                let x_ref: &[Complex<T>] = &x_full_buf[..p_len];
+                let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
+                    exec.token()
+                        .fork_sized_slots(shares_ref, worker_slots, |task, worker, _child| {
+                            let g_start = task * n_g / g_tasks;
+                            let g_end = (task + 1) * n_g / g_tasks;
+                            if let Err(error) = nonlocal_g_split_back(
+                                worker, chunks_ref, table_slot, spinor, x_ref, n_bands, g_start,
+                                g_end, task, timer_ref,
+                            ) {
+                                worker.err = Some(error);
+                            }
+                        })
+                        .map_err(PlanewaveError::ThreadPool)?;
+                    Ok(())
+                });
+                result.map_err(PlanewaveError::Tensor)??;
+                for worker in nonlocal_workers[..g_tasks].iter_mut() {
+                    if let Some(error) = worker.err.take() {
+                        return Err(error);
+                    }
+                }
+                let accum_start = timer_ref.map(|_| Instant::now());
+                for (task, worker) in nonlocal_workers[..g_tasks].iter().enumerate() {
+                    let g_start = task * n_g / g_tasks;
+                    let g_end = (task + 1) * n_g / g_tasks;
+                    let g_count = g_end - g_start;
+                    let part = &worker.h_part[..g_count * spinor * n_bands];
+                    for band in 0..n_bands {
+                        for spin_axis in 0..spinor {
+                            let src_off = g_count * (spin_axis + spinor * band);
+                            let dst_off = g_start + g_max * (spin_axis + spinor * band);
+                            for row in 0..g_count {
+                                h_slot[dst_off + row] =
+                                    cadd(h_slot[dst_off + row], part[src_off + row]);
+                            }
+                        }
+                    }
+                }
+                if let (Some(timer), Some(start)) = (timer_ref, accum_start) {
+                    timer.add_nonlocal_stage_all(
+                        STAGE_NONLOCAL_BACK_PROJECTION,
+                        start.elapsed().as_nanos() as u64,
+                    );
+                }
+                continue;
+            }
 
             if pg == 1 {
                 if n_g == 0 {
@@ -1814,6 +2072,259 @@ fn nonlocal_back_band_range<T: WaveScalar>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn nonlocal_g_split_project<T: WaveScalar>(
+    worker: &mut NonlocalWorker<T>,
+    chunks: &[ChunkData<T>],
+    total_projectors: usize,
+    table_slot: usize,
+    n_g: usize,
+    g_max: usize,
+    spinor: usize,
+    psi_band_stride: isize,
+    psi_slot: &[Complex<T>],
+    count: usize,
+    g_start: usize,
+    g_end: usize,
+    task: usize,
+    timer: Option<&StageTimer>,
+) -> Result<(), PlanewaveError> {
+    let p_len = total_projectors
+        .checked_mul(spinor)
+        .and_then(|value| value.checked_mul(count))
+        .ok_or(PlanewaveError::BoxOverflow)?;
+    if worker.p_buf.len() < p_len {
+        worker
+            .p_buf
+            .resize(p_len, Complex::new(T::zero(), T::zero()));
+    }
+    worker.p_buf[..p_len].fill(Complex::new(T::zero(), T::zero()));
+    let g_count = g_end - g_start;
+    if n_g == 0 || g_count == 0 {
+        return Ok(());
+    }
+    let mut stage_ns = [0u64; NONLOCAL_STAGES];
+    let timed = timer.is_some();
+    let mut atom_off = 0usize;
+    for chunk in chunks.iter() {
+        let chunk_slice = chunk.slot_slice(table_slot)?;
+        let chunk_g_max = chunk.g_max;
+        let mut col_offset = 0usize;
+        for &n_basis in &chunk.atom_basis {
+            let rows = n_basis * spinor;
+            let seg_len = rows * count;
+            if n_basis > 0 {
+                let stage_start = timed.then(Instant::now);
+                for spin_axis in 0..spinor {
+                    T::gemm_into(
+                        &mut worker.engine,
+                        [g_count, n_basis],
+                        [1, chunk_g_max as isize],
+                        (col_offset * chunk_g_max + g_start) as isize,
+                        chunk_slice,
+                        [g_count, count],
+                        [1, psi_band_stride],
+                        (g_max * spin_axis + g_start) as isize,
+                        psi_slot,
+                        [n_basis, count],
+                        [1, rows as isize],
+                        (atom_off + n_basis * spin_axis) as isize,
+                        &mut worker.p_buf[..p_len],
+                        0,
+                        0,
+                        true,
+                        false,
+                    )?;
+                }
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_PROJECTION] += start.elapsed().as_nanos() as u64;
+                }
+            }
+            atom_off += seg_len;
+            col_offset += n_basis;
+        }
+    }
+    debug_assert_eq!(atom_off, p_len);
+    if let Some(timer) = timer {
+        timer.add_nonlocal_stages(task, &stage_ns);
+    }
+    Ok(())
+}
+
+fn nonlocal_apply_d<T: WaveScalar>(
+    engine: &mut CpuEngine,
+    chunks: &[ChunkData<T>],
+    d_blocks: &[Vec<Complex<T>>],
+    spinor: usize,
+    count: usize,
+    p_buf: &[Complex<T>],
+    x_buf: &mut [Complex<T>],
+) -> Result<(), PlanewaveError> {
+    let mut atom_off = 0usize;
+    let mut atom_index = 0usize;
+    for chunk in chunks.iter() {
+        for &n_basis in &chunk.atom_basis {
+            let rows = n_basis * spinor;
+            let seg_len = rows * count;
+            if rows > 0 && count > 0 {
+                let d_block = d_blocks
+                    .get(atom_index)
+                    .ok_or(PlanewaveError::ShapeMismatch {
+                        what: "D block count",
+                        expected: atom_index + 1,
+                        actual: d_blocks.len(),
+                    })?;
+                let p_seg = &p_buf[atom_off..atom_off + seg_len];
+                let x_seg = &mut x_buf[atom_off..atom_off + seg_len];
+                T::gemm_into(
+                    engine,
+                    [rows, rows],
+                    [1, rows as isize],
+                    0,
+                    d_block,
+                    [rows, count],
+                    [1, rows as isize],
+                    0,
+                    p_seg,
+                    [rows, count],
+                    [1, rows as isize],
+                    0,
+                    x_seg,
+                    1,
+                    0,
+                    false,
+                    false,
+                )?;
+            }
+            atom_off += seg_len;
+            atom_index += 1;
+        }
+    }
+    debug_assert_eq!(atom_off, p_buf.len());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nonlocal_g_split_back<T: WaveScalar>(
+    worker: &mut NonlocalWorker<T>,
+    chunks: &[ChunkData<T>],
+    table_slot: usize,
+    spinor: usize,
+    x_buf: &[Complex<T>],
+    count: usize,
+    g_start: usize,
+    g_end: usize,
+    task: usize,
+    timer: Option<&StageTimer>,
+) -> Result<(), PlanewaveError> {
+    let g_count = g_end - g_start;
+    let part_len = g_count * spinor * count;
+    if worker.h_part.len() < part_len {
+        worker
+            .h_part
+            .resize(part_len, Complex::new(T::zero(), T::zero()));
+    }
+    worker.h_part[..part_len].fill(Complex::new(T::zero(), T::zero()));
+    if g_count == 0 {
+        return Ok(());
+    }
+    let mut stage_ns = [0u64; NONLOCAL_STAGES];
+    let timed = timer.is_some();
+    let mut atom_off = 0usize;
+    for chunk in chunks.iter() {
+        let chunk_slice = chunk.slot_slice(table_slot)?;
+        let chunk_g_max = chunk.g_max;
+        let mut col_offset = 0usize;
+        for &n_basis in &chunk.atom_basis {
+            let rows = n_basis * spinor;
+            let seg_len = rows * count;
+            if n_basis > 0 {
+                let stage_start = timed.then(Instant::now);
+                for spin_axis in 0..spinor {
+                    T::gemm_into(
+                        &mut worker.engine,
+                        [g_count, n_basis],
+                        [1, chunk_g_max as isize],
+                        (col_offset * chunk_g_max + g_start) as isize,
+                        chunk_slice,
+                        [n_basis, count],
+                        [1, rows as isize],
+                        (atom_off + n_basis * spin_axis) as isize,
+                        x_buf,
+                        [g_count, count],
+                        [1, (g_count * spinor) as isize],
+                        (g_count * spin_axis) as isize,
+                        &mut worker.h_part[..part_len],
+                        1,
+                        0,
+                        false,
+                        true,
+                    )?;
+                }
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] += start.elapsed().as_nanos() as u64;
+                }
+            }
+            atom_off += seg_len;
+            col_offset += n_basis;
+        }
+    }
+    if let Some(timer) = timer {
+        timer.add_nonlocal_stages(task, &stage_ns);
+    }
+    Ok(())
+}
+
 fn maps_from_table(map_table: BTreeMap<KsId, Arc<SphereBoxMap>>) -> Vec<(KsId, Arc<SphereBoxMap>)> {
     map_table.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nonlocal_split_g_rows;
+
+    #[test]
+    fn g_row_split_choice_matches_measured_crossover() {
+        let elem = 16usize;
+        let n_g = 103_379usize;
+        let projectors = 8 * 18usize;
+
+        // One thread never uses the fallback.
+        assert!(!nonlocal_split_g_rows(1, 8, n_g, projectors, 1, elem));
+        // A table below the 4 MiB floor stays on the band-parallel path.
+        assert!(!nonlocal_split_g_rows(8, 8, 2_000, 4 * 18, 1, elem));
+        assert!(!nonlocal_split_g_rows(12, 8, 2_000, 4 * 18, 1, elem));
+        // A 6.3 MB (6.0 MiB) table is above the floor and uses the split.
+        assert!(nonlocal_split_g_rows(8, 8, 5_497, 4 * 18, 1, elem));
+        assert!(nonlocal_split_g_rows(12, 8, 5_497, 4 * 18, 1, elem));
+
+        // 132^3, n_g = 103,379, 8 atoms x 18 projectors: 238 MB (227 MiB).
+        // 8 threads: split through 256 bands, band-parallel from 257.
+        assert!(nonlocal_split_g_rows(8, 8, n_g, projectors, 1, elem));
+        assert!(nonlocal_split_g_rows(8, 256, n_g, projectors, 1, elem));
+        assert!(!nonlocal_split_g_rows(8, 257, n_g, projectors, 1, elem));
+        assert!(!nonlocal_split_g_rows(8, 640, n_g, projectors, 1, elem));
+        // 12 threads: split through the 640-band staging cap.
+        assert!(nonlocal_split_g_rows(12, 8, n_g, projectors, 1, elem));
+        assert!(nonlocal_split_g_rows(12, 256, n_g, projectors, 1, elem));
+        assert!(nonlocal_split_g_rows(12, 640, n_g, projectors, 1, elem));
+        assert!(!nonlocal_split_g_rows(12, 641, n_g, projectors, 1, elem));
+
+        // 64 atoms x 18 projectors at 32 and 48 bands use the split at 8 and 12
+        // threads.
+        let projectors64 = 64 * 18usize;
+        assert!(nonlocal_split_g_rows(8, 32, n_g, projectors64, 1, elem));
+        assert!(nonlocal_split_g_rows(8, 48, n_g, projectors64, 1, elem));
+        assert!(nonlocal_split_g_rows(12, 32, n_g, projectors64, 1, elem));
+        assert!(nonlocal_split_g_rows(12, 48, n_g, projectors64, 1, elem));
+
+        // The staging-memory cap is about 1 GiB: spinor 2 at 400 bands exceeds
+        // it even below the 640-band limit.
+        assert!(!nonlocal_split_g_rows(12, 400, n_g, projectors, 2, elem));
+        assert!(nonlocal_split_g_rows(12, 300, n_g, projectors, 2, elem));
+
+        // 2 threads: the limit is 64 bands; the pg > 1 test's 2 bands use it.
+        assert!(nonlocal_split_g_rows(2, 2, n_g, projectors, 1, elem));
+        assert!(!nonlocal_split_g_rows(2, 65, n_g, projectors, 1, elem));
+    }
 }

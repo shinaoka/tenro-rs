@@ -109,6 +109,15 @@ impl StageTimer {
         }
     }
 
+    pub(crate) fn add_nonlocal_stage_all(&self, stage: usize, ns: u64) {
+        if stage >= NONLOCAL_STAGES {
+            return;
+        }
+        for slot in &self.nonlocal_workers {
+            slot[stage].fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn add_nonlocal(&self, ns: u64) {
         self.nonlocal_ns.fetch_add(ns, Ordering::Relaxed);
     }
