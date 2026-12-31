@@ -257,7 +257,9 @@ columns and no physics. The first candidate also defines the single-node and the
 
 Early SCF steps may run the wavefunctions in f32, as SIRIUS does (`fp32_to_fp64_rms`), while the density, the
 on-site terms and the energies stay in f64. The final steps are always f64. The kernels are therefore generic
-over the real type.
+over the real type. In the current part-2a code `Density<T>` accumulates in `T`, so `Density<f32>` accumulates
+the density in f32 (issue #82); f32 is not used in the serial 2a path, and `Density<f64>` is the path that
+keeps the density in f64.
 
 ## Gates
 

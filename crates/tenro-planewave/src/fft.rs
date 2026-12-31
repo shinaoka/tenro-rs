@@ -531,7 +531,9 @@ impl<T: WaveScalar> WavefunctionFft<T> {
     /// `[n0, n1, n2, ncomp]` with `ncomp = 1` (charge) or, for spinors,
     /// `ncomp = 4` in the order `(charge, m_x, m_y, m_z)`. The output is added
     /// to `rho`; no `1/Ω` factor is applied here. Partial sums are taken per
-    /// worker and added in fixed worker order.
+    /// worker and added in fixed worker order. Accumulation is in `T`, so with
+    /// `T = f32` the density is accumulated in `f32` (issue #82; `f32` is not
+    /// used in part 2a and `docs/performance.md` keeps the density in `f64`).
     pub fn accumulate_density(
         &mut self,
         engine: &mut CpuEngine,

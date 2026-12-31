@@ -689,6 +689,13 @@ impl BandMap {
 
     /// Compact the local list of a slot to the kept global band ids owned by
     /// this column. Global ids and the global table are preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid slot or band id error for an out-of-range slot or
+    /// kept band.  Dropping an occupied band is not itself an error here, but a
+    /// later [`crate::density::Density::compute_coarse`] with nonzero weight
+    /// for that band returns [`PlanewaveError::OccupiedBandNotLocal`].
     pub fn compact(&mut self, slot: usize, keep: &[usize]) -> Result<(), PlanewaveError> {
         let entries = self.global.get(slot).ok_or(PlanewaveError::InvalidSlot {
             slot,
