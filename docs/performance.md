@@ -309,6 +309,21 @@ TENRO_REFERENCE_DIR=$HOME/work/tenro-ref/p68.3 \
 cargo run --release -p tenro-planewave --example time_h -- --threads 8 --warmup 2 --iters 10
 ```
 
+### Timing driver for H on the size-M cell (issue #93)
+
+`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; `S = 1` is the current norm-conserving operator path. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1 thread and 0 at 8 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98).
+
+```sh
+python3 scripts/fetch-datasets.py --only si-paw-pbe
+cargo run --release -p tenro-planewave --example time_h_large -- --threads 1 --warmup 1 --iters 3
+cargo run --release -p tenro-planewave --example time_h_large -- --threads 8 --warmup 1 --iters 3
+python3 scripts/write-large-h-case-inputs.py --workdir $HOME/work/tenro-ref/size-m-128
+$HOME/.cache/tenro/reference/sirius/install/bin/sirius.scf \
+  --input=$HOME/work/tenro-ref/size-m-128/sirius/sirius.json
+```
+
+`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is an SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` does not exist yet (the driver rejects GGA/PBE input and has no timing code).
+
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 
 The committed example `crates/tenro-planewave/examples/bench_fft_h.rs` separates empty-column skipping from the `tenferro-fft` backend (RustFFT vs optional FFTW through `tenferro-fft/fftw`) on one thread (`CpuEngine::serial()`, no pool inside the transform) for the 27³ `stage2-gate-nc-lda` box (2-atom diamond Si, 537 plane waves) and the 132³ size-M box (128-atom 4×4×4 diamond Si supercell, 50 Ry, 103,379 plane waves, as in #93). Both boxes are constructed in-memory so the command runs unchanged on `evo` and `evo2` without dataset files:

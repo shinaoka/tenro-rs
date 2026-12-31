@@ -9,6 +9,8 @@
 | 3 | Whole calculations against QE | `tenro` | nightly |
 | 4 | Speed and memory gates | benchmark programs | on the reference machine, for changes of kernels |
 
+`crates/tenro-planewave/tests/alloc.rs` can fail spuriously (4 allocations instead of 0): the count is process-wide, and the extra allocations are probably from another thread (not traced); tracked in issue #99.
+
 Level 1 uses synthetic datasets with Gaussian radial functions. The Python scripts of the book (`check_paw_design.py`) contain such a model for both PAW
 conventions; the same numbers are used as first tests in Rust.
 
