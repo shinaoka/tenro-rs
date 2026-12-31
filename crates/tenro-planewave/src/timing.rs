@@ -9,7 +9,7 @@ pub(crate) const STAGE_LOCAL_POTENTIAL: usize = 2;
 pub(crate) const STAGE_FFT_BACKWARD: usize = 3;
 pub(crate) const STAGE_SCATTER: usize = 4;
 
-/// Per-stage wall-clock times of one [`crate::PlaneWaveOperator::apply`] call,
+/// Per-stage wall-clock times of one [`crate::BlockOperator::apply`] call,
 /// in nanoseconds.
 ///
 /// The stages are the local-part gather (sphere to box), the forward 3D FFT
