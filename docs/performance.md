@@ -322,7 +322,7 @@ $HOME/.cache/tenro/reference/sirius/install/bin/sirius.scf \
   --input=$HOME/work/tenro-ref/size-m-128/sirius/sirius.json
 ```
 
-`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is an SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` does not exist yet (the driver rejects GGA/PBE input and has no timing code), and the driver that times H and S on a given block is tracked in issue #102.
+`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is an SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` does not exist yet (the driver rejects GGA/PBE input and has no timing code).
 
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 
