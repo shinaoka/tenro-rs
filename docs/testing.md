@@ -61,7 +61,9 @@ programs to the same limit is shown instead.
 
 ### Silicon norm-conserving UPF projector cutoff (step 2a.8)
 
-`Si.pw-mt_fhi.UPF` has `cutoff_radius_index="345"` on its three projector tables while the beta values are still nonzero at index 345 and exactly zero from index 346. The unmodified file misses the 0.01 mRy/atom total-energy target against QE 7.6 at equal settings (tenro -7.3067916346 Ha vs QE -14.61337023 Ry = -7.3066851150 Ha per two-atom cell, difference -0.1065 mRy/atom). The cause is how the end of the projectors at `cutoff_radius_index` is treated, not the local potential (`VlocTable` matches Simpson quadrature on refined meshes to ~1e-8 Ha) and not Ewald. Black-box runs on modified copies of the UPF:
+`Si.pw-mt_fhi.UPF` has `pseudo_type="SL"`, `mesh_size="495"`, `number_of_proj="3"`, `l_max="3"`, `l_local="2"` and `core_correction="F"`. `PP_MESH` describes a 495-point logarithmic grid (`dx = 0.0243998868`, `rmax = 76.6549`, `PP_RAB = r * dx`). Each of the three `PP_BETA.i` tables has `size="495"`, `cutoff_radius_index="345"` and `cutoff_radius="1.9725555241"` (`= r[345]`), with nonzero values through index 345 and exact zeros from index 346. The UPF description therefore has a valid longer radial mesh and a projector whose support ends at index 345; the local potential table is separate.
+
+The unmodified file misses the 0.01 mRy/atom total-energy target against QE 7.6 at equal settings (tenro -7.3067916346 Ha vs QE -14.61337023 Ry = -7.3066851150 Ha per two-atom cell, difference -0.1065 mRy/atom). The cause is how the end of the projectors at `cutoff_radius_index` is treated: tenro transforms the projector on the full mesh, including the step from the last nonzero point at index 345 to zero at 346, while QE/DFTK truncate the projector at the cutoff index and exclude that step on the unmodified file. It is not the local potential (`VlocTable` matches Simpson quadrature on refined meshes to ~1e-8 Ha), not Ewald, and not a radial-table interpolation difference of the local potential. Black-box runs on modified copies of the UPF:
 
 | UPF | tenro (Ha) | QE (Ha) | tenro - QE (mRy/atom) |
 |---|---:|---:|---:|
@@ -70,9 +72,22 @@ programs to the same limit is shown instead.
 | 4x radial mesh | -7.3067332597 | -7.306694075 | -0.0392 |
 | 8x radial mesh | -7.3067148969 | -7.306694070 | -0.0208 |
 | original mesh, cutoff index 375 (added beta values all zero) | -7.3067916346 | -7.306802855 | +0.0112 |
-| 4x mesh, same cutoff radius as index 375 (index 1497) | -7.3067911007 | -7.306791110 | +0.00001 |
+| 4x mesh, same cutoff radius as index 375 (cutoff index 1497) | -7.3067911007 | -7.306791110 | +0.00001 |
 
-With cutoff index 345 tenro approaches QE's limit only at first order in the mesh spacing; moving the cutoff out makes the two codes agree to about 1e-8 Ha (Ha-level agreement). The tolerance is unchanged; the maintainer decides whether this meets the criterion. Eigenvalues relative to the highest occupied level agree with QE within QE's 0.1 meV print precision (absolute offset about 0.27 meV).
+DFTK v0.8.2 (Julia 1.13.1, same 537 plane waves, 27^3 FFT grid, Gamma, fixed occupations, LDA-PW, Ecut 12.5 Ha = 25 Ry; UPF copies with only `pseudo_type` changed `SL` -> `NC` for the DFTK reader, numerical tables identical) term by term against tenro on the original, cutoff-375 and 4x-mesh copies (`local` for DFTK is `AtomicLocal + PspCorrection`; differences in mRy/atom):
+
+| Term | orig tenro (Ha) | orig DFTK (Ha) | orig diff | 375 tenro (Ha) | 375 DFTK (Ha) | 375 diff | 4x tenro (Ha) | 4x DFTK (Ha) | 4x diff |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| kinetic | 4.1098290912 | 4.1098149177 | +0.01417 | 4.1098290912 | 4.1098321212 | -0.00303 | 4.1098290396 | 4.1098290372 | +0.000002 |
+| nonlocal | 1.6159691312 | 1.6159731900 | -0.00406 | 1.6159691312 | 1.6159677780 | +0.00135 | 1.6159691399 | 1.6159691266 | +0.000013 |
+| local | -2.9490471846 | -2.9489145325 | -0.13265 | -2.9490471846 | -2.9490626170 | +0.01543 | -2.9490465156 | -2.9490464945 | -0.000021 |
+| one-electron | 2.7767510378 | 2.7768735752 | -0.12254 | 2.7767510378 | 2.7767372822 | +0.01376 | 2.7767516639 | 2.7767516693 | -0.000005 |
+| Hartree | 0.8360939652 | 0.8360724216 | +0.02154 | 0.8360939652 | 0.8360963634 | -0.00240 | 0.8360938526 | 0.8360938474 | +0.000005 |
+| XC | -2.5201647710 | -2.5201595117 | -0.00526 | -2.5201647710 | -2.5201648396 | +0.00007 | -2.5201647507 | -2.5201647497 | -0.000001 |
+| Ewald | -8.3994718665 | -8.3994718665 | 0.00000 | -8.3994718665 | -8.3994718665 | 0.00000 | -8.3994718665 | -8.3994718665 | 0.000000 |
+| total | -7.3067916346 | -7.3066853815 | -0.10625 | -7.3067916346 | -7.3068030605 | +0.01143 | -7.3067911007 | -7.3067910994 | -0.000001 |
+
+Between DFTK's original and cutoff-375 runs (only the projector cutoff index changes; `V_loc` and the mesh are identical) DFTK moves by (mRy/atom): kinetic +0.01720, nonlocal -0.00541, local -0.14808, one-electron -0.13629, Hartree +0.02394, XC -0.00533, Ewald 0, total -0.11768. Tenro is unchanged between those two runs because its truncated projector table is already identical (beta is zero beyond index 345). The local term therefore moves through the self-consistent density response to the projector change; the nonlocal term itself changes by only -0.00541 mRy/atom. At the 4x mesh with the cutoff at the same radius the two codes agree term by term to <= 2.1e-5 mRy/atom and in total to 1e-6 mRy/atom (~1.3e-9 Ha). With cutoff index 345 tenro approaches QE's limit only at first order in the mesh spacing; moving the cutoff out makes the codes agree at the common limit. The tolerance is unchanged; the maintainer decides whether this meets the criterion. Eigenvalues relative to the highest occupied level agree with QE within QE's 0.1 meV print precision (absolute offset about 0.27 meV).
 
 ## Tolerances against SIRIUS for components (same input, same grids)
 
