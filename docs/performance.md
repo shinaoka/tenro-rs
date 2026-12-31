@@ -138,7 +138,7 @@ The two fractions are averages for balanced parts, full complex states and a sph
 
 **Eigenproblem.** The size that counts is the largest Davidson dimension $n$ (retained and expansion vectors), not the number of bands. One complex f64 matrix with $n=10^4$ takes 1.6 GB; H, S, the Ritz vectors and the workspace are separate. Large matrices are reduced panel by panel, in a fixed order, to the tiles of the solver ranks, without a full copy on any rank; the Ritz vectors return in panels. The solver grid may be smaller than the k group.
 
-**Threads first inside a node.** The starting point is one pinned rank per NUMA domain, compared with one per node, with a thread team over the local bands or Γ pairs. Every part of the local operator runs on the team, including packing, unpacking and transposition. In the one-node results of T0.3 (96³, 16 bands, variant (b)) the FFTs gain a factor of 12.6 from 1 to 16 threads over bands (478 to 38 ms), but the exchange gains nothing (38 to 37 ms): in this prototype it runs on the calling thread only, like the internal transposition (about 32 ms). Together they are about 70 of 108 ms. Four ranks with four threads were the fastest setting of variant (c) (31 ms, against 82 ms with one rank and 16 threads inside the FFT). Whole bands on one rank with threads over bands (variant (a)) are still to be measured.
+**Threads first inside a node.** The starting point is one pinned rank per NUMA domain, compared with one per node, with a thread team over the local bands or Γ pairs. Every part of the local operator runs on the team, including packing, unpacking and transposition. In the one-node results of T0.3 (96³, 16 bands, variant (b)) the FFTs gain a factor of 12.6 from 1 to 16 threads over bands (478 to 38 ms), but the exchange gains nothing (38 to 37 ms): in this prototype it runs on the calling thread only, like the internal transposition (about 32 ms). Together they are about 70 of 108 ms. Four ranks with four threads were the fastest setting of variant (c) (31 ms, against 82 ms with one rank and 16 threads inside the FFT). Whole bands on one rank with threads over bands (variant (a)) were measured in step 0.13 and chosen for the first distributed version; the numbers are in [Distributed FFT: pencil-rs](#distributed-fft-pencil-rs).
 
 **Small benchmarks choose only:** the number of bands per FFT batch (independent of the ownership), threads per rank, ranks per node, and the FFT variant inside a column. They are no evidence for the shape of the grid over nodes. One host can show that every shape is correct; it cannot show network performance.
 
@@ -226,7 +226,7 @@ gradients) `MpiFftPlan` with `rfftn` can be used as it is.
 
 For **wavefunctions** only a sphere of coefficients is nonzero. For a box that holds products of two wavefunctions exactly, the sphere radius is
 1/4 of the box edge. There are three candidates for the FFT inside a column of the process grid. The first and the third are the two temporary layouts of the table above; the second stays in the benchmark for comparison and is
-proposed for the dense grid only:
+the dense-grid FFT and the fallback for ranks in a column exceeding bands:
 
 | | whole FFTs of distributed bands | full box, pencil-rs | sphere columns only |
 |---|---|---|---|
@@ -240,6 +240,16 @@ proposed for the dense grid only:
 The counts are for an ideal sphere in a cubic box: $(\pi/16+1/2+1)/3$ and $(\pi/16+1+1)/3$. Exchanges are counted per direction. The numbers are operation counts, not timings. Latency, message sizes and cache use can reverse the order. **Task T0.3 measures all three**
 for small and large boxes and rank counts, including at least two nodes for the large box, as complete round trips that start and end in the same G layout; the result decides whether a sphere plan over the ranks of a column is written. If it is, it belongs in pencil-rs, because it needs only a set of
 columns and no physics. The first candidate also defines the single-node and the GPU case.
+
+**Step 0.13 decided variant (a), whole FFTs of whole bands, one thread team over the bands, for the first distributed version.** Variant (b) stays the dense-grid FFT and the fallback for ranks in a column exceeding bands; variant (c) stays the candidate for more ranks than bands. The measured one-node numbers (p385.2, evo2 EVO-X2, 16 CPUs, boost off, 16 bands, 2 atoms, 4 channels, k = 0.25 0 0, full sphere, 5 iterations after 2 warm-up, ms; zero allocations in all cells) are total time per cell:
+
+| cell | box48 | box96 |
+|---|---:|---:|
+| 1 rank × 1 thread | 31.66 | 333.8 |
+| 1 rank × 16 threads | 3.19 | 33.8 |
+| 4 ranks × 4 threads | 2.89 | 90.8 |
+
+The FFT is 85–98 % of the cell (98 % at box48 1×1, 97 % at box96 1×1, 85 % at box96 1×16). Caveats: `mhz_median` is 2000 against the 3000 limit on runs of 3–5 s, so the sampler may catch idle CPUs; the FFT measured is that of f151a445, before tenferro-sci-rs#396; and the 4×4 box96 cell is anomalous (binding check and a box96 repeat with the new FFT are open follow-ups).
 
 ## One GPU
 
