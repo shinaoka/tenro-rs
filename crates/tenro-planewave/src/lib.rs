@@ -9,11 +9,15 @@
 //! - [`operator`]: block application of the norm-conserving Hamiltonian `H`.
 //! - [`density`]: smooth valence density on the coarse and dense boxes.
 //! - [`eigen`]: block Davidson eigensolver and dense test operators.
+//! - [`eigen_bridge`]: adapter from the eigensolver's compact blocks to the
+//!   layout operator, keeping one shared thread team and no steady-state
+//!   allocation.
 
 pub mod atoms;
 pub mod comm;
 pub mod density;
 pub mod eigen;
+pub mod eigen_bridge;
 pub mod error;
 pub mod fft;
 pub mod fields;
@@ -28,6 +32,7 @@ pub use atoms::{
 };
 pub use comm::{Comm, ProcessGrid, SerialComm, SimulatedComm};
 pub use density::Density;
+pub use eigen_bridge::LayoutOperator;
 pub use error::PlanewaveError;
 pub use fft::{DenseFft, DenseLayout, WavefunctionFft};
 pub use fields::{BoxMap, GField, RealField, g_to_real, real_to_g};

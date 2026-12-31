@@ -685,8 +685,10 @@ fn potential_matches_stored_sirius_records() {
     );
 
     // SIRIUS symmetrizes its stored effective potential over the crystal space
-    // group (use_symmetry=1); the part-2a field is the direct sum on the grid.
-    // Apply the same crystal-group projection for this comparison only.
+    // group (use_symmetry=1) and stores it on the dense sphere; the part-2a
+    // field is the direct sum on the same dense sphere. Apply the crystal-group
+    // projection and the dense-sphere cut (real_to_g/g_to_real) for this
+    // comparison only.
     let symmetry = Symmetry::new(&cell, &SymmetryOptions::new(1.0e-5)).unwrap();
     let v_eff_sym = symmetrize_field(&sphere, fields.v_eff(), &symmetry);
     let d_veff = assert_field_close(
@@ -784,4 +786,118 @@ fn xc_functional_label_and_field_errors() {
     let mut eps = RealField::zeros(box_, 1).unwrap();
     let e_xc = potential.xc_into(&density, &mut v_xc, &mut eps).unwrap();
     assert_eq!(e_xc, 0.0);
+}
+
+#[test]
+fn negative_density_contributes_zero_and_non_finite_density_is_rejected() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::density(1.5, &cell).unwrap());
+    let box_ = FftBox::new([8, 8, 8]).unwrap();
+    let mut potential = Potential::new(
+        &cell,
+        Arc::clone(&sphere),
+        box_,
+        box_,
+        DenseLayout::serial(),
+        ProcessGrid::serial(),
+        XcFunctional::LdaPw,
+    )
+    .unwrap();
+    let mut density = RealField::zeros(box_, 1).unwrap();
+    {
+        let rho = density.data_mut();
+        rho[0] = -0.2;
+        rho[1] = -1.0e-20;
+        rho[2] = 0.0;
+        rho[3] = 1.0e-16;
+        rho[4] = 0.1;
+    }
+    let mut v_xc = RealField::zeros(box_, 1).unwrap();
+    let mut eps = RealField::zeros(box_, 1).unwrap();
+    let energy = potential.xc_into(&density, &mut v_xc, &mut eps).unwrap();
+    assert!(
+        energy.is_finite(),
+        "XC energy with negative density: {energy}"
+    );
+    let weight = cell.volume() / box_.len() as f64;
+    let expected = weight * 0.1 * eps.data_slice()[4];
+    assert!((energy - expected).abs() <= 1.0e-14 * expected.abs().max(1.0));
+    for &index in &[0usize, 1, 2, 3] {
+        assert_eq!(v_xc.data_slice()[index], 0.0, "v_xc[{index}]");
+        assert_eq!(eps.data_slice()[index], 0.0, "eps[{index}]");
+    }
+    assert!(v_xc.data_slice()[4].is_finite() && v_xc.data_slice()[4] != 0.0);
+    assert!(eps.data_slice()[4].is_finite() && eps.data_slice()[4] != 0.0);
+
+    // A NaN or infinite density is a typed error, not a finite energy.
+    let mut v_h = RealField::zeros(box_, 1).unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        density.data_mut()[5] = bad;
+        let err = potential
+            .xc_into(&density, &mut v_xc, &mut eps)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                tenro_planewave::PlanewaveError::NonFinite { what: "density" }
+            ),
+            "xc_into error for density value {bad}: {err:?}"
+        );
+        let err = potential
+            .hartree_into(&mut CpuEngine::serial(), &density, &mut v_h)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                tenro_planewave::PlanewaveError::NonFinite { what: "density" }
+            ),
+            "hartree_into error for density value {bad}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn uniform_density_matches_slater_exchange_and_pw92_correlation() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::density(1.5, &cell).unwrap());
+    let box_ = FftBox::new([8, 8, 8]).unwrap();
+    let mut potential = Potential::new(
+        &cell,
+        Arc::clone(&sphere),
+        box_,
+        box_,
+        DenseLayout::serial(),
+        ProcessGrid::serial(),
+        XcFunctional::LdaPw,
+    )
+    .unwrap();
+    // rs = 1: n = 3 / (4 pi), Slater exchange and PW92 correlation (Ha).
+    let n = 0.238732414637843f64;
+    let eps_expected = -0.517939157467547f64;
+    let v_expected = -0.6783457838330402f64;
+    let mut density = RealField::zeros(box_, 1).unwrap();
+    density.data_mut().fill(n);
+    let mut v_xc = RealField::zeros(box_, 1).unwrap();
+    let mut eps = RealField::zeros(box_, 1).unwrap();
+    let energy = potential.xc_into(&density, &mut v_xc, &mut eps).unwrap();
+    let expected_energy = cell.volume() * n * eps_expected;
+    assert!(
+        (energy - expected_energy).abs() <= 1.0e-10 * expected_energy.abs(),
+        "uniform XC energy {energy} vs {expected_energy}"
+    );
+    for (index, (&v, &e)) in v_xc
+        .data_slice()
+        .iter()
+        .zip(eps.data_slice().iter())
+        .enumerate()
+    {
+        assert!(
+            (v - v_expected).abs() <= 1.0e-10,
+            "uniform v_xc[{index}] = {v} vs {v_expected}"
+        );
+        assert!(
+            (e - eps_expected).abs() <= 1.0e-10,
+            "uniform eps_xc[{index}] = {e} vs {eps_expected}"
+        );
+    }
 }

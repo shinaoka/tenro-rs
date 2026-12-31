@@ -1539,3 +1539,95 @@ fn operator_rejects_non_finite_potential_and_d() {
         "infinite D in new: {err:?}"
     );
 }
+
+#[test]
+fn multi_atom_projector_chunk_matches_single_atom_chunks() {
+    let setup = setup(&[2, 3], 1);
+    let modes = vec![
+        ([1, 0, 0], Complex64::new(0.4, -0.3)),
+        ([0, 1, 0], Complex64::new(-0.2, 0.5)),
+        ([0, 0, 1], Complex64::new(0.7, 0.1)),
+    ];
+    let potential = mode_potential(setup.coarse, 0.6, &modes);
+    let d_blocks = hermitian_blocks(&vec![setup.basis; setup.atoms], 0x1111_2222_3333_4444);
+    let psi = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        37,
+        true,
+    );
+    let mut single = build_operator(
+        &setup,
+        mode_potential(setup.coarse, 0.6, &modes),
+        d_blocks.clone(),
+        1,
+    );
+    let mut out_single = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        0,
+        false,
+    );
+    single.apply(&psi, &mut out_single, None).unwrap();
+
+    let table_all = ProjectorTable::new(
+        &setup.cell,
+        std::slice::from_ref(&setup.species),
+        Arc::clone(&setup.grid),
+        Arc::clone(&setup.g_map),
+        &setup.entries,
+        setup.atoms,
+        4.0,
+    )
+    .unwrap();
+    let mut multi = PlaneWaveOperator::new(
+        CpuEngine::serial(),
+        setup.coarse,
+        &setup.cell,
+        1,
+        potential,
+        table_all,
+        setup.maps.clone(),
+        d_blocks,
+        2,
+    )
+    .unwrap();
+    let mut out_multi = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        0,
+        false,
+    );
+    multi.apply(&psi, &mut out_multi, None).unwrap();
+    let scale = max_abs_complex(out_single.data_slice()).max(1.0);
+    for (index, (a, b)) in out_single
+        .data_slice()
+        .iter()
+        .zip(out_multi.data_slice())
+        .enumerate()
+    {
+        let diff = (a.re - b.re).hypot(a.im - b.im);
+        assert!(
+            diff <= 1.0e-9 * scale,
+            "multi-atom chunk mismatch at {index}: {a:?} vs {b:?}, diff {diff:e}"
+        );
+    }
+}

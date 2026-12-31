@@ -202,4 +202,12 @@ fn operator_apply_and_diagonals_do_not_allocate_after_warmup() {
         0,
         "operator diagonals allocated after warm-up"
     );
+    let other = potential(coarse);
+    operator.update_potential(&other).unwrap();
+    operator.update_potential(&other).unwrap();
+    assert_eq!(
+        measure(|| operator.update_potential(&other).unwrap()),
+        0,
+        "operator update_potential allocated after warm-up"
+    );
 }
