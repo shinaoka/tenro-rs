@@ -73,29 +73,68 @@ python3 scripts/run-sirius-reference.py \
 
 ## Step-0.7 gate cases, SrVO3 and isolated atoms
 
-`reference/gate-cases/inputs/<case>/{sirius.json,qe.in}` holds the generated
-SIRIUS and QE input decks of the step-0.7 cases:
+Three sets of input decks are committed, all without dataset content (dataset
+cache paths are written as `<dataset-cache>`):
 
-- `gate-si-diamond`, `gate-al-fcc`, `gate-tio2-rutile`, `gate-al-slab` and
-  `gate-si-large-gamma` (explicit geometries in `datasets/calculations.toml`);
-- `t4.3-srvo3` (cubic SrVO3, a = 3.84 A);
-- `t0.2-cu-nc-pbe` and `t0.2-v-nc-pbe` (norm-conserving Cu and V);
-- the eight isolated PAW atoms
-  `t0.2-isolated-{si,o,al,fe,ti,cu,sr,v}-paw`.
+- `reference/gate-cases/inputs/<case>/{sirius.json,qe.in}` are the generated
+  **startup decks** for 16 cases: the four converged `gate-*` cases plus
+  `gate-si-large-gamma`, `t4.3-srvo3`, `t0.2-cu-nc-pbe`, `t0.2-v-nc-pbe` and
+  the eight isolated PAW atoms
+  `t0.2-isolated-{si,o,al,fe,ti,cu,sr,v}-paw`.  They use 2 SCF iterations
+  (SIRIUS `num_dft_iter` 2, QE `electron_maxstep` 2), `conv_thr` 1e-4,
+  SIRIUS `energy_tol` 1e-4 and mixer beta 0.7, 25/100 Ry cutoffs and Gaussian
+  smearing (Fermi-Dirac for `gate-al-fcc`, `gate-al-slab` and `t4.3-srvo3`).
+  These are the inputs of `reference/gate-case-rerun.tsv`; they are not the
+  decks that produced the step-0.7 energies.  `t4.3-srvo3` is a Gamma-only
+  startup deck at 25/100 Ry with no stored energy in issue #2, which records no
+  k mesh for it.  Regenerate or check the startup decks (only
+  `datasets/manifest.toml` and `datasets/calculations.toml` are read; no
+  dataset content is needed):
 
-Dataset cache paths are written as `<dataset-cache>`; no dataset file is in
-the repository.  The cutoffs are 25/100 Ry (SIRIUS `gk_cutoff` 5,
-`pw_cutoff` 10 bohr^-1), the k grids are those of `datasets/calculations.toml`,
-and the smearing width is 0.005 Ha (0.01 Ry in QE).  The metallic gate cases
-`gate-al-fcc`, `gate-al-slab` and `t4.3-srvo3` use Fermi-Dirac smearing; the
-other cases use Gaussian smearing.  Regenerate or check the committed decks
-(only `datasets/manifest.toml` and `datasets/calculations.toml` are read; no
-dataset content is needed):
+  ```sh
+  python3 scripts/write-gate-case-inputs.py
+  python3 scripts/write-gate-case-inputs.py --check
+  ```
 
-```sh
-python3 scripts/write-gate-case-inputs.py
-python3 scripts/write-gate-case-inputs.py --check
-```
+- `reference/gate-cases/step07-inputs/<case>/{sirius.json,qe.in}` are the
+  decks actually run in the step-0.7 short-part campaign on evo2
+  (`evo2:~/work/p357.1-tenro-step0.7/results/<case>/{sirius/sirius.json,qe/qe.in}`),
+  copied verbatim with only the dataset cache path replaced.  They cover the 13
+  cases with energy rows in issue #2 plus `gate-si-large-gamma` (the excluded
+  2-iteration run; no energy row).  They use 25/100 Ry cutoffs and Gaussian
+  smearing for all cases, including `gate-al-fcc` and `gate-al-slab`, as the
+  issue #2 short-part table did.  SIRIUS runs used `num_dft_iter` 100,
+  `energy_tol` 1e-6, `density_tol` 1e-6 and Anderson beta 0.4.  QE runs used
+  `electron_maxstep` 100, `conv_thr` 1e-8 and the explicit `nr1/nr2/nr3` of the
+  SIRIUS coarse grid; mixing was plain beta 0.4, except `gate-al-slab` and the
+  isolated Ti, V, Fe and Cu atoms, which used `local-TF` beta 0.3 (the isolated
+  Si, O and Al atoms used plain beta 0.4, as recorded in issue #2).  The
+  `gate-si-large-gamma` deck has the 2-iteration limit.
+
+- `reference/gate-cases/ev-inputs/<cell>/{sirius.json,qe.in}` are the E(V)
+  decks actually run on evo2
+  (`evo2:~/work/p365.1-p78.5-ev/results/<cell>/{sirius/sirius.json,qe/qe.in}`),
+  again with only the dataset cache path replaced.  The six cells are
+  `al-fcc-{vm3,vp3}`, `tio2-{vm3,vp3}` and `srvo3-{vm3,vp3}` (±3 % lattice
+  constant).  They use 60/500 Ry cutoffs, Fermi-Dirac smearing (SIRIUS width
+  0.005 Ha, QE `degauss` 0.01 Ry), SIRIUS Anderson beta 0.4 and QE plain beta
+  0.4.  The data location is `evo2:~/work/p365.1-p78.5-ev/` (bench p365.1).
+  Issue #2 states "SIRIUS mixer beta 0.1 for SrVO3", but the p365.1 run
+  directory (`result.json`/`summary.json` and the decks) shows both SrVO3 cells
+  converged at beta 0.4 with the beta 0.1 fallback not used; the beta 0.1
+  diagnostic exists in `evo2:~/work/p359.1-tenro-srvo3/` for the unstrained
+  cell.  The committed E(V) decks are the p365.1 decks actually run.
+
+The k grids are those of `datasets/calculations.toml` where a `kgrid` is given;
+`t4.3-srvo3`, `t0.2-cu-nc-pbe`, `t0.2-v-nc-pbe` and the isolated atoms have no
+`kgrid` entry there and use the script default 1×1×1.  All cases except the
+E(V) SrVO3 cells use the datasets of `datasets/manifest.toml`: the E(V)
+SrVO3 cells use `Sr.GGA_PBE-JTH.UPF` (`sr-jth-paw-pbe`, SHA-256
+`47951298fb1e5a7d78dab3b97e7299f3115f328535fb1ed9e0ae7d4a261901d8`) with
+`v-paw-pbe` and `o-paw-pbe`, so that Sr dataset differs from the
+`sr-paw-pbe` entry of `datasets/manifest.toml` (`Sr.pbe-spn-kjpaw_psl.1.0.0.UPF`,
+SHA-256 `4f88aae73996983d9df8f5e61d8935fce7b0e570a26b89723ac4878fdc7b7a02`);
+the Al and TiO2 E(V) datasets match `datasets/manifest.toml`.
 
 `reference/gate-case-manifest.tsv` has one line per stored number with the
 columns `case`, `quantity`, `program`, `version`, `value`, `unit`, `input`,
@@ -106,26 +145,27 @@ columns `case`, `quantity`, `program`, `version`, `value`, `unit`, `input`,
   a converged comparison in issue #2: the four converged `gate-*` cases,
   `t0.2-cu-nc-pbe`, `t0.2-v-nc-pbe` and the seven isolated atoms Si, O, Al,
   Ti, V, Cu and Fe.  The values are taken verbatim from the issue #2 step-0.7
-  short-part table (2026-12-29 12:23).  That campaign used Gaussian smearing
-  for all cases (as noted in issue #2); the committed decks use Fermi-Dirac
-  for the metallic gate cases `gate-al-fcc` and `gate-al-slab` as issue #2
-  requires (and as the p385.1 rerun did), and the manifest `source` column
-  marks the two affected cases.  `gate-si-large-gamma` is not converged and
-  has no energy row; the eight isolated atom Sr has a committed input but no
-  energy in issue #2.
+  short-part table (2026-12-29 12:23).  Their `input` column names the
+  `gate-cases/step07-inputs/` decks from the p357.1 run directory above.
+  `gate-si-large-gamma` is not converged and has no energy row; the eighth
+  isolated atom Sr has a committed startup input but no energy in issue #2.
 - The E(V) test numbers from the issue #2 comment of 2026-12-29 20:50 (Al fcc,
   TiO2 rutile and SrVO3, lattice constant +-3 %, 60/500 Ry, Fermi-Dirac
-  0.01 Ry), marked with those settings.  Their input decks are not committed or
-  regenerated by the script because the comment does not record every input
-  (in particular the Sr dataset of the E(V) SrVO3 cells is not recorded in
-  issue #2, and the dataset field says so).
+  0.01 Ry).  Their `input` column names the `gate-cases/ev-inputs/` decks from
+  p365.1: the two strain decks of the program for the per-program energy
+  changes and all four decks for the derived SIRIUS-QE rows, separated by `;`.
+  The SrVO3 `datasets` field records the JTH Sr dataset above.
 - The SIRIUS `energy-terms` values of the existing stage-2 gate records
   `stage2-gate-{nc,us,paw}-lda` from `~/work/tenro-ref/p68.3/`; their input
   path follows `reference/stage2-gate-manifest.tsv` (the full records stay
   outside the repository).
 
+No manifest row is marked "not recorded": every step-0.7 and E(V) row names a
+committed deck, and the stage-2 rows name their out-of-tree record input.
+
 `reference/gate-case-rerun.tsv` records the second run of the 15 step-0.7
 cases (including the isolated Sr atom, excluding SrVO3) in both programs from
 `tensor4all/tenferro-benchmark` at `data/probes/20261231-p385.1-tenro-gate/`
-(main, merge `4eb9a926`): 30 rows, all `started` with exit status 0.  The
+(main, merge `4eb9a926`): 30 rows, all `started` with exit status 0.  Its
+`input` column names the startup decks under `gate-cases/inputs/`.  The
 benchmark probe has no energy column, so this table records status only.

@@ -41,6 +41,18 @@ EXPECTED_MANIFEST_CASES = (
     EXPECTED_INPUT_CASES
     | {"stage2-gate-nc-lda", "stage2-gate-us-lda", "stage2-gate-paw-lda"}
 ) - {"gate-si-large-gamma", "t0.2-isolated-sr-paw"}
+EXPECTED_STEP07_INPUT_CASES = EXPECTED_INPUT_CASES - {
+    "t0.2-isolated-sr-paw",
+    "t4.3-srvo3",
+}
+EXPECTED_EV_CELLS = {
+    "al-fcc-vm3",
+    "al-fcc-vp3",
+    "tio2-vm3",
+    "tio2-vp3",
+    "srvo3-vm3",
+    "srvo3-vp3",
+}
 
 
 class CommittedInputsTest(unittest.TestCase):
@@ -117,6 +129,60 @@ class CommittedInputsTest(unittest.TestCase):
         self.assertFalse(large_sirius["parameters"]["use_symmetry"])
         self.assertEqual(sum(len(v) for v in large_sirius["unit_cell"]["atoms"].values()), 216)
 
+    def test_committed_run_decks(self) -> None:
+        step07 = REFERENCE / "gate-cases" / "step07-inputs"
+        ev = REFERENCE / "gate-cases" / "ev-inputs"
+        self.assertEqual(
+            {path.name for path in step07.iterdir() if path.is_dir()},
+            EXPECTED_STEP07_INPUT_CASES,
+        )
+        self.assertEqual(
+            {path.name for path in ev.iterdir() if path.is_dir()},
+            EXPECTED_EV_CELLS,
+        )
+        for root, count in (
+            (step07, 2 * len(EXPECTED_STEP07_INPUT_CASES)),
+            (ev, 2 * len(EXPECTED_EV_CELLS)),
+        ):
+            files = sorted(path for path in root.rglob("*") if path.is_file())
+            self.assertEqual(len(files), count)
+            for path in files:
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("<dataset-cache>", text, str(path))
+                self.assertNotIn("/home/", text, str(path))
+                self.assertNotIn("/tmp/", text, str(path))
+
+        qe_al = (step07 / "gate-al-fcc" / "qe.in").read_text(encoding="utf-8")
+        self.assertIn("  smearing = 'gaussian'", qe_al)
+        self.assertIn("  electron_maxstep = 100", qe_al)
+        self.assertIn("  conv_thr = 1.0e-08", qe_al)
+        self.assertIn("  mixing_beta = 0.4", qe_al)
+        self.assertIn("  nr1 = 20, nr2 = 20, nr3 = 20", qe_al)
+        sirius_al = json.loads(
+            (step07 / "gate-al-fcc" / "sirius.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(sirius_al["parameters"]["num_dft_iter"], 100)
+        self.assertEqual(sirius_al["parameters"]["energy_tol"], 1e-6)
+        self.assertEqual(sirius_al["mixer"]["beta"], 0.4)
+        qe_ti = (step07 / "t0.2-isolated-ti-paw" / "qe.in").read_text(encoding="utf-8")
+        self.assertIn("  mixing_beta = 0.3", qe_ti)
+        self.assertIn("  mixing_mode = 'local-TF'", qe_ti)
+        qe_si = (step07 / "t0.2-isolated-si-paw" / "qe.in").read_text(encoding="utf-8")
+        self.assertIn("  mixing_beta = 0.4", qe_si)
+        self.assertNotIn("local-TF", qe_si)
+        large_qe = (step07 / "gate-si-large-gamma" / "qe.in").read_text(encoding="utf-8")
+        self.assertIn("  electron_maxstep = 2", large_qe)
+
+        qe_srvo3 = (ev / "srvo3-vp3" / "qe.in").read_text(encoding="utf-8")
+        self.assertIn("  ecutwfc = 60.000000", qe_srvo3)
+        self.assertIn("  ecutrho = 500.000000", qe_srvo3)
+        self.assertIn("  smearing = 'fermi-dirac'", qe_srvo3)
+        sirius_srvo3 = json.loads(
+            (ev / "srvo3-vp3" / "sirius.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(sirius_srvo3["parameters"]["smearing"], "fermi_dirac")
+        self.assertEqual(sirius_srvo3["mixer"]["beta"], 0.4)
+
     def test_no_dataset_files_are_committed(self) -> None:
         for path in REFERENCE.rglob("*"):
             if path.is_file():
@@ -157,33 +223,68 @@ class EnergyManifestTest(unittest.TestCase):
             elif row["program"] == "QE":
                 self.assertEqual(row["version"], "7.6")
 
+    def _ev_datasets(self, case: str) -> str:
+        if case == "gate-al-fcc":
+            return f"al-paw-pbe={DATASETS['al-paw-pbe']['sha256']}"
+        if case == "gate-tio2-rutile":
+            return ";".join(
+                f"{ref}={DATASETS[ref]['sha256']}"
+                for ref in ("ti-paw-pbe", "o-paw-pbe")
+            )
+        if case == "t4.3-srvo3":
+            return (
+                "sr-jth-paw-pbe=47951298fb1e5a7d78dab3b97e7299f3115f328535fb1ed9e0ae7d4a261901d8;"
+                "v-paw-pbe=0a0b4f7104d7e842b85453cedca0ffb22c392228d0beb098c190a1940db147f1;"
+                "o-paw-pbe=6d4f573d1f5d8fab1d334ed76fefbac21fdbb2c406af7f85ab8c6aab0e84ccc0"
+            )
+        raise AssertionError(case)
+
+    def test_manifest_inputs_name_existing_files(self) -> None:
+        for row in self.rows:
+            input_field = row["input"]
+            if input_field.startswith("gate-cases/"):
+                for relative in input_field.split(";"):
+                    self.assertTrue((REFERENCE / relative).is_file(), relative)
+            else:
+                self.assertTrue(input_field.startswith("stage2-gate-"), input_field)
+                self.assertTrue(input_field.endswith("/sirius/sirius.json"), input_field)
+
     def test_cases_inputs_and_dataset_hashes(self) -> None:
         cases = {row["case"] for row in self.rows}
         self.assertEqual(cases, EXPECTED_MANIFEST_CASES)
         self.assertNotIn("gate-si-large-gamma", cases)
         self.assertNotIn("t0.2-isolated-sr-paw", cases)
+        ev_bases = {
+            "gate-al-fcc": "al-fcc",
+            "gate-tio2-rutile": "tio2",
+            "t4.3-srvo3": "srvo3",
+        }
         for row in self.rows:
             input_field = row["input"]
-            if input_field.startswith("gate-cases/inputs/"):
-                self.assertTrue((REFERENCE / input_field).is_file(), input_field)
+            if input_field.startswith("gate-cases/step07-inputs/"):
+                self.assertTrue(row["source"].startswith("issue #2 step-0.7"), row["source"])
+                expected_prefix = f"gate-cases/step07-inputs/{row['case']}/"
+                self.assertTrue(input_field.startswith(expected_prefix), input_field)
+                expected_name = "sirius.json" if row["program"] == "SIRIUS" else "qe.in"
+                self.assertTrue(input_field.endswith(f"/{expected_name}"), input_field)
                 expected_datasets = ";".join(
                     f"{ref}={DATASETS[ref]['sha256']}"
                     for ref in CALC_BY_ID[row["case"]]["datasets"]
                 )
                 self.assertEqual(row["datasets"], expected_datasets)
+            elif input_field.startswith("gate-cases/ev-inputs/"):
+                self.assertTrue(row["quantity"].startswith("ev-"), row)
+                base = ev_bases[row["case"]]
+                for relative in input_field.split(";"):
+                    self.assertTrue(relative.startswith("gate-cases/ev-inputs/"), relative)
+                    self.assertIn(f"/{base}-", relative)
+                    self.assertTrue((REFERENCE / relative).is_file(), relative)
+                self.assertEqual(row["datasets"], self._ev_datasets(row["case"]))
             elif input_field.startswith("stage2-gate-"):
                 self.assertTrue(input_field.endswith("/sirius/sirius.json"))
                 self.assertIn("=", row["datasets"])
             else:
-                self.assertIn("issue-2-comment-eV", input_field)
-                if row["case"] == "t4.3-srvo3":
-                    self.assertEqual(row["datasets"], "not recorded in issue #2 comment")
-                else:
-                    expected_datasets = ";".join(
-                        f"{ref}={DATASETS[ref]['sha256']}"
-                        for ref in CALC_BY_ID[row["case"]]["datasets"]
-                    )
-                    self.assertEqual(row["datasets"], expected_datasets)
+                self.fail(f"unexpected manifest input {input_field!r}")
 
     def test_recorded_energies(self) -> None:
         by_key = {(row["case"], row["quantity"], row["program"], row["unit"]): row for row in self.rows}
@@ -251,6 +352,7 @@ class RerunTableTest(unittest.TestCase):
             self.assertEqual(row["status"], "started")
             self.assertEqual(row["exit_status"], "0")
             self.assertEqual(row["first_error_line"], "")
+            self.assertTrue(row["input"].startswith("gate-cases/inputs/"), row["input"])
             self.assertTrue((REFERENCE / row["input"]).is_file())
             expected_smearing = (
                 "fermi-dirac"

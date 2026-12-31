@@ -1,0 +1,42 @@
+&CONTROL
+  calculation = 'scf'
+  prefix = 'gate_tio2_rutile'
+  outdir = './tmp'
+  pseudo_dir = '<dataset-cache>'
+  verbosity = 'low'
+  tprnfor = .true.
+/
+&SYSTEM
+  ibrav = 0
+  nat = 6
+  ntyp = 2
+  ecutwfc = 25.000000
+  ecutrho = 100.000000
+  input_dft = 'PBE'
+  occupations = 'smearing'
+  smearing = 'gaussian'
+  degauss = 0.01
+  nr1 = 30, nr2 = 30, nr3 = 20
+/
+&ELECTRONS
+  conv_thr = 1.0e-08
+  electron_maxstep = 100
+  mixing_beta = 0.4
+  mixing_mode = 'plain'
+/
+ATOMIC_SPECIES
+Ti 47.867 Ti.pbe-spn-kjpaw_psl.1.0.0.UPF
+O 15.999 O.pbe-n-kjpaw_psl.1.0.0.UPF
+CELL_PARAMETERS angstrom
+4.5937000000 0.0000000000 0.0000000000
+0.0000000000 4.5937000000 0.0000000000
+0.0000000000 0.0000000000 2.9587000000
+ATOMIC_POSITIONS crystal
+Ti 0.0000000000 0.0000000000 0.0000000000
+Ti 0.5000000000 0.5000000000 0.5000000000
+O 0.3048000000 0.3048000000 0.0000000000
+O 0.6952000000 0.6952000000 0.0000000000
+O 0.8048000000 0.1952000000 0.5000000000
+O 0.1952000000 0.8048000000 0.5000000000
+K_POINTS automatic
+3 3 5 0 0 0
