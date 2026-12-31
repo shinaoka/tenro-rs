@@ -283,7 +283,7 @@ impl fmt::Display for PlanewaveError {
             ),
             Self::OccupiedBandNotLocal { slot, band } => write!(
                 f,
-                "band {band} of slot {slot} is owned by this column but not local"
+                "band {band} of slot {slot} has nonzero weight but is not local"
             ),
             Self::InvalidSlots => write!(f, "slots must be unique and ordered by (k, spin)"),
             Self::InvalidComponentCount { ncomp } => {

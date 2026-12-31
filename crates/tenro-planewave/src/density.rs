@@ -302,6 +302,7 @@ impl<T: WaveScalar> Density<T> {
         }
         let band_owner = psi.band_owner();
         let rank_b = band_owner.rank_b();
+        let mut local_missing = None;
         for (slot, slot_weights) in weights.iter().enumerate() {
             let entries = band_owner.global_slot(slot);
             let expected = entries.len();
@@ -314,10 +315,53 @@ impl<T: WaveScalar> Density<T> {
             }
             let local = band_owner.local_slot(slot);
             for (band, (&entry, &weight)) in entries.iter().zip(slot_weights.iter()).enumerate() {
-                if entry.owner == rank_b && weight != 0.0 && local.binary_search(&band).is_err() {
-                    return Err(PlanewaveError::OccupiedBandNotLocal { slot, band });
+                if entry.owner == rank_b
+                    && weight != 0.0
+                    && local.binary_search(&band).is_err()
+                    && local_missing.is_none()
+                {
+                    local_missing = Some((slot, band));
                 }
             }
+        }
+        // Agree over the band row before any rank returns: a missing band is
+        // detected only by its owning column, while the other columns would
+        // otherwise continue to the density reduction and wait there forever.
+        // All ranks of a column share the same local list, so a row reduction
+        // covers every column of the grid.
+        let mut found = [if local_missing.is_some() { 1.0 } else { 0.0 }];
+        self.grid.row().all_reduce_sum_f64(&mut found)?;
+        if found[0] == 0.0 {
+            return Ok(());
+        }
+        // Error path: gather the missing occupied bands over the row and agree
+        // on the first one in (slot, band) order.
+        let total: usize = (0..weights.len())
+            .map(|slot| band_owner.global_slot(slot).len())
+            .sum();
+        let mut missing = vec![0.0f64; total];
+        let mut offset = 0usize;
+        for (slot, slot_weights) in weights.iter().enumerate() {
+            let entries = band_owner.global_slot(slot);
+            let local = band_owner.local_slot(slot);
+            for (band, (&entry, &weight)) in entries.iter().zip(slot_weights.iter()).enumerate() {
+                if entry.owner == rank_b && weight != 0.0 && local.binary_search(&band).is_err() {
+                    missing[offset + band] = 1.0;
+                }
+            }
+            offset += entries.len();
+        }
+        self.grid.row().all_reduce_sum_f64(&mut missing)?;
+        let mut offset = 0usize;
+        for slot in 0..weights.len() {
+            let entries = band_owner.global_slot(slot);
+            if let Some(band) = missing[offset..offset + entries.len()]
+                .iter()
+                .position(|&value| value > 0.0)
+            {
+                return Err(PlanewaveError::OccupiedBandNotLocal { slot, band });
+            }
+            offset += entries.len();
         }
         Ok(())
     }
@@ -328,6 +372,16 @@ impl<T: WaveScalar> Density<T> {
     /// that slot, including locked bands.  The output is the physical density
     /// `n(r)` (already divided by the cell volume) with `ncomp = 1`, or `4` in
     /// the spinor order `(charge, m_x, m_y, m_z)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed errors for incompatible blocks, a wrong output box or
+    /// component count, weight shape mismatches, and
+    /// [`PlanewaveError::OccupiedBandNotLocal`] when a band owned by this
+    /// column has nonzero weight but is not local (for example after
+    /// [`BandMap::compact`] dropped it).  That decision is agreed over the band
+    /// row, so every rank of the row returns the error before any rank
+    /// continues.  Propagates communication, FFT and tensor errors.
     pub fn compute_coarse(
         &mut self,
         engine: &mut CpuEngine,
@@ -427,6 +481,12 @@ impl<T: WaveScalar> Density<T> {
 
     /// Compute the smooth valence density and zero-pad it to the dense box,
     /// overwriting `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape error for a wrong dense box, and propagates the errors
+    /// of [`Self::compute_coarse`] (including
+    /// [`PlanewaveError::OccupiedBandNotLocal`]) and [`BoxMap::coarse_to_dense`].
     pub fn compute_dense(
         &mut self,
         engine: &mut CpuEngine,

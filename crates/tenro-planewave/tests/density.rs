@@ -156,6 +156,49 @@ fn direct_density_at(
     total / cell.volume()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn direct_spinor_density_at(
+    cell: &Cell,
+    sphere: &Sphere,
+    coeffs: &[(Vec<Complex64>, Vec<Complex64>)],
+    weights: &[f64],
+    box_: FftBox,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+) -> [f64; 4] {
+    let [n0, n1, n2] = box_.dims();
+    let mut total = [0.0f64; 4];
+    for (band, &weight) in weights.iter().enumerate() {
+        let (a_coeffs, c_coeffs) = &coeffs[band];
+        let mut a = Complex64::new(0.0, 0.0);
+        let mut c = Complex64::new(0.0, 0.0);
+        for (g_idx, &g) in sphere.g_vecs().iter().enumerate() {
+            let phase = 2.0
+                * std::f64::consts::PI
+                * (f64::from(g[0]) * i0 as f64 / n0 as f64
+                    + f64::from(g[1]) * i1 as f64 / n1 as f64
+                    + f64::from(g[2]) * i2 as f64 / n2 as f64);
+            let (sin, cos) = phase.sin_cos();
+            let factor = Complex64::new(cos, sin);
+            a += a_coeffs[g_idx] * factor;
+            c += c_coeffs[g_idx] * factor;
+        }
+        let a2 = a.norm_sqr();
+        let c2 = c.norm_sqr();
+        let cross = a.conj() * c;
+        total[0] += weight * (a2 + c2);
+        total[1] += weight * 2.0 * cross.re;
+        total[2] += weight * 2.0 * cross.im;
+        total[3] += weight * (a2 - c2);
+    }
+    let inv = 1.0 / cell.volume();
+    for value in &mut total {
+        *value *= inv;
+    }
+    total
+}
+
 fn assert_field_close(got: &[f64], expected: &[f64], what: &str) {
     let scale = expected
         .iter()
@@ -896,7 +939,7 @@ fn compacted_occupied_band_is_a_typed_error() {
     .unwrap();
     assert_eq!(results.len(), 2);
 
-    // Dropping every band makes each column report its own owned band.
+    // Dropping every band: all ranks agree on the first missing band.
     let sphere_c = Arc::clone(&sphere);
     let slots_c = slots.clone();
     let results = ProcessGrid::run_simulated(1, 2, move |grid| {
@@ -937,10 +980,80 @@ fn compacted_occupied_band_is_a_typed_error() {
         assert!(
             matches!(
                 error,
-                PlanewaveError::OccupiedBandNotLocal { slot: 0, band } if band == rank_b
+                PlanewaveError::OccupiedBandNotLocal { slot: 0, band: 0 }
             ),
-            "rank {rank_b} must report its own dropped band, got {error:?}"
+            "rank {rank_b} must report the agreed dropped band, got {error:?}"
         );
+    }
+}
+
+#[test]
+fn one_column_dropping_occupied_band_is_collective_error() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.0, GSphere::Full, &cell).unwrap());
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let coarse = FftBox::new([4, 4, 4]).unwrap();
+    let dense = FftBox::new([4, 4, 4]).unwrap();
+    let volume = cell.volume();
+    for (pg, pb) in [(1usize, 2usize), (2, 2)] {
+        for weights in [vec![vec![1.0, 1.0]], vec![vec![0.0, 1.0]]] {
+            let expect_error = weights[0][0] != 0.0;
+            let sphere_c = Arc::clone(&sphere);
+            let slots_c = slots.clone();
+            let weights_c = weights.clone();
+            let results = ProcessGrid::run_simulated(pg, pb, move |grid| {
+                let id = slots_c[0];
+                let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&sphere_c))], &grid)?);
+                let mut band_map = BandMap::block_cyclic(&[2usize], &grid, 1, false)?;
+                // Column 0 owns band 0 and drops it; column 1 owns and keeps
+                // band 1, so only one column sees a missing occupied band.
+                band_map.compact(0, &[1])?;
+                let block = WaveBlock::<f64>::zeros(
+                    slots_c.clone(),
+                    GSphere::Full,
+                    1,
+                    Arc::clone(&grid),
+                    Arc::clone(&g_map),
+                    band_map,
+                )?;
+                let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere_c), coarse)?);
+                let mut engine = CpuEngine::serial();
+                let mut density = Density::new(
+                    &mut engine,
+                    volume,
+                    coarse,
+                    dense,
+                    DenseLayout::serial(),
+                    Arc::clone(&grid),
+                    slots_c.clone(),
+                    Arc::clone(&g_map),
+                    vec![(id, map)],
+                    1,
+                )?;
+                let mut out = RealField::zeros(coarse, 1)?;
+                let result = density.compute_coarse(&mut engine, &block, &weights_c, &mut out);
+                Ok((grid.rank_g(), grid.rank_b(), result))
+            })
+            .unwrap();
+            assert_eq!(results.len(), pg * pb);
+            for (rank_g, rank_b, result) in results {
+                if expect_error {
+                    match result {
+                        Err(PlanewaveError::OccupiedBandNotLocal { slot: 0, band: 0 }) => {}
+                        other => panic!(
+                            "({pg}x{pb}) rank ({rank_g},{rank_b}) must return the agreed \
+                             OccupiedBandNotLocal for band 0, got {other:?}"
+                        ),
+                    }
+                } else {
+                    assert!(
+                        result.is_ok(),
+                        "({pg}x{pb}) rank ({rank_g},{rank_b}) zero-weight dropped band must \
+                         be accepted, got {result:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1161,6 +1274,120 @@ fn spinor_density_beyond_one_rank_at_gamma_g0() {
                         "spinor G=0 ({pg}x{pb}) comp {comp} at {r}: {got} vs {want}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn spinor_density_with_several_g_vectors_matches_direct_formula() {
+    let cell = cubic_cell(4.0);
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::Full, &cell).unwrap());
+    assert!(sphere.len() > 1, "test needs several G vectors");
+    let slots = vec![KsId { k: 0, spin: 0 }];
+    let id = slots[0];
+    let n_bands = 2;
+    let weights = vec![vec![1.25, 0.75]];
+    let coarse = FftBox::new([6, 6, 6]).unwrap();
+    let dense = FftBox::new([6, 6, 6]).unwrap();
+    let mut rng = 8181u64;
+    let coeffs: Vec<Vec<(Vec<Complex64>, Vec<Complex64>)>> = vec![
+        (0..n_bands)
+            .map(|_| {
+                (
+                    normalized_band(sphere.len(), &mut rng),
+                    normalized_band(sphere.len(), &mut rng),
+                )
+            })
+            .collect(),
+    ];
+    let [n0, n1, n2] = coarse.dims();
+    let mut expected = vec![0.0f64; coarse.len() * 4];
+    for i2 in 0..n2 {
+        for i1 in 0..n1 {
+            for i0 in 0..n0 {
+                let r = i0 + n0 * (i1 + n1 * i2);
+                let comps = direct_spinor_density_at(
+                    &cell,
+                    &sphere,
+                    &coeffs[0],
+                    &weights[0],
+                    coarse,
+                    i0,
+                    i1,
+                    i2,
+                );
+                for comp in 0..4 {
+                    expected[r + coarse.len() * comp] = comps[comp];
+                }
+            }
+        }
+    }
+    let coeffs = Arc::new(coeffs);
+    let weights_c = weights.clone();
+    let volume = cell.volume();
+    for (pg, pb) in [(1usize, 1usize), (1, 2), (2, 1), (2, 2)] {
+        let sphere_c = Arc::clone(&sphere);
+        let slots_c = slots.clone();
+        let coeffs_c = Arc::clone(&coeffs);
+        let weights_c = weights_c.clone();
+        let results = ProcessGrid::run_simulated(pg, pb, move |grid| {
+            let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&sphere_c))], &grid)?);
+            let band_map = BandMap::block_cyclic(&[n_bands], &grid, 1, false)?;
+            let local_g = g_map.local_slot(id)?;
+            let local_bands = band_map.local_slot(0);
+            let g_max = local_g.len().max(1);
+            let band_max = local_bands.len().max(1);
+            let nan = Complex64::new(f64::NAN, f64::NAN);
+            let mut data = vec![nan; g_max * 2 * band_max];
+            for (b_idx, &global_band) in local_bands.iter().enumerate() {
+                let (a_coeffs, c_coeffs) = &coeffs_c[0][global_band];
+                for (row, &global_g) in local_g.iter().enumerate() {
+                    data[index(g_max, 2, band_max, row, 0, b_idx, 0)] = a_coeffs[global_g];
+                    data[index(g_max, 2, band_max, row, 1, b_idx, 0)] = c_coeffs[global_g];
+                }
+            }
+            let tensor = TypedTensor::from_vec_col_major([g_max, 2, band_max, 1], data)?;
+            let block = WaveBlock::from_data(
+                tensor,
+                slots_c.clone(),
+                GSphere::Full,
+                2,
+                Arc::clone(&grid),
+                Arc::clone(&g_map),
+                band_map,
+            )?;
+            let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere_c), coarse)?);
+            let mut engine = CpuEngine::serial();
+            let mut density = Density::new(
+                &mut engine,
+                volume,
+                coarse,
+                dense,
+                DenseLayout::serial(),
+                Arc::clone(&grid),
+                slots_c.clone(),
+                Arc::clone(&g_map),
+                vec![(id, map)],
+                1,
+            )?;
+            let mut out = RealField::zeros(coarse, 4)?;
+            density.compute_coarse(&mut engine, &block, &weights_c, &mut out)?;
+            Ok(out.data_slice().to_vec())
+        })
+        .unwrap();
+        assert_eq!(results.len(), pg * pb);
+        let scale = expected
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+        for out in results {
+            for (idx, (&got, &want)) in out.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-10 * scale,
+                    "spinor multi-G ({pg}x{pb}) at {idx}: {got} vs {want}"
+                );
             }
         }
     }
