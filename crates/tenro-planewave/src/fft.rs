@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftNorm, FftnOptions};
@@ -13,6 +14,10 @@ use crate::comm::ProcessGrid;
 use crate::error::PlanewaveError;
 use crate::scalar::{WaveScalar, cadd, cnorm_sq, cscale};
 use crate::sphere::{FftBox, GMap, GSphere, KsId, Sphere, SphereBoxMap, WaveBlock};
+use crate::timing::{
+    LOCAL_STAGES, STAGE_FFT_BACKWARD, STAGE_FFT_FORWARD, STAGE_GATHER, STAGE_LOCAL_POTENTIAL,
+    STAGE_SCATTER, StageTimer,
+};
 
 /// Dense-grid rank layout; serial in part 2a, independent of `ProcessGrid`.
 #[derive(Clone, Debug)]
@@ -316,6 +321,17 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         psi: &WaveBlock<T>,
         out: &mut WaveBlock<T>,
     ) -> Result<(), PlanewaveError> {
+        self.apply_local_inner(engine, v, psi, out, None)
+    }
+
+    pub(crate) fn apply_local_inner(
+        &mut self,
+        engine: &mut CpuEngine,
+        v: &TypedTensor<T>,
+        psi: &WaveBlock<T>,
+        out: &mut WaveBlock<T>,
+        timer: Option<&StageTimer>,
+    ) -> Result<(), PlanewaveError> {
         self.check_engine_width(engine)?;
         self.validate_block(psi)?;
         self.validate_block(out)?;
@@ -388,6 +404,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
             token
                 .fork_sized_slots(shares_ref, worker_slots, |task, slot, _child| {
                     let outcome = (|| -> Result<(), PlanewaveError> {
+                        let mut stage_ns = [0u64; LOCAL_STAGES];
                         let start = task * batch_total / tasks;
                         let end = (task + 1) * batch_total / tasks;
                         for batch in &batches_ref[start..end] {
@@ -400,12 +417,13 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                             let n_g_local = n_g[slot_index];
                             let count = batch.count;
                             let needed = box_len * spinor * count;
+                            let g_local = g_map_ref.local_slot(id)?;
+                            let stage_start = timer.map(|_| Instant::now());
                             if slot.box_buf.len() < needed {
                                 slot.box_buf
                                     .resize(needed, Complex::new(T::zero(), T::zero()));
                             }
                             slot.box_buf[..needed].fill(Complex::new(T::zero(), T::zero()));
-                            let g_local = g_map_ref.local_slot(id)?;
                             for b in 0..count {
                                 for spin_axis in 0..spinor {
                                     for (row, &global_g) in
@@ -423,7 +441,11 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                     }
                                 }
                             }
+                            if let Some(start) = stage_start {
+                                stage_ns[STAGE_GATHER] += start.elapsed().as_nanos() as u64;
+                            }
                             let shape = [dims[0], dims[1], dims[2], spinor, count];
+                            let stage_start = timer.map(|_| Instant::now());
                             T::ifftn_in_place(
                                 &mut slot.executor,
                                 &mut slot.engine,
@@ -431,7 +453,11 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                 &mut slot.box_buf[..needed],
                                 opts,
                             )?;
+                            if let Some(start) = stage_start {
+                                stage_ns[STAGE_FFT_FORWARD] += start.elapsed().as_nanos() as u64;
+                            }
                             // Multiply by the potential on the coarse box.
+                            let stage_start = timer.map(|_| Instant::now());
                             for r in 0..box_len {
                                 if spinor == 1 {
                                     let component = if v_scalar || v_ncomp == 1 { 0 } else { spin };
@@ -478,6 +504,11 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                     }
                                 }
                             }
+                            if let Some(start) = stage_start {
+                                stage_ns[STAGE_LOCAL_POTENTIAL] +=
+                                    start.elapsed().as_nanos() as u64;
+                            }
+                            let stage_start = timer.map(|_| Instant::now());
                             T::fftn_in_place(
                                 &mut slot.executor,
                                 &mut slot.engine,
@@ -485,6 +516,10 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                 &mut slot.box_buf[..needed],
                                 opts,
                             )?;
+                            if let Some(start) = stage_start {
+                                stage_ns[STAGE_FFT_BACKWARD] += start.elapsed().as_nanos() as u64;
+                            }
+                            let stage_start = timer.map(|_| Instant::now());
                             let mut guard = out_mutex.lock().map_err(|_| PlanewaveError::Comm {
                                 what: "wavefunction output mutex poisoned",
                             })?;
@@ -506,6 +541,12 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                     }
                                 }
                             }
+                            if let Some(start) = stage_start {
+                                stage_ns[STAGE_SCATTER] += start.elapsed().as_nanos() as u64;
+                            }
+                        }
+                        if let Some(timer) = timer {
+                            timer.add_local(task, &stage_ns);
                         }
                         Ok(())
                     })();
