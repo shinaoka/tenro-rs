@@ -8,8 +8,9 @@
 //! reproducible potential, then times one `apply` (`H`, `S = 1`) on a
 //! 640-band block at Gamma.
 //!
-//! The potential is the local ionic potential `V_loc(G)` of the neutral
-//! superposition of the 128 Si atoms from `si-paw-pbe`, evaluated on the
+//! The potential is the bare, unscreened ionic local potential `V_loc(G)`
+//! of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no
+//! screening by the electron density), evaluated on the
 //! dense sphere at `pw_cutoff = 2 gk_cutoff` (100 Ha) and transformed to the
 //! 132x132x132 dense/coarse box. It is finite and reproducible from the
 //! dataset alone. In the current norm-conserving operator the local part is
