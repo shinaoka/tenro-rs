@@ -1,0 +1,98 @@
+{
+  "control": {
+    "processing_unit": "cpu",
+    "verbosity": 1
+  },
+  "parameters": {
+    "electronic_structure_method": "pseudopotential",
+    "xc_functionals": [
+      "XC_GGA_X_PBE",
+      "XC_GGA_C_PBE"
+    ],
+    "smearing": "gaussian",
+    "smearing_width": 0.005,
+    "use_symmetry": true,
+    "gk_cutoff": 5.0,
+    "pw_cutoff": 10.0,
+    "energy_tol": 0.0001,
+    "num_dft_iter": 2,
+    "ngridk": [
+      3,
+      3,
+      5
+    ],
+    "num_mag_dims": 0
+  },
+  "iterative_solver": {
+    "type": "davidson"
+  },
+  "unit_cell": {
+    "lattice_vectors": [
+      [
+        8.680834898693401,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        8.680834898693401,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        5.591132684930266
+      ]
+    ],
+    "lattice_vectors_scale": 1.0,
+    "atom_types": [
+      "Ti",
+      "O"
+    ],
+    "atom_files": {
+      "Ti": "<dataset-cache>/Ti.pbe-spn-kjpaw_psl.1.0.0.UPF",
+      "O": "<dataset-cache>/O.pbe-n-kjpaw_psl.1.0.0.UPF"
+    },
+    "atoms": {
+      "Ti": [
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.5,
+          0.5,
+          0.5
+        ]
+      ],
+      "O": [
+        [
+          0.3048,
+          0.3048,
+          0.0
+        ],
+        [
+          0.6952,
+          0.6952,
+          0.0
+        ],
+        [
+          0.8048,
+          0.19519999999999998,
+          0.5
+        ],
+        [
+          0.19519999999999998,
+          0.8048,
+          0.5
+        ]
+      ]
+    }
+  },
+  "mixer": {
+    "beta": 0.7,
+    "type": "anderson",
+    "max_history": 8
+  }
+}

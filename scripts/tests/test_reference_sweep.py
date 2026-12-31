@@ -44,8 +44,8 @@ class InputGenerationTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._temp.cleanup()
 
-    def test_repository_generates_inputs_for_all_64_calculations(self) -> None:
-        self.assertEqual(len(self.calculations), 64)
+    def test_repository_generates_inputs_for_all_69_calculations(self) -> None:
+        self.assertEqual(len(self.calculations), 69)
         seen = set()
         for calculation in self.calculations:
             calc_id = calculation["id"]
@@ -55,7 +55,7 @@ class InputGenerationTest(unittest.TestCase):
             self.assertEqual(sirius["parameters"]["xc_functionals"], RUNNER.SIRIUS_XC[calculation["functional"]])
             self.assertEqual(sirius["parameters"]["gk_cutoff"], RUNNER.GK_CUTOFF_BOHR)
             self.assertEqual(sirius["parameters"]["pw_cutoff"], RUNNER.PW_CUTOFF_BOHR)
-            self.assertEqual(sirius["parameters"]["ngridk"], [1, 1, 1])
+            self.assertEqual(sirius["parameters"]["ngridk"], calculation.get("kgrid", [1, 1, 1]))
             elements = [self.datasets[ref]["element"] for ref in calculation["datasets"]]
             expected_types = (
                 ["Fe1", "Fe2"]
@@ -93,7 +93,7 @@ class InputGenerationTest(unittest.TestCase):
             self.assertIn("K_POINTS automatic", qe)
             json.dumps(sirius)
 
-        self.assertEqual(len(seen), 64)
+        self.assertEqual(len(seen), 69)
 
     def test_compound_isolated_and_spin_inputs(self) -> None:
         by_id = {calculation["id"]: calculation for calculation in self.calculations}
@@ -128,6 +128,36 @@ class InputGenerationTest(unittest.TestCase):
         self.assertIn("Fe1 55.845 Fe.pbe-spn-kjpaw_psl.1.0.0.UPF", qe)
         self.assertIn("Fe2 55.845 Fe.pbe-spn-kjpaw_psl.1.0.0.UPF", qe)
 
+    def test_explicit_gate_geometry_inputs(self) -> None:
+        by_id = {calculation["id"]: calculation for calculation in self.calculations}
+        sirius, qe = RUNNER.generate_inputs(by_id["gate-tio2-rutile"], self.datasets, self.cache)
+        self.assertEqual(sirius["unit_cell"]["atom_types"], ["Ti", "O"])
+        self.assertEqual(sum(len(v) for v in sirius["unit_cell"]["atoms"].values()), 6)
+        self.assertEqual(sirius["parameters"]["ngridk"], [3, 3, 5])
+        self.assertAlmostEqual(sirius["unit_cell"]["lattice_vectors"][0][0], 4.5937 / RUNNER.BOHR_TO_ANGSTROM)
+        self.assertIn("  nat = 6", qe)
+        self.assertIn("3 3 5 0 0 0", qe)
+
+        sirius, qe = RUNNER.generate_inputs(by_id["gate-al-slab"], self.datasets, self.cache)
+        self.assertEqual(sum(len(v) for v in sirius["unit_cell"]["atoms"].values()), 4)
+        self.assertAlmostEqual(sirius["unit_cell"]["lattice_vectors"][2][2], 16.0 / RUNNER.BOHR_TO_ANGSTROM)
+        self.assertIn("8 8 1 0 0 0", qe)
+
+        sirius, qe = RUNNER.generate_inputs(by_id["gate-si-large-gamma"], self.datasets, self.cache)
+        self.assertEqual(sum(len(v) for v in sirius["unit_cell"]["atoms"].values()), 216)
+        self.assertFalse(sirius["parameters"]["use_symmetry"])
+        self.assertEqual(sirius["parameters"]["ngridk"], [1, 1, 1])
+        self.assertIn("  nosym = .true.", qe)
+        self.assertEqual(by_id["gate-si-large-gamma"]["threads"], 16)
+        self.assertEqual(by_id["gate-si-large-gamma"]["timeout_seconds"], 900)
+
+        smearing = RUNNER.resolve_smearing("fermi-dirac", 0.005)
+        sirius, qe = RUNNER.generate_inputs(
+            by_id["gate-al-fcc"], self.datasets, self.cache, smearing
+        )
+        self.assertEqual(sirius["parameters"]["smearing"], "fermi_dirac")
+        self.assertIn("  smearing = 'fermi-dirac'", qe)
+
     def test_smearing_parameter_is_written_into_both_inputs(self) -> None:
         by_id = {calculation["id"]: calculation for calculation in self.calculations}
         smearing = RUNNER.resolve_smearing("fermi-dirac", 0.01)
@@ -148,6 +178,13 @@ class InputGenerationTest(unittest.TestCase):
         self.assertEqual(sirius["parameters"]["smearing_width"], 0.0025)
         self.assertIn("  smearing = 'marzari-vanderbilt'", qe)
         self.assertIn("  degauss = 0.005000", qe)
+
+    def test_explicit_fft_grid_is_optional(self) -> None:
+        by_id = {calculation["id"]: calculation for calculation in self.calculations}
+        model = RUNNER.build_model(by_id["t0.2-isolated-sr-paw"], self.datasets, self.cache)
+        self.assertNotIn("nr1", RUNNER.generate_qe_input(model, self.cache))
+        qe = RUNNER.generate_qe_input(model, self.cache, (75, 75, 75))
+        self.assertIn("  nr1 = 75, nr2 = 75, nr3 = 75", qe)
 
     def test_invalid_smearing_is_rejected(self) -> None:
         with self.assertRaisesRegex(RUNNER.SweepError, "unsupported smearing model"):
