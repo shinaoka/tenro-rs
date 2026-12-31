@@ -11,6 +11,12 @@ description = "Everything that touches the plane-wave layout."
 default = []
 mpi = []
 cuda = []
+fftw = ["tenferro-fft/fftw"]
+
+[[example]]
+name = "bench_fft_h"
+path = "examples/bench_fft_h.rs"
+test = true
 
 [dependencies]
 tenro-atomdata = { path = "../tenro-atomdata" }
