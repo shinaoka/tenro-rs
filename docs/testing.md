@@ -59,6 +59,21 @@ and `reference/stage2-gate-manifest.tsv`.
 These are targets. If a term cannot reach them because of a different but valid discretization, the cause is documented, and the convergence of both
 programs to the same limit is shown instead.
 
+### Silicon norm-conserving UPF projector cutoff (step 2a.8)
+
+`Si.pw-mt_fhi.UPF` has `cutoff_radius_index="345"` on its three projector tables while the beta values are still nonzero at index 345 and exactly zero from index 346. The unmodified file misses the 0.01 mRy/atom total-energy target against QE 7.6 at equal settings (tenro -7.3067916346 Ha vs QE -14.61337023 Ry = -7.3066851150 Ha per two-atom cell, difference -0.1065 mRy/atom). The cause is how the end of the projectors at `cutoff_radius_index` is treated, not the local potential (`VlocTable` matches Simpson quadrature on refined meshes to ~1e-8 Ha) and not Ewald. Black-box runs on modified copies of the UPF:
+
+| UPF | tenro (Ha) | QE (Ha) | tenro - QE (mRy/atom) |
+|---|---:|---:|---:|
+| original (cutoff index 345) | -7.3067916346 | -7.3066851150 | -0.1065 |
+| 2x radial mesh | -7.3067625654 | -7.306694150 | -0.0684 |
+| 4x radial mesh | -7.3067332597 | -7.306694075 | -0.0392 |
+| 8x radial mesh | -7.3067148969 | -7.306694070 | -0.0208 |
+| original mesh, cutoff index 375 (added beta values all zero) | -7.3067916346 | -7.306802855 | +0.0112 |
+| 4x mesh, same cutoff radius as index 375 (index 1497) | -7.3067911007 | -7.306791110 | +0.00001 |
+
+With cutoff index 345 tenro approaches QE's limit only at first order in the mesh spacing; moving the cutoff out makes the two codes agree to about 1e-8 Ha (Ha-level agreement). The tolerance is unchanged; the maintainer decides whether this meets the criterion. Eigenvalues relative to the highest occupied level agree with QE within QE's 0.1 meV print precision (absolute offset about 0.27 meV).
+
 ## Tolerances against SIRIUS for components (same input, same grids)
 
 | Quantity | Target |

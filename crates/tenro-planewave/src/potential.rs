@@ -16,8 +16,9 @@
 //! functional is evaluated by `xcx` (Slater exchange and Perdew-Wang 1992
 //! correlation for `LDA-PW`, unpolarized). `xcx` returns zero energy and zero
 //! potential for densities below its `1e-15` threshold, including negative
-//! values and NaN; the C1 admissible-density cut of the book and spin/GGA terms
-//! belong to step 2b.5.
+//! values; the C1 admissible-density cut of the book and spin/GGA terms belong
+//! to step 2b.5. A non-finite (NaN or infinite) density is rejected with
+//! [`PlanewaveError::NonFinite`] before Hartree or XC evaluation.
 //!
 //! The potential is the derivative of the discrete energy with respect to the
 //! dense-grid density values: `dE_H/dn(r) = (Omega/N) V_H(r)` and
@@ -25,8 +26,9 @@
 //! `xc_energy_density` is the energy per particle `eps_xc`; the total energy is
 //! `(Omega/N) sum_r n(r) eps_xc(r)`. SIRIUS clips negative densities in its XC
 //! kernel and returns the uncut derivative; this slice evaluates `xcx`
-//! directly, so densities below `1e-15` and NaN contribute zero energy and
-//! potential (the C1 admissible-density cut belongs to step 2b.5).
+//! directly, so densities below `1e-15` (including negative values) contribute
+//! zero energy and potential, while non-finite densities are rejected (the C1
+//! admissible-density cut belongs to step 2b.5).
 //!
 //! `V_eff = V_loc + V_H + V_xc` is assembled on the dense box and brought to
 //! the wavefunction (coarse) box with the T2.1 map
@@ -280,13 +282,21 @@ impl Potential {
         Ok(())
     }
 
+    fn validate_finite_density(&self, density: &RealField) -> Result<(), PlanewaveError> {
+        if density.data_slice().iter().any(|value| !value.is_finite()) {
+            return Err(PlanewaveError::NonFinite { what: "density" });
+        }
+        Ok(())
+    }
+
     /// Hartree potential `V_H(r)` and energy `E_H` from `density` on the dense
     /// box, writing `V_H` into `v_hartree`. `G = 0` is dropped.
     ///
     /// # Errors
     ///
-    /// Returns shape errors for a wrong box or component count, and propagates
-    /// FFT and tensor errors.
+    /// Returns [`PlanewaveError::NonFinite`] if the density has a NaN or
+    /// infinite value, shape errors for a wrong box or component count, and
+    /// propagates FFT and tensor errors.
     pub fn hartree_into(
         &mut self,
         engine: &mut CpuEngine,
@@ -295,6 +305,7 @@ impl Potential {
     ) -> Result<f64, PlanewaveError> {
         self.validate_dense(density, "dense density box")?;
         self.validate_dense(v_hartree, "Hartree potential box")?;
+        self.validate_finite_density(density)?;
         real_to_g(&mut self.dense_fft, engine, density, &mut self.g_scratch)?;
         let mut sum = 0.0;
         {
@@ -321,8 +332,9 @@ impl Potential {
     ///
     /// # Errors
     ///
-    /// Returns shape errors for a wrong box or component count, and propagates
-    /// `xcx` evaluation errors.
+    /// Returns [`PlanewaveError::NonFinite`] if the density has a NaN or
+    /// infinite value, shape errors for a wrong box or component count, and
+    /// propagates `xcx` evaluation errors.
     pub fn xc_into(
         &mut self,
         density: &RealField,
@@ -332,6 +344,7 @@ impl Potential {
         self.validate_dense(density, "dense density box")?;
         self.validate_dense(v_xc, "XC potential box")?;
         self.validate_dense(xc_energy_density, "XC energy-density box")?;
+        self.validate_finite_density(density)?;
         let rho = density.data_slice();
         let np = rho.len();
         let input = XcInput::lda(rho);
@@ -344,9 +357,7 @@ impl Potential {
             let eps = exchange.exc[index] + correlation.exc[index];
             v_xc_data[index] = exchange.vrho[index] + correlation.vrho[index];
             eps_data[index] = eps;
-            if !rho[index].is_nan() {
-                energy += rho[index] * eps;
-            }
+            energy += rho[index] * eps;
         }
         Ok(self.volume / np as f64 * energy)
     }

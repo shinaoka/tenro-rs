@@ -945,8 +945,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
         out: &mut [T],
     ) -> Result<(), PlanewaveError> {
         // Hand-written contraction: each G row of B D B^H is a single-row
-        // bilinear form over the atom projectors; the cached per-slot diagonal
-        // path evaluates it directly to avoid a tenferro GEMM dispatch per row.
+        // bilinear form over the atom projectors, evaluated directly to avoid
+        // a tenferro GEMM dispatch per row.
         let table_slot = *self
             .table_slots
             .get(&id)

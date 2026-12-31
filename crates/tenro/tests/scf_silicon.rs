@@ -258,15 +258,30 @@ struct EnergyReport {
 }
 
 fn stored_reference() -> Option<ReferenceFile> {
-    let base = if let Some(dir) = std::env::var_os("TENRO_REFERENCE_DIR") {
-        PathBuf::from(dir)
+    let (base, required) = if let Some(dir) = std::env::var_os("TENRO_REFERENCE_DIR") {
+        let base = PathBuf::from(dir);
+        assert!(
+            base.is_dir(),
+            "TENRO_REFERENCE_DIR is set to {}, which is not a directory",
+            base.display()
+        );
+        (base, true)
     } else {
-        PathBuf::from(std::env::var_os("HOME")?).join("work/tenro-ref/p68.3")
+        let base = PathBuf::from(std::env::var_os("HOME")?).join("work/tenro-ref/p68.3");
+        if !base.is_dir() {
+            return None;
+        }
+        (base, false)
     };
     let path = base
         .join("stage2-gate-nc-lda")
         .join("stage2-gate-nc-lda.ref");
     if !path.is_file() {
+        assert!(
+            !required,
+            "TENRO_REFERENCE_DIR is set, but stored reference {} is missing",
+            path.display()
+        );
         eprintln!(
             "skipping stored SIRIUS comparison: {} is missing",
             path.display()
@@ -719,12 +734,22 @@ fn scf_silicon() {
         qe_total_ha, report.direct_total, qe_diff_mry_atom
     );
 
-    // Steady-state allocation check: Davidson alone has none; a full SCF step
-    // allocates only the four result vectors of the two xcx::Functional::eval
-    // calls inside Potential::xc_into (xcx 0.3.1 has no output-buffer API).
+    // Steady-state allocation check: perturb the converged start so the
+    // measured Davidson solve is a real solve (not the one-iteration no-op of
+    // an already converged start), warm up the solver on that start, then
+    // measure the identical solve. A full SCF step calls
+    // Potential::compute_into twice (input and output density), so its two
+    // xcx evaluations per call account for eight result vectors; mixing and
+    // Davidson allocate nothing.
+    let mut prng = 0x77u64;
+    for value in start.data.iter_mut() {
+        *value += Complex64::new(1.0e-2 * lcg(&mut prng), 1.0e-2 * lcg(&mut prng));
+    }
+    solver.solve(&metric, &mut layout_operator, &start).unwrap();
     let davidson_alloc = measure(|| {
         solver.solve(&metric, &mut layout_operator, &start).unwrap();
     });
+    let davidson_iterations = solver.result().iterations;
     let step_alloc = measure(|| {
         let _ = {
             let mut engine_guard = engine_handle.borrow_mut();
@@ -778,13 +803,35 @@ fn scf_silicon() {
         let kin = kinetic_energy(&layout_psi, &weights, &kinetic, &g_map, slot_id);
         let nonl = nonlocal_energy(&table, &d_ion, &layout_psi, &weights, &mut p_buf);
         let _ = kin + nonl;
+        let energies_out = {
+            let mut engine_guard = engine_handle.borrow_mut();
+            potential
+                .compute_into(&mut engine_guard, &n_out, &vloc, &mut fields)
+                .unwrap()
+        };
+        let _ = (
+            energies_out.local,
+            energies_out.hartree,
+            energies_out.xc,
+            energies_out.hartree_integral,
+            energies_out.xc_integral,
+        );
+        let out = n_out.data_slice();
+        let inp = n_in.data_mut();
+        for index in 0..inp.len() {
+            inp[index] = (1.0 - beta) * inp[index] + beta * out[index];
+        }
     });
     eprintln!(
-        "steady-state allocations: Davidson {davidson_alloc}, full SCF step {step_alloc} (xcx result vectors only)"
+        "steady-state allocations: Davidson {davidson_alloc} ({davidson_iterations} iterations), full SCF step {step_alloc} (two compute_into calls = eight xcx result vectors; Davidson and mixing zero)"
+    );
+    assert!(
+        davidson_iterations > 1,
+        "allocation check did not run a real Davidson solve"
     );
     assert_eq!(davidson_alloc, 0, "Davidson allocated after warm-up");
     assert_eq!(
-        step_alloc, 4,
-        "SCF step allocated beyond the four xcx result vectors"
+        step_alloc, 8,
+        "SCF step allocated beyond the eight xcx result vectors"
     );
 }

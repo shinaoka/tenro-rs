@@ -789,7 +789,7 @@ fn xc_functional_label_and_field_errors() {
 }
 
 #[test]
-fn negative_and_nan_densities_contribute_zero_xc_energy_and_potential() {
+fn negative_density_contributes_zero_and_non_finite_density_is_rejected() {
     let cell = cubic_cell(4.0);
     let sphere = Arc::new(Sphere::density(1.5, &cell).unwrap());
     let box_ = FftBox::new([8, 8, 8]).unwrap();
@@ -811,24 +811,49 @@ fn negative_and_nan_densities_contribute_zero_xc_energy_and_potential() {
         rho[2] = 0.0;
         rho[3] = 1.0e-16;
         rho[4] = 0.1;
-        rho[5] = f64::NAN;
     }
     let mut v_xc = RealField::zeros(box_, 1).unwrap();
     let mut eps = RealField::zeros(box_, 1).unwrap();
     let energy = potential.xc_into(&density, &mut v_xc, &mut eps).unwrap();
     assert!(
         energy.is_finite(),
-        "XC energy with negative/NaN density: {energy}"
+        "XC energy with negative density: {energy}"
     );
     let weight = cell.volume() / box_.len() as f64;
     let expected = weight * 0.1 * eps.data_slice()[4];
     assert!((energy - expected).abs() <= 1.0e-14 * expected.abs().max(1.0));
-    for &index in &[0usize, 1, 2, 3, 5] {
+    for &index in &[0usize, 1, 2, 3] {
         assert_eq!(v_xc.data_slice()[index], 0.0, "v_xc[{index}]");
         assert_eq!(eps.data_slice()[index], 0.0, "eps[{index}]");
     }
     assert!(v_xc.data_slice()[4].is_finite() && v_xc.data_slice()[4] != 0.0);
     assert!(eps.data_slice()[4].is_finite() && eps.data_slice()[4] != 0.0);
+
+    // A NaN or infinite density is a typed error, not a finite energy.
+    let mut v_h = RealField::zeros(box_, 1).unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        density.data_mut()[5] = bad;
+        let err = potential
+            .xc_into(&density, &mut v_xc, &mut eps)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                tenro_planewave::PlanewaveError::NonFinite { what: "density" }
+            ),
+            "xc_into error for density value {bad}: {err:?}"
+        );
+        let err = potential
+            .hartree_into(&mut CpuEngine::serial(), &density, &mut v_h)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                tenro_planewave::PlanewaveError::NonFinite { what: "density" }
+            ),
+            "hartree_into error for density value {bad}: {err:?}"
+        );
+    }
 }
 
 #[test]
