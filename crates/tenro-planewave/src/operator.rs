@@ -128,6 +128,8 @@ impl<T: WaveScalar> ChunkData<T> {
 /// Kept as a stack-allocated slot bound so task dispatch never heap-allocates.
 const MAX_NONLOCAL_TASKS: usize = 256;
 
+type NonlocalTaskSlot<'a, T> = Option<(&'a mut NonlocalWorker<T>, &'a mut [Complex<T>])>;
+
 struct NonlocalWorker<T: WaveScalar> {
     engine: CpuEngine,
     p_buf: Vec<Complex<T>>,
@@ -537,7 +539,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             }))
         };
 
-        let nonlocal_threads = engine.num_threads().max(1).min(MAX_NONLOCAL_TASKS);
+        let nonlocal_threads = engine.num_threads().clamp(1, MAX_NONLOCAL_TASKS);
         let nonlocal_workers = (0..nonlocal_threads)
             .map(|_| NonlocalWorker::new())
             .collect();
@@ -851,8 +853,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                     for worker in nonlocal_workers[..tasks].iter_mut() {
                         worker.err = None;
                     }
-                    let mut task_slots: [Option<(&mut NonlocalWorker<T>, &mut [Complex<T>])>;
-                        MAX_NONLOCAL_TASKS] = std::array::from_fn(|_| None);
+                    let mut task_slots: [NonlocalTaskSlot<'_, T>; MAX_NONLOCAL_TASKS] =
+                        std::array::from_fn(|_| None);
                     let mut rest_h = h_slot;
                     for (task, worker) in nonlocal_workers[..tasks].iter_mut().enumerate() {
                         let b_start = task * n_bands / tasks;
@@ -1044,8 +1046,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                     for worker in nonlocal_workers[..tasks].iter_mut() {
                         worker.err = None;
                     }
-                    let mut task_slots: [Option<(&mut NonlocalWorker<T>, &mut [Complex<T>])>;
-                        MAX_NONLOCAL_TASKS] = std::array::from_fn(|_| None);
+                    let mut task_slots: [NonlocalTaskSlot<'_, T>; MAX_NONLOCAL_TASKS] =
+                        std::array::from_fn(|_| None);
                     let mut rest_h = h_slot;
                     for (task, worker) in nonlocal_workers[..tasks].iter_mut().enumerate() {
                         let b_start = task * n_bands / tasks;
