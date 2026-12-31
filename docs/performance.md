@@ -311,7 +311,27 @@ cargo run --release -p tenro-planewave --example time_h -- --threads 8 --warmup 
 
 ### Timing driver for H on the size-M cell (issue #93)
 
-`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; `S = 1` is the current norm-conserving operator path. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1 thread and 0 at 8 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98).
+`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; `S = 1` is the current norm-conserving operator path. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1, 8 and 12 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98). For small band blocks at large `n_g` the nonlocal stage splits the local G rows across workers instead of splitting bands, so each worker reads only its slice of the projector table (issue #105; when the projector table is at least 4 MiB, the measured limit against the band-parallel path is 256 bands at 8 threads and 640 bands at 12 threads, the latter also the about 1 GiB staging-buffer cap, see `crates/tenro-planewave/src/operator.rs`). The path-selection limits (256 bands at 8 threads, 640 at 12) were measured on `evo`; on `evo2` the split still wins at the largest block (640 bands), so whether the limit is needed at all is to be looked at later.
+
+On `evo2` (job 10661, three rounds alternating `main` `082c927` against head `1b073f8`, median of the nonlocal stage in ms; CPU mask 0-11 for the 12-thread rows, same on both sides; host MHz not recorded here), every measured case is faster with the split, 1.4 to 6.9 times; 128 bands were not measured:
+
+| Threads | Atoms | Bands | main (ms) | head (ms) | main/head |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 8 | 8 | 52.3 | 12.7 | 4.12 |
+| 8 | 8 | 12 | 63.2 | 14.9 | 4.24 |
+| 8 | 8 | 32 | 66.8 | 31.2 | 2.14 |
+| 8 | 8 | 64 | 96.2 | 54.4 | 1.77 |
+| 8 | 8 | 256 | 275 | 188 | 1.46 |
+| 8 | 8 | 640 | 639 | 458 | 1.40 |
+| 8 | 64 | 32 | 559 | 207 | 2.70 |
+| 8 | 64 | 48 | 668 | 285 | 2.34 |
+| 12 | 8 | 8 | 51.6 | 8.0 | 6.45 |
+| 12 | 8 | 12 | 63.7 | 9.2 | 6.92 |
+| 12 | 8 | 32 | 82.0 | 20.2 | 4.06 |
+| 12 | 8 | 256 | 314 | 139 | 2.26 |
+| 12 | 8 | 640 | 659 | 342 | 1.93 |
+| 12 | 64 | 32 | 640 | 129 | 4.96 |
+| 12 | 64 | 48 | 717 | 179 | 4.01 |
 
 ```sh
 python3 scripts/fetch-datasets.py --only si-paw-pbe

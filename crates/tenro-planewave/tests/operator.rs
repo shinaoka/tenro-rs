@@ -6,6 +6,7 @@ use common::{cubic_cell, random_complex};
 use tenferro_cpu::CpuEngine;
 use tenferro_tensor::{Complex64, TypedTensor};
 use tenro_atomdata::Species;
+use tenro_atomdata::bessel::extended_q_max;
 use tenro_atomdata::synthetic;
 use tenro_crystal::{Atom, Cell};
 use tenro_planewave::atoms::{ProjectorChunkSource, ProjectorTable};
@@ -1990,4 +1991,279 @@ fn simulated_g_and_band_splits_threaded_spinor_and_uneven_bands() {
             );
         }
     }
+}
+
+#[test]
+fn simulated_g_and_band_splits_g_row_fallback_matches_serial_and_is_deterministic() {
+    // Issue #105: with a large projector table and few bands per worker, the
+    // pg > 1 path also uses the G-row split fallback.  16 atoms x 18 projectors
+    // with n_g large enough that each rank's local table exceeds the table-size floor.
+    let mut species = synthetic::norm_conserving().unwrap();
+    let s = species.projectors[0].clone();
+    let p_channel = species.projectors[1].clone();
+    let mut d_channel = p_channel.clone();
+    d_channel.l = 2;
+    species.projectors = vec![
+        s.clone(),
+        s,
+        p_channel.clone(),
+        p_channel,
+        d_channel.clone(),
+        d_channel,
+    ];
+    let basis = species_basis(&species);
+    assert_eq!(basis, 18);
+    let n_atoms = 16usize;
+    let mut atoms = Vec::with_capacity(n_atoms);
+    for n2 in 0..2 {
+        for n1 in 0..2 {
+            for n0 in 0..2 {
+                for b in [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]] {
+                    atoms.push((
+                        [
+                            (n0 as f64 + b[0]) / 2.0,
+                            (n1 as f64 + b[1]) / 2.0,
+                            (n2 as f64 + b[2]) / 2.0,
+                        ],
+                        0usize,
+                    ));
+                }
+            }
+        }
+    }
+    let cell = cell_with_atoms([[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 9.0]], &atoms);
+    let coarse = FftBox::new([40, 40, 40]).unwrap();
+    let slot = KsId { k: 0, spin: 0 };
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 24.0, GSphere::Full, &cell).unwrap());
+    let spinor = 2usize;
+    let n_bands = 2usize;
+    let threads = 2usize;
+    let d_rows = vec![basis * spinor; n_atoms];
+    let d_blocks = hermitian_blocks(&d_rows, 0x1050_7777_1111_2222);
+    let zero_potential = || tensor_from_parts(&[40, 40, 40], &vec![0.0f64; coarse.len()]);
+
+    let reciprocal = *cell.reciprocal();
+    let max_q = sphere
+        .g_vecs()
+        .iter()
+        .map(|&g| {
+            let q = [f64::from(g[0]), f64::from(g[1]), f64::from(g[2])];
+            let q_cart = [
+                q[0] * reciprocal[0][0] + q[1] * reciprocal[1][0] + q[2] * reciprocal[2][0],
+                q[0] * reciprocal[0][1] + q[1] * reciprocal[1][1] + q[2] * reciprocal[2][1],
+                q[0] * reciprocal[0][2] + q[1] * reciprocal[1][2] + q[2] * reciprocal[2][2],
+            ];
+            (q_cart[0] * q_cart[0] + q_cart[1] * q_cart[1] + q_cart[2] * q_cart[2]).sqrt()
+        })
+        .fold(0.0f64, f64::max);
+    let q_max = extended_q_max(max_q);
+
+    let serial_grid = ProcessGrid::serial();
+    let serial_entries = vec![(slot, Arc::clone(&sphere))];
+    let serial_g_map = Arc::new(GMap::partition(&serial_entries, &serial_grid).unwrap());
+    let serial_maps = vec![(
+        slot,
+        Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), coarse).unwrap()),
+    )];
+    let serial_table = ProjectorTable::new(
+        &cell,
+        std::slice::from_ref(&species),
+        Arc::clone(&serial_grid),
+        Arc::clone(&serial_g_map),
+        &serial_entries,
+        2,
+        q_max,
+    )
+    .unwrap();
+    let serial_band_map = BandMap::block_cyclic(&[n_bands], &serial_grid, 1, false).unwrap();
+    let spheres = vec![Arc::clone(&sphere)];
+    let slots = vec![slot];
+    let serial_psi = build_block(
+        &spheres,
+        &slots,
+        &serial_grid,
+        &serial_g_map,
+        &serial_band_map,
+        spinor,
+        1,
+        1,
+        321,
+        true,
+    );
+    let mut serial_op = PlaneWaveOperator::new(
+        CpuEngine::serial(),
+        coarse,
+        &cell,
+        spinor,
+        zero_potential(),
+        serial_table,
+        serial_maps,
+        d_blocks.clone(),
+        2,
+    )
+    .unwrap();
+    let mut serial_h = build_block(
+        &spheres,
+        &slots,
+        &serial_grid,
+        &serial_g_map,
+        &serial_band_map,
+        spinor,
+        1,
+        1,
+        999,
+        true,
+    );
+    serial_op.apply(&serial_psi, &mut serial_h, None).unwrap();
+    let serial_psi_data = serial_psi.data_slice().to_vec();
+    let serial_psi_shape = serial_psi.data().shape().to_vec();
+    let serial_h_data = serial_h.data_slice().to_vec();
+    let serial_h_shape = serial_h.data().shape().to_vec();
+
+    let species_c = species.clone();
+    let cell_c = cell.clone();
+    let sphere_c = Arc::clone(&sphere);
+    let d_blocks_c = d_blocks.clone();
+
+    let results = ProcessGrid::run_simulated(2, 1, move |grid| {
+        let entries = vec![(slot, Arc::clone(&sphere_c))];
+        let g_map = Arc::new(GMap::partition(&entries, &grid)?);
+        let local_g = g_map.local_slot(slot)?;
+        let table_bytes = local_g.len() * n_atoms * basis * std::mem::size_of::<Complex64>();
+        assert!(
+            table_bytes >= (4 << 20),
+            "pg>1 fallback test shape must exceed the threshold: local_n_g={}, bytes={}",
+            local_g.len(),
+            table_bytes
+        );
+        let maps = vec![(
+            slot,
+            Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere_c), coarse)?),
+        )];
+        let table = ProjectorTable::new(
+            &cell_c,
+            std::slice::from_ref(&species_c),
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            &entries,
+            2,
+            q_max,
+        )?;
+        let band_map = BandMap::block_cyclic(&[n_bands], &grid, 1, false)?;
+        let local_spheres = vec![Arc::clone(&sphere_c)];
+        let mut psi = build_block(
+            &local_spheres,
+            &slots,
+            &grid,
+            &g_map,
+            &band_map,
+            spinor,
+            1,
+            1,
+            123,
+            true,
+        );
+        {
+            let psi_shape = psi.data().shape().to_vec();
+            let local_bands = band_map.local_slot(0);
+            for (local_band, &global_band) in local_bands.iter().enumerate() {
+                for sa in 0..spinor {
+                    for (row, &global_g) in local_g.iter().enumerate() {
+                        let src = global_g + serial_psi_shape[0] * (sa + spinor * global_band);
+                        let dst = row + psi_shape[0] * (sa + spinor * local_band);
+                        psi.data_mut()[dst] = serial_psi_data[src];
+                    }
+                }
+            }
+        }
+        let mut h = build_block(
+            &local_spheres,
+            &slots,
+            &grid,
+            &g_map,
+            &band_map,
+            spinor,
+            1,
+            1,
+            456,
+            true,
+        );
+        let mut h_repeat = build_block(
+            &local_spheres,
+            &slots,
+            &grid,
+            &g_map,
+            &band_map,
+            spinor,
+            1,
+            1,
+            456,
+            true,
+        );
+        let pool = tenferro_cpu::Pool::builder()
+            .threads(threads)
+            .build()
+            .unwrap();
+        let engine = CpuEngine::try_new(pool).unwrap();
+        let mut op = PlaneWaveOperator::new(
+            engine,
+            coarse,
+            &cell_c,
+            spinor,
+            zero_potential(),
+            table,
+            maps,
+            d_blocks_c.clone(),
+            2,
+        )?;
+        op.apply(&psi, &mut h, None)?;
+        #[cfg(debug_assertions)]
+        assert!(
+            op.nonlocal_g_row_split_taken(),
+            "pg>1 G-row fallback must take the split path"
+        );
+        op.apply(&psi, &mut h_repeat, None)?;
+        let h_shape = h.data().shape();
+        let mut rows = Vec::new();
+        for (row, &global_g) in local_g.iter().enumerate() {
+            for local_band in 0..band_map.local_slot(0).len() {
+                for sa in 0..spinor {
+                    let idx = row + h_shape[0] * (sa + spinor * local_band);
+                    let value = h.data_slice()[idx];
+                    assert_eq!(
+                        value,
+                        h_repeat.data_slice()[idx],
+                        "repeated pg>1 G-row split apply must be bitwise equal"
+                    );
+                    rows.push((local_band, sa, global_g, value));
+                }
+            }
+        }
+        Ok(rows)
+    })
+    .unwrap();
+
+    let local_bands = serial_band_map.local_slot(0);
+    let serial_local_g = serial_g_map.local_slot(slot).unwrap();
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for rows in results {
+        for (local_band, sa, global_g, actual_h) in rows {
+            let global_band = local_bands[local_band];
+            let row = serial_local_g.iter().position(|&g| g == global_g).unwrap();
+            let idx = row + serial_h_shape[0] * (sa + spinor * global_band);
+            actual.push(actual_h);
+            expected.push(serial_h_data[idx]);
+        }
+    }
+    let scale = max_abs_complex(&expected).max(1.0);
+    let max_err = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (*a - *b).norm())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_err <= 1.0e-12 * scale,
+        "pg>1 G-row split mismatch: max_err={max_err:e}, scale={scale:e}"
+    );
 }
