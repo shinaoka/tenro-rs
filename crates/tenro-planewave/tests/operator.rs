@@ -1631,3 +1631,92 @@ fn multi_atom_projector_chunk_matches_single_atom_chunks() {
         );
     }
 }
+
+#[test]
+fn stage_timer_splits_apply_without_changing_result() {
+    let setup = setup(&[2, 3], 1);
+    let modes = vec![
+        ([1, 0, 0], Complex64::new(0.4, -0.3)),
+        ([0, 1, 0], Complex64::new(-0.2, 0.5)),
+    ];
+    let d_blocks = hermitian_blocks(&vec![setup.basis; setup.atoms], 0x2468_ace0_1357_9bdf);
+    let psi = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        17,
+        true,
+    );
+    let mut h_untimed = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        29,
+        false,
+    );
+    let mut h_timed = build_block(
+        &setup.spheres,
+        &setup.slots,
+        &setup.grid,
+        &setup.g_map,
+        &setup.band_map,
+        1,
+        2,
+        1,
+        29,
+        false,
+    );
+    let mut untimed = build_operator(
+        &setup,
+        mode_potential(setup.coarse, 0.6, &modes),
+        d_blocks.clone(),
+        1,
+    );
+    let mut timed = build_operator(
+        &setup,
+        mode_potential(setup.coarse, 0.6, &modes),
+        d_blocks,
+        1,
+    );
+
+    untimed.apply(&psi, &mut h_untimed, None).unwrap();
+    assert!(timed.take_stage_timings().is_none());
+    timed.enable_stage_timing();
+    timed.apply(&psi, &mut h_timed, None).unwrap();
+    assert_eq!(h_timed.data_slice(), h_untimed.data_slice());
+
+    let timings = timed.take_stage_timings().unwrap();
+    assert!(timings.gather_ns > 0, "gather stage was not timed");
+    assert!(timings.fft_forward_ns > 0, "forward FFT was not timed");
+    assert!(
+        timings.local_potential_ns > 0,
+        "local potential was not timed"
+    );
+    assert!(timings.fft_backward_ns > 0, "backward FFT was not timed");
+    assert!(timings.scatter_ns > 0, "scatter stage was not timed");
+    assert!(timings.nonlocal_ns > 0, "nonlocal stage was not timed");
+    assert!(timings.kinetic_ns > 0, "kinetic stage was not timed");
+    assert_eq!(
+        timings.sum_ns(),
+        timings.gather_ns
+            + timings.fft_forward_ns
+            + timings.local_potential_ns
+            + timings.fft_backward_ns
+            + timings.scatter_ns
+            + timings.nonlocal_ns
+            + timings.kinetic_ns
+    );
+    assert_eq!(timed.take_stage_timings().unwrap().sum_ns(), 0);
+    timed.disable_stage_timing();
+    assert!(timed.take_stage_timings().is_none());
+}

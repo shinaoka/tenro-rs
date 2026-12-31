@@ -1,0 +1,34 @@
+&CONTROL
+  calculation = 'scf'
+  prefix = 'gate_si_diamond'
+  outdir = './tmp'
+  pseudo_dir = '<dataset-cache>'
+  verbosity = 'low'
+/
+&SYSTEM
+  ibrav = 0
+  nat = 2
+  ntyp = 1
+  ecutwfc = 25.000000
+  ecutrho = 100.000000
+  input_dft = 'PBE'
+  occupations = 'smearing'
+  smearing = 'gaussian'
+  degauss = 0.010000
+/
+&ELECTRONS
+  conv_thr = 1.0d-4
+  electron_maxstep = 2
+  mixing_beta = 0.7
+/
+ATOMIC_SPECIES
+Si 28.0855 Si.pbe-n-kjpaw_psl.1.0.0.UPF
+CELL_PARAMETERS angstrom
+0.0000000000 2.7150000000 2.7150000000
+2.7150000000 0.0000000000 2.7150000000
+2.7150000000 2.7150000000 0.0000000000
+ATOMIC_POSITIONS crystal
+Si 0.0000000000 0.0000000000 0.0000000000
+Si 0.2500000000 0.2500000000 0.2500000000
+K_POINTS automatic
+8 8 8 0 0 0

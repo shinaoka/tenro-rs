@@ -300,7 +300,7 @@ Strassen type are not used.
 
 The committed driver `crates/tenro-planewave/examples/time_h.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the stored T0.2 record `stage2-gate-nc-lda`: box 27x27x27, `n_g = 537`, 14 bands, 2 atoms, 11 projectors per atom, one k point at Gamma, real `V_eff` from the `potential` record and ionic `D` from `Si.pw-mt_fhi.UPF`. The record is read from `$TENRO_REFERENCE_DIR/stage2-gate-nc-lda/stage2-gate-nc-lda.ref`, or `~/work/tenro-ref/p68.3/stage2-gate-nc-lda/stage2-gate-nc-lda.ref` when `TENRO_REFERENCE_DIR` is unset; the dataset comes from the dataset cache (`$TENRO_DATASET_CACHE`, else `$XDG_CACHE_HOME/tenro/datasets`, else `$HOME/.cache/tenro/datasets`). The driver fails with a message naming the missing path or cache variable when either is absent.
 
-`--threads N` builds a `tenferro_cpu::Pool` with `N` threads and hands it to `CpuEngine` (`CpuEngine::serial()` for `N = 1`). That one thread team is the setting offered by the crate and tenferro: it sizes the variant (a) FFT plan workers and the GEMM pool, and the operator rejects an engine of another width. The driver does not pin itself; the process is pinned by the harness. It prints the median, min and max of the timed `apply` calls in ms, the steady-state allocation count of one `apply` after warm-up, and the settings (`threads`, `warmup`, `iters`, `git_head`).
+`--threads N` builds a `tenferro_cpu::Pool` with `N` threads and hands it to `CpuEngine` (`CpuEngine::serial()` for `N = 1`). That one thread team is the setting offered by the crate and tenferro: it sizes the variant (a) FFT plan workers and the GEMM pool, and the operator rejects an engine of another width. The driver does not pin itself; the process is pinned by the harness. It prints the median, min and max of the timed `apply` calls in ms, the steady-state allocation count of one `apply` after warm-up, and the settings (`threads`, `warmup`, `iters`, `git_head`). With the optional operator stage timer enabled, it also prints the median of each stage over the same iterations: `stage_fft_forward_ms` (sphere to box, `ifftn`), `stage_fft_backward_ms` (box to sphere, `fftn`), `stage_gather_ms` (sphere coefficients and box zero-fill into the coarse box), `stage_scatter_ms` (coarse box back to the sphere), `stage_local_potential_ms` (pointwise `V_eff` multiplication), `stage_nonlocal_ms` (`P†ψ`, `D`, `Pψ` together) and `stage_kinetic_ms` (diagonal multiplication), followed by `stage_sum_ms` and `stage_diff_ms = stage_sum_ms - median_ms`. The difference is the untimed validation and block setup; at more than one thread each local stage is the largest per-task time (the slowest worker), so the difference also includes thread fork/join and the imbalance of the batch split. The timer is disabled by default, leaves the numerical result unchanged, and allocates nothing inside `apply`.
 
 ```sh
 TENRO_REFERENCE_DIR=$HOME/work/tenro-ref/p68.3 \
@@ -322,7 +322,39 @@ $HOME/.cache/tenro/reference/sirius/install/bin/sirius.scf \
   --input=$HOME/work/tenro-ref/size-m-128/sirius/sirius.json
 ```
 
-`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is an SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` does not exist yet (the driver rejects GGA/PBE input and has no timing code), and issue #2 lists a driver that times H and S on a given block in its scope.
+`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is an SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` does not exist yet (the driver rejects GGA/PBE input and has no timing code), and the driver that times H and S on a given block is tracked in issue #102.
+
+### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
+
+The committed example `crates/tenro-planewave/examples/bench_fft_h.rs` separates empty-column skipping from the `tenferro-fft` backend (RustFFT vs optional FFTW through `tenferro-fft/fftw`) on one thread (`CpuEngine::serial()`, no pool inside the transform) for the 27³ `stage2-gate-nc-lda` box (2-atom diamond Si, 537 plane waves) and the 132³ size-M box (128-atom 4×4×4 diamond Si supercell, 50 Ry, 103,379 plane waves, as in #93). Both boxes are constructed in-memory so the command runs unchanged on `evo` and `evo2` without dataset files:
+
+```sh
+taskset -c 0 cargo run --release -p tenro-planewave --example bench_fft_h -- --warmup 5 --iters 25
+# With FFTW (set LD_LIBRARY_PATH or --fftw-dir if libfftw3.so.3/libfftw3f.so.3 are outside the system search path):
+taskset -c 0 cargo run --release -p tenro-planewave --features fftw --example bench_fft_h -- --warmup 5 --iters 25
+```
+
+Measured on `evo` (`shinaoka-EVO-X1Pro`, AMD Ryzen AI 9 HX 470, pinned to CPU 0 via `taskset -c 0`, governor `performance`, boost enabled, load average 4.0 on 12 cores; RustFFT 6.4.1; FFTW 3.3.11 from `/tmp/evo-w8-ref/sirius-deps/lib`, compiled with SSE2+AVX only, no AVX2/FMA/AVX-512; `--warmup 5 --iters 25`, median ms per single 3D transform; skipped and FFTW outputs checked against full-box RustFFT to `< 1e-12`):
+
+- **27³ (`n_g = 537`)**: active 1D lines per direction are axis 0 `85/729` (11.66%), axis 1 `297/729` (40.74%), axis 2 `729/729` (100.00%), total `50.80%`.
+- **132³ (`n_g = 103,379`)**: active 1D lines per direction are axis 0 `2,905/17,424` (16.67%), axis 1 `8,580/17,424` (49.24%), axis 2 `17,424/17,424` (100.00%), total `55.30%`.
+
+| Box | Variant | Forward (ms) | Backward (ms) | Sum (ms) | Speedup vs full RustFFT (fwd / bwd) |
+|---|---|---:|---:|---:|---:|
+| 27³ | `full_rustfft` | 0.0465 | 0.0541 | 0.1006 | 1.00× / 1.00× |
+| 27³ | `skipped_rustfft` | 0.0294 | 0.0283 | 0.0577 | 1.58× / 1.91× |
+| 27³ | `full_fftw_estimate` | 0.1348 | 0.1398 | 0.2746 | 0.35× / 0.39× |
+| 27³ | `skipped_fftw_estimate` | 0.0765 | 0.0754 | 0.1519 | 0.61× / 0.72× |
+| 27³ | `full_fftw_measure` | 0.1306 | 0.1345 | 0.2651 | 0.36× / 0.40× |
+| 27³ | `skipped_fftw_measure` | 0.0745 | 0.0725 | 0.1470 | 0.62× / 0.75× |
+| 132³ | `full_rustfft` | 13.7882 | 14.4348 | 28.2231 | 1.00× / 1.00× |
+| 132³ | `skipped_rustfft` | 8.7982 | 8.1988 | 16.9970 | 1.57× / 1.76× |
+| 132³ | `full_fftw_estimate` | 29.4040 | 28.1795 | 57.5835 | 0.47× / 0.51× |
+| 132³ | `skipped_fftw_estimate` | 18.1782 | 16.6993 | 34.8775 | 0.76× / 0.86× |
+| 132³ | `full_fftw_measure` | 21.5718 | 21.8119 | 43.3837 | 0.64× / 0.66× |
+| 132³ | `skipped_fftw_measure` | 12.5547 | 11.8003 | 24.3550 | 1.10× / 1.22× |
+
+Skipping empty lines along axes 0 and 1 gives a 1.57×–1.91× per-direction speedup on both RustFFT and FFTW at both 27³ and 132³, close to the line-count ratios (1/0.508 = 1.97× and 1/0.553 = 1.81×). Through `tenferro-fft`'s current per-axis 1D `plan_many` path with this SSE2/AVX-only FFTW 3.3.11 build, FFTW is slower than RustFFT 6.4.1 (which uses AVX2+FMA at runtime).
 
 ## What is missing below
 

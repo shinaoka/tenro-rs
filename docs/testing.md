@@ -9,7 +9,7 @@
 | 3 | Whole calculations against QE | `tenro` | nightly |
 | 4 | Speed and memory gates | benchmark programs | on the reference machine, for changes of kernels |
 
-`crates/tenro-planewave/tests/alloc.rs` can fail spuriously under process-wide allocation counting when another thread allocates (4 instead of 0); tracked in issue #99.
+`crates/tenro-planewave/tests/alloc.rs` can fail spuriously (4 allocations instead of 0): the count is process-wide, and the extra allocations are probably from another thread (not traced); tracked in issue #99.
 
 Level 1 uses synthetic datasets with Gaussian radial functions. The Python scripts of the book (`check_paw_design.py`) contain such a model for both PAW
 conventions; the same numbers are used as first tests in Rust.
@@ -50,6 +50,17 @@ conventions are in `docs/reference-format.md`; the repository manifest and store
 and `reference/stage2-gate-manifest.tsv`. The committed excerpt `reference/level2-nc-lda.ref` contains the
 `potential` and `energy-terms` records of one small norm-conserving silicon cell; the potential test falls back
 to it when the full stored records are absent, and a missing excerpt is an error in CI.
+
+The scripts and records of step 0.7 are `scripts/write-gate-case-inputs.py` (writes the committed startup
+SIRIUS and QE input decks of the step-0.7 gate cases, SrVO3 and the eight isolated atoms under
+`reference/gate-cases/inputs/`; `--check` verifies them), the explicit-geometry fields of
+`datasets/calculations.toml` and `scripts/run-reference-sweep.py`, the per-number manifest
+`reference/gate-case-manifest.tsv` and the p385.1 second-run status table `reference/gate-case-rerun.tsv`.
+The manifest points at the decks actually run: `reference/gate-cases/step07-inputs/` for the step-0.7
+short-part campaign (from `evo2:~/work/p357.1-tenro-step0.7/`) and `reference/gate-cases/ev-inputs/` for the
+E(V) test (from `evo2:~/work/p365.1-p78.5-ev/`); `reference/gate-case-rerun.tsv` uses the startup decks under
+`reference/gate-cases/inputs/`. `reference/README.md` describes the stored cases, settings and sources. No
+dataset file and no QE source are in the repository.
 
 ## Tolerances against QE at equal settings
 

@@ -1,0 +1,42 @@
+&CONTROL
+  calculation = 'scf'
+  prefix = 'srvo3_vp3'
+  outdir = './tmp'
+  pseudo_dir = '<dataset-cache>'
+  verbosity = 'low'
+  tprnfor = .true.
+/
+&SYSTEM
+  ibrav = 0
+  nat = 5
+  ntyp = 3
+  ecutwfc = 60.000000
+  ecutrho = 500.000000
+  input_dft = 'PBE'
+  occupations = 'smearing'
+  smearing = 'fermi-dirac'
+  degauss = 0.01
+  nr1 = 60, nr2 = 60, nr3 = 60
+/
+&ELECTRONS
+  conv_thr = 1.0e-08
+  electron_maxstep = 100
+  mixing_beta = 0.4
+  mixing_mode = 'plain'
+/
+ATOMIC_SPECIES
+Sr 87.62 Sr.GGA_PBE-JTH.UPF
+V 50.9415 V.pbe-spnl-kjpaw_psl.1.0.0.UPF
+O 15.999 O.pbe-n-kjpaw_psl.1.0.0.UPF
+CELL_PARAMETERS angstrom
+3.9552000000 0.0000000000 0.0000000000
+0.0000000000 3.9552000000 0.0000000000
+0.0000000000 0.0000000000 3.9552000000
+ATOMIC_POSITIONS crystal
+Sr 0.5000000000 0.5000000000 0.5000000000
+V 0.0000000000 0.0000000000 0.0000000000
+O 0.5000000000 0.0000000000 0.0000000000
+O 0.0000000000 0.5000000000 0.0000000000
+O 0.0000000000 0.0000000000 0.5000000000
+K_POINTS automatic
+1 1 1 0 0 0

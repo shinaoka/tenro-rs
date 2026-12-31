@@ -25,6 +25,7 @@ pub mod operator;
 pub mod potential;
 mod scalar;
 pub mod sphere;
+mod timing;
 
 pub use atoms::{
     ProjectorChunk, ProjectorChunkSource, ProjectorTable, StartDensity, StartDensityWarning,
@@ -42,3 +43,4 @@ pub use scalar::WaveScalar;
 pub use sphere::{
     BandEntry, BandMap, FftBox, GMap, GSphere, KsId, Sphere, SphereBoxMap, WaveBlock,
 };
+pub use timing::StageTimings;
