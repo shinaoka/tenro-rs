@@ -10,10 +10,10 @@
 #![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell as ThreadCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tenferro_cpu::CpuEngine;
 use tenferro_tensor::{Complex64, TypedTensor};
@@ -50,16 +50,30 @@ const QE_TOTAL_ENERGY_RY: f64 = -14.61337023;
 
 struct CountingAllocator;
 
-static ARMED: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+// Per-thread counters: the test harness prints a "running for over 60 seconds"
+// warning from its watchdog thread, and a process-wide counter can pick up
+// that thread's allocations when the slow SCF run crosses the 60 s mark.
+thread_local! {
+    static ARMED: ThreadCell<bool> = const { ThreadCell::new(false) };
+    static ALLOCATIONS: ThreadCell<usize> = const { ThreadCell::new(0) };
+}
+
+fn note_allocation() {
+    // `try_with` keeps the hook from panicking during thread teardown.
+    let _ = ARMED.try_with(|armed| {
+        if armed.get() {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        }
+    });
+}
 
 // SAFETY: forwards every method to the system allocator unchanged; the counter
-// only observes calls while armed.
+// only observes calls on the measuring thread while armed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() && ARMED.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if !ptr.is_null() {
+            note_allocation();
         }
         ptr
     }
@@ -70,8 +84,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() && ARMED.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if !new_ptr.is_null() {
+            note_allocation();
         }
         new_ptr
     }
@@ -81,11 +95,11 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn measure(operation: impl FnOnce()) -> usize {
-    ALLOCATIONS.store(0, Ordering::Relaxed);
-    ARMED.store(true, Ordering::Relaxed);
+    ALLOCATIONS.with(|count| count.set(0));
+    ARMED.with(|armed| armed.set(true));
     operation();
-    ARMED.store(false, Ordering::Relaxed);
-    ALLOCATIONS.load(Ordering::Relaxed)
+    ARMED.with(|armed| armed.set(false));
+    ALLOCATIONS.with(|count| count.get())
 }
 
 fn lcg(seed: &mut u64) -> f64 {
