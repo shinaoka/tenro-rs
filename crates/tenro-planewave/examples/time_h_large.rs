@@ -395,7 +395,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         coarse.dims()[2]
     );
     println!("projectors_per_atom {basis}");
-    println!("potential vloc_neutral_atom_superposition_dense_box");
+    println!("potential vloc_bare_ionic_dense_box");
     println!("potential_pw_cutoff_bohr {:.6}", 2.0 * ECUTWFC_RY.sqrt());
     println!("threads {threads}");
     println!("warmup {warmup}");
