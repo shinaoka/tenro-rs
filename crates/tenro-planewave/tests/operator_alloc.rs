@@ -1,4 +1,4 @@
-//! Steady-state allocation count of the block H operator (step 2a.4).
+//! Steady-state allocation count of the block H operator (step 2a.4, #98).
 //! This target owns the process allocator, so it stays a separate test binary.
 #![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
@@ -6,7 +6,10 @@ mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell as ThreadCell;
-use std::sync::Arc;
+use std::hint::black_box;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use common::random_complex;
 use tenferro_cpu::CpuEngine;
@@ -14,6 +17,7 @@ use tenferro_tensor::{Complex64, TypedTensor};
 use tenro_atomdata::synthetic;
 use tenro_crystal::{Atom, Cell};
 use tenro_planewave::atoms::ProjectorTable;
+use tenro_planewave::eigen::SharedEngine;
 use tenro_planewave::{
     BandMap, BlockOperator, FftBox, GMap, GSphere, KsId, PlaneWaveOperator, ProcessGrid, Sphere,
     SphereBoxMap, WaveBlock,
@@ -21,25 +25,35 @@ use tenro_planewave::{
 
 struct CountingAllocator;
 
-// Per-thread counters: another thread in the process (the test harness
-// watchdog, a pool worker, or a concurrently running test) may allocate while
-// a measurement is armed; only the measuring thread's allocations count.
+// Per-thread / team-scoped allocation counting: only threads tagged with the
+// active measurement epoch are counted, so allocations on unrelated threads
+// (libtest's watchdog thread, concurrent tests, or background threads) never
+// pollute a measurement, while allocations on both the calling thread and every
+// worker of the measured `CpuEngine` team are observed deterministically.
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+
 thread_local! {
-    static ARMED: ThreadCell<bool> = const { ThreadCell::new(false) };
-    static ALLOCATIONS: ThreadCell<usize> = const { ThreadCell::new(0) };
+    static THREAD_EPOCH: ThreadCell<u64> = const { ThreadCell::new(0) };
 }
 
 fn note_allocation() {
+    let active = ACTIVE_EPOCH.load(Ordering::Relaxed);
+    if active == 0 {
+        return;
+    }
     // `try_with` keeps the hook from panicking during thread teardown.
-    let _ = ARMED.try_with(|armed| {
-        if armed.get() {
-            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    let _ = THREAD_EPOCH.try_with(|epoch| {
+        if epoch.get() == active {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         }
     });
 }
 
 // SAFETY: forwards every method to the system allocator unchanged; the counter
-// only observes calls on the measuring thread while armed.
+// only observes calls on threads tagged with the active measurement epoch.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
@@ -65,12 +79,46 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+struct DisarmGuard;
+
+impl Drop for DisarmGuard {
+    fn drop(&mut self) {
+        ACTIVE_EPOCH.store(0, Ordering::Release);
+    }
+}
+
 fn measure(operation: impl FnOnce()) -> usize {
-    ALLOCATIONS.with(|count| count.set(0));
-    ARMED.with(|armed| armed.set(true));
+    let _lock = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    THREAD_EPOCH.with(|cell| cell.set(epoch));
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ACTIVE_EPOCH.store(epoch, Ordering::Release);
+    let _disarm = DisarmGuard;
     operation();
-    ARMED.with(|armed| armed.set(false));
-    ALLOCATIONS.with(|count| count.get())
+    drop(_disarm);
+    THREAD_EPOCH.with(|cell| cell.set(0));
+    ALLOCATIONS.load(Ordering::Acquire)
+}
+
+fn measure_with_engine(engine: &SharedEngine, operation: impl FnOnce()) -> usize {
+    let _lock = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    THREAD_EPOCH.with(|cell| cell.set(epoch));
+    engine
+        .borrow_mut()
+        .with_exec(|exec| {
+            let _ = exec.token().broadcast(|_| {
+                THREAD_EPOCH.with(|cell| cell.set(epoch));
+            });
+        })
+        .expect("tag team threads");
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ACTIVE_EPOCH.store(epoch, Ordering::Release);
+    let _disarm = DisarmGuard;
+    operation();
+    drop(_disarm);
+    THREAD_EPOCH.with(|cell| cell.set(0));
+    ALLOCATIONS.load(Ordering::Acquire)
 }
 
 fn potential(box_: FftBox) -> TypedTensor<f64> {
@@ -102,6 +150,16 @@ fn hermitian(n: usize, seed: u64) -> Vec<Complex64> {
         }
     }
     d
+}
+
+fn species_18_projectors() -> tenro_atomdata::Species {
+    let mut species = synthetic::norm_conserving().unwrap();
+    let s = species.projectors[0].clone();
+    let p = species.projectors[1].clone();
+    let mut d = p.clone();
+    d.l = 2;
+    species.projectors = vec![s.clone(), s, p.clone(), p, d.clone(), d];
+    species
 }
 
 #[test]
@@ -223,5 +281,216 @@ fn operator_apply_and_diagonals_do_not_allocate_after_warmup() {
         measure(|| operator.update_potential(&other).unwrap()),
         0,
         "operator update_potential allocated after warm-up"
+    );
+}
+
+#[test]
+fn operator_apply_eight_threads_does_not_allocate_after_warmup() {
+    // 18 projectors/atom, 4 atoms, 416 bands: all three per-atom nonlocal
+    // contractions (B^H psi, D P, B X) exceed tcontract's FaerLimit::c64
+    // (1 << 17 = 131,072), which previously caused per-atom PackedPlan rebuilds
+    // and TeamSet barrier reallocations at 8 threads (issue #98).
+    let species = species_18_projectors();
+    let basis: usize = species
+        .projectors
+        .iter()
+        .map(|channel| 2 * channel.l + 1)
+        .sum();
+    assert_eq!(basis, 18);
+
+    let n_atoms = 4usize;
+    let n_bands = 416usize;
+    let threads = 8usize;
+    let a = 9.0;
+    let cell = Cell::new(
+        [[a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]],
+        vec![
+            Atom::new([0.0, 0.0, 0.0], 0).unwrap(),
+            Atom::new([0.25, 0.25, 0.25], 0).unwrap(),
+            Atom::new([0.5, 0.1, 0.6], 0).unwrap(),
+            Atom::new([0.75, 0.6, 0.3], 0).unwrap(),
+        ],
+    )
+    .unwrap();
+    let coarse = FftBox::new([12, 12, 12]).unwrap();
+    let grid = ProcessGrid::serial();
+    let slot = KsId { k: 0, spin: 0 };
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::Full, &cell).unwrap());
+    let n_g = sphere.len();
+    assert!(
+        basis * basis * n_bands > (1 << 17) && basis * n_g * n_bands > (1 << 17),
+        "test shape must exceed tcontract FaerLimit::c64 (n_g={n_g}, basis={basis}, n_bands={n_bands})"
+    );
+    let entries = vec![(slot, Arc::clone(&sphere))];
+    let g_map = Arc::new(GMap::partition(&entries, &grid).unwrap());
+    let maps = vec![(
+        slot,
+        Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), coarse).unwrap()),
+    )];
+    let table = ProjectorTable::new(
+        &cell,
+        std::slice::from_ref(&species),
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        &entries,
+        n_atoms,
+        6.0,
+    )
+    .unwrap();
+    let d_blocks: Vec<Vec<Complex64>> = (0..n_atoms)
+        .map(|atom| hermitian(basis, 101 + atom as u64))
+        .collect();
+    let band_map = BandMap::block_cyclic(&[n_bands], &grid, 1, false).unwrap();
+
+    let pool = tenferro_cpu::Pool::builder()
+        .threads(threads)
+        .build()
+        .unwrap();
+    let engine = CpuEngine::try_new(pool).unwrap();
+    assert_eq!(engine.num_threads(), threads);
+    let mut operator_8t = PlaneWaveOperator::new(
+        engine,
+        coarse,
+        &cell,
+        1,
+        potential(coarse),
+        table.clone(),
+        maps.clone(),
+        d_blocks.clone(),
+        1,
+    )
+    .unwrap();
+    let shared_engine = operator_8t.engine();
+
+    let mut psi = WaveBlock::<f64>::zeros(
+        vec![slot],
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    let mut rng = 0x5eed_cafeu64;
+    for value in psi.data_mut() {
+        *value = random_complex(&mut rng);
+    }
+    let mut h_8t = WaveBlock::<f64>::zeros(
+        vec![slot],
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        operator_8t.apply(&psi, &mut h_8t, None).unwrap();
+    }
+
+    // Confirm the team-scoped counter observes allocations on both the calling
+    // thread and a pool worker thread.
+    assert!(
+        measure_with_engine(&shared_engine, || {
+            let v = vec![0u8; 32];
+            black_box(&v);
+        }) >= 1,
+        "team counter missed allocation on calling thread"
+    );
+    assert!(
+        measure_with_engine(&shared_engine, || {
+            shared_engine
+                .borrow_mut()
+                .with_exec(|exec| {
+                    let _ = exec.token().broadcast(|worker| {
+                        if worker == 1 {
+                            let v = vec![0u8; 32];
+                            black_box(&v);
+                        }
+                    });
+                })
+                .unwrap();
+        }) >= 1,
+        "team counter missed allocation on pool worker thread"
+    );
+
+    // Spawn an unrelated allocator thread to prove per-thread/team counting is
+    // deterministic even when another thread allocates concurrently.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let noise = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let v = vec![0u8; 64];
+            black_box(&v);
+        }
+    });
+
+    let untimed_allocs = measure_with_engine(&shared_engine, || {
+        operator_8t.apply(&psi, &mut h_8t, None).unwrap();
+    });
+    assert_eq!(
+        untimed_allocs, 0,
+        "8-thread operator apply allocated after warm-up"
+    );
+
+    operator_8t.enable_stage_timing();
+    let timed_allocs = measure_with_engine(&shared_engine, || {
+        operator_8t.apply(&psi, &mut h_8t, None).unwrap();
+    });
+    assert_eq!(
+        timed_allocs, 0,
+        "8-thread timed operator apply allocated after warm-up"
+    );
+    let timings = operator_8t.take_stage_timings().unwrap();
+    assert!(timings.nonlocal_ns > 0);
+
+    stop.store(true, Ordering::Relaxed);
+    noise.join().unwrap();
+
+    // Check determinism across repeated 8-thread calls (bitwise identical) and
+    // numerical agreement with the 1-thread operator.
+    let mut h_8t_repeat = WaveBlock::<f64>::zeros(
+        vec![slot],
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map.clone(),
+    )
+    .unwrap();
+    operator_8t.apply(&psi, &mut h_8t_repeat, None).unwrap();
+    assert_eq!(
+        h_8t.data_slice(),
+        h_8t_repeat.data_slice(),
+        "repeated 8-thread apply calls must be bitwise identical"
+    );
+
+    let mut operator_1t = PlaneWaveOperator::new(
+        CpuEngine::serial(),
+        coarse,
+        &cell,
+        1,
+        potential(coarse),
+        table,
+        maps,
+        d_blocks,
+        1,
+    )
+    .unwrap();
+    let mut h_1t = WaveBlock::<f64>::zeros(
+        vec![slot],
+        GSphere::Full,
+        1,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        band_map,
+    )
+    .unwrap();
+    operator_1t.apply(&psi, &mut h_1t, None).unwrap();
+    assert_eq!(
+        h_8t.data_slice(),
+        h_1t.data_slice(),
+        "8-thread H must match 1-thread H bitwise"
     );
 }

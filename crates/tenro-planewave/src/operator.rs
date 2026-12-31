@@ -124,6 +124,30 @@ impl<T: WaveScalar> ChunkData<T> {
     }
 }
 
+/// Maximum number of band-parallel tasks dispatched inside `apply_nonlocal`.
+/// Kept as a stack-allocated slot bound so task dispatch never heap-allocates.
+const MAX_NONLOCAL_TASKS: usize = 256;
+
+type NonlocalTaskSlot<'a, T> = Option<(&'a mut NonlocalWorker<T>, &'a mut [Complex<T>])>;
+
+struct NonlocalWorker<T: WaveScalar> {
+    engine: CpuEngine,
+    p_buf: Vec<Complex<T>>,
+    x_buf: Vec<Complex<T>>,
+    err: Option<PlanewaveError>,
+}
+
+impl<T: WaveScalar> NonlocalWorker<T> {
+    fn new() -> Self {
+        Self {
+            engine: CpuEngine::serial(),
+            p_buf: Vec::new(),
+            x_buf: Vec::new(),
+            err: None,
+        }
+    }
+}
+
 /// Norm-conserving block Hamiltonian on the plane-wave layout.
 pub struct PlaneWaveOperator<T: WaveScalar> {
     coarse: FftBox,
@@ -141,8 +165,8 @@ pub struct PlaneWaveOperator<T: WaveScalar> {
     kinetic: BTreeMap<KsId, Vec<T>>,
     engine: SharedEngine,
     kernel: LocalKernel<T>,
-    p_buf: Vec<Complex<T>>,
-    x_buf: Vec<Complex<T>>,
+    nonlocal_workers: Vec<NonlocalWorker<T>>,
+    nonlocal_shares: Vec<usize>,
     reduce_buf: Vec<f64>,
     stage_timer: Option<StageTimer>,
 }
@@ -515,6 +539,12 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             }))
         };
 
+        let nonlocal_threads = engine.num_threads().clamp(1, MAX_NONLOCAL_TASKS);
+        let nonlocal_workers = (0..nonlocal_threads)
+            .map(|_| NonlocalWorker::new())
+            .collect();
+        let nonlocal_shares = vec![1usize; nonlocal_threads];
+
         Ok(Self {
             coarse,
             grid,
@@ -531,8 +561,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             kinetic,
             engine: Rc::new(RefCell::new(engine)),
             kernel,
-            p_buf: Vec::new(),
-            x_buf: Vec::new(),
+            nonlocal_workers,
+            nonlocal_shares,
             reduce_buf: Vec::new(),
             stage_timer: None,
         })
@@ -763,14 +793,17 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             total_projectors,
             d_blocks,
             kinetic: _,
-            p_buf,
-            x_buf,
+            nonlocal_workers,
+            nonlocal_shares,
             reduce_buf,
             engine,
             stage_timer,
             ..
         } = self;
         let mut engine = engine.borrow_mut();
+        let band_stride = g_max * spinor;
+        let psi_band_stride = band_stride as isize;
+        let max_tasks = nonlocal_workers.len().min(MAX_NONLOCAL_TASKS);
 
         for (slot, id) in psi.slots().iter().enumerate() {
             let table_slot = *table_slots
@@ -781,25 +814,6 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             if n_bands == 0 {
                 continue;
             }
-            let p_len = total_projectors
-                .checked_mul(spinor)
-                .and_then(|v| v.checked_mul(n_bands))
-                .ok_or(PlanewaveError::BoxOverflow)?;
-            if p_buf.len() < p_len {
-                p_buf.resize(p_len, Complex::new(T::zero(), T::zero()));
-            }
-            if x_buf.len() < p_len {
-                x_buf.resize(p_len, Complex::new(T::zero(), T::zero()));
-            }
-            p_buf[..p_len].fill(Complex::new(T::zero(), T::zero()));
-            x_buf[..p_len].fill(Complex::new(T::zero(), T::zero()));
-
-            let psi_offset_base = g_max * spinor * band_cap * slot;
-            let psi_band_stride = (g_max * spinor) as isize;
-            let h_offset_base = g_max * spinor * band_cap * slot;
-
-            // P = B^H psi, local rows per atom.
-            let mut atom_off = 0usize;
             for chunk in chunks.iter() {
                 let valid = chunk.valid_rows(table_slot)?;
                 if valid != n_g {
@@ -809,142 +823,279 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                         actual: valid,
                     });
                 }
-                let chunk_slice = chunk.slot_slice(table_slot)?;
-                let chunk_g_max = chunk.g_max;
-                let mut col_offset = 0usize;
-                for &n_basis in &chunk.atom_basis {
-                    if n_g > 0 && n_basis > 0 {
-                        for spin_axis in 0..spinor {
-                            let psi_offset = psi_offset_base + g_max * spin_axis;
-                            T::gemm_into(
-                                &mut engine,
-                                [n_g, n_basis],
-                                [1, chunk_g_max as isize],
-                                (col_offset * chunk_g_max) as isize,
-                                chunk_slice,
-                                [n_g, n_bands],
-                                [1, psi_band_stride],
-                                psi_offset as isize,
-                                psi_data,
-                                [n_basis, n_bands],
-                                [1, (n_basis * spinor) as isize],
-                                (atom_off + n_basis * spin_axis) as isize,
-                                p_buf,
-                                0,
-                                0,
-                                true,
-                                false,
-                            )?;
+            }
+
+            let tasks = n_bands.min(max_tasks);
+            let slot_offset_base = band_stride * band_cap * slot;
+            let slot_len = band_stride * n_bands;
+            let psi_slot = &psi_data[slot_offset_base..slot_offset_base + slot_len];
+            let h_slot = &mut h_data[slot_offset_base..slot_offset_base + slot_len];
+
+            if pg == 1 {
+                if n_g == 0 {
+                    continue;
+                }
+                if tasks == 1 {
+                    nonlocal_pg1_band_range(
+                        &mut nonlocal_workers[0],
+                        chunks,
+                        d_blocks,
+                        table_slot,
+                        n_g,
+                        g_max,
+                        spinor,
+                        psi_band_stride,
+                        psi_slot,
+                        h_slot,
+                        n_bands,
+                    )?;
+                } else {
+                    for worker in nonlocal_workers[..tasks].iter_mut() {
+                        worker.err = None;
+                    }
+                    let mut task_slots: [NonlocalTaskSlot<'_, T>; MAX_NONLOCAL_TASKS] =
+                        std::array::from_fn(|_| None);
+                    let mut rest_h = h_slot;
+                    for (task, worker) in nonlocal_workers[..tasks].iter_mut().enumerate() {
+                        let b_start = task * n_bands / tasks;
+                        let b_end = (task + 1) * n_bands / tasks;
+                        let count = b_end - b_start;
+                        let (h_chunk, tail) = rest_h.split_at_mut(count * band_stride);
+                        rest_h = tail;
+                        task_slots[task] = Some((worker, h_chunk));
+                    }
+                    let shares_ref = &nonlocal_shares[..tasks];
+                    let active_slots = &mut task_slots[..tasks];
+                    let chunks_ref: &[ChunkData<T>] = chunks;
+                    let d_blocks_ref: &[Vec<Complex<T>>] = d_blocks;
+                    let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
+                        exec.token()
+                            .fork_sized_slots(shares_ref, active_slots, |task, item, _child| {
+                                let Some((worker, h_chunk)) = item.as_mut() else {
+                                    return;
+                                };
+                                let b_start = task * n_bands / tasks;
+                                let b_end = (task + 1) * n_bands / tasks;
+                                let count = b_end - b_start;
+                                let psi_chunk =
+                                    &psi_slot[b_start * band_stride..b_end * band_stride];
+                                if let Err(error) = nonlocal_pg1_band_range(
+                                    worker,
+                                    chunks_ref,
+                                    d_blocks_ref,
+                                    table_slot,
+                                    n_g,
+                                    g_max,
+                                    spinor,
+                                    psi_band_stride,
+                                    psi_chunk,
+                                    h_chunk,
+                                    count,
+                                ) {
+                                    worker.err = Some(error);
+                                }
+                            })
+                            .map_err(PlanewaveError::ThreadPool)?;
+                        Ok(())
+                    });
+                    result.map_err(PlanewaveError::Tensor)??;
+                    for worker in nonlocal_workers[..tasks].iter_mut() {
+                        if let Some(error) = worker.err.take() {
+                            return Err(error);
                         }
                     }
-                    atom_off += n_basis * spinor * n_bands;
-                    col_offset += n_basis;
                 }
-            }
-            debug_assert_eq!(atom_off, p_len);
+            } else {
+                // Phase 1: P = B^H psi, local G rows per atom, split across bands.
+                if tasks == 1 {
+                    nonlocal_project_band_range(
+                        &mut nonlocal_workers[0],
+                        chunks,
+                        *total_projectors,
+                        table_slot,
+                        n_g,
+                        g_max,
+                        spinor,
+                        psi_band_stride,
+                        psi_slot,
+                        n_bands,
+                    )?;
+                } else {
+                    for worker in nonlocal_workers[..tasks].iter_mut() {
+                        worker.err = None;
+                    }
+                    let shares_ref = &nonlocal_shares[..tasks];
+                    let worker_slots = &mut nonlocal_workers[..tasks];
+                    let chunks_ref: &[ChunkData<T>] = chunks;
+                    let total_proj = *total_projectors;
+                    let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
+                        exec.token()
+                            .fork_sized_slots(shares_ref, worker_slots, |task, worker, _child| {
+                                let b_start = task * n_bands / tasks;
+                                let b_end = (task + 1) * n_bands / tasks;
+                                let count = b_end - b_start;
+                                let psi_chunk =
+                                    &psi_slot[b_start * band_stride..b_end * band_stride];
+                                if let Err(error) = nonlocal_project_band_range(
+                                    worker,
+                                    chunks_ref,
+                                    total_proj,
+                                    table_slot,
+                                    n_g,
+                                    g_max,
+                                    spinor,
+                                    psi_band_stride,
+                                    psi_chunk,
+                                    count,
+                                ) {
+                                    worker.err = Some(error);
+                                }
+                            })
+                            .map_err(PlanewaveError::ThreadPool)?;
+                        Ok(())
+                    });
+                    result.map_err(PlanewaveError::Tensor)??;
+                    for worker in nonlocal_workers[..tasks].iter_mut() {
+                        if let Some(error) = worker.err.take() {
+                            return Err(error);
+                        }
+                    }
+                }
 
-            // Sum P over the G-sharing ranks of the process column.
-            if pg > 1 {
+                // Phase 2: sum P over the G-sharing ranks of the process column
+                // in canonical [atom][band][spinor][basis] order.
+                let p_len = total_projectors
+                    .checked_mul(spinor)
+                    .and_then(|v| v.checked_mul(n_bands))
+                    .ok_or(PlanewaveError::BoxOverflow)?;
                 let reduce_len = p_len.checked_mul(2).ok_or(PlanewaveError::BoxOverflow)?;
                 if reduce_buf.len() < reduce_len {
                     reduce_buf.resize(reduce_len, 0.0);
                 }
-                for (index, value) in p_buf[..p_len].iter().enumerate() {
-                    reduce_buf[2 * index] = value.re.to_f64();
-                    reduce_buf[2 * index + 1] = value.im.to_f64();
+                for (task, worker) in nonlocal_workers[..tasks].iter().enumerate() {
+                    let b_start = task * n_bands / tasks;
+                    let b_end = (task + 1) * n_bands / tasks;
+                    let count = b_end - b_start;
+                    let mut worker_off = 0usize;
+                    let mut global_atom_off = 0usize;
+                    for chunk in chunks.iter() {
+                        for &n_basis in &chunk.atom_basis {
+                            let rows = n_basis * spinor;
+                            let seg_len = rows * count;
+                            let global_seg_start = global_atom_off + rows * b_start;
+                            for (idx, value) in worker.p_buf[worker_off..worker_off + seg_len]
+                                .iter()
+                                .enumerate()
+                            {
+                                let dst = global_seg_start + idx;
+                                reduce_buf[2 * dst] = value.re.to_f64();
+                                reduce_buf[2 * dst + 1] = value.im.to_f64();
+                            }
+                            worker_off += seg_len;
+                            global_atom_off += rows * n_bands;
+                        }
+                    }
                 }
                 grid.column()
                     .all_reduce_sum_f64(&mut reduce_buf[..reduce_len])?;
-                for (index, value) in p_buf[..p_len].iter_mut().enumerate() {
-                    *value = Complex::new(
-                        T::from_f64(reduce_buf[2 * index]),
-                        T::from_f64(reduce_buf[2 * index + 1]),
-                    );
-                }
-            }
-
-            // X = D P with D block diagonal in atoms.
-            let mut atom_off = 0usize;
-            let mut atom_index = 0usize;
-            for chunk in chunks.iter() {
-                for &n_basis in &chunk.atom_basis {
-                    let rows = n_basis * spinor;
-                    let seg_len = rows * n_bands;
-                    if rows > 0 && n_bands > 0 {
-                        let d_block =
-                            d_blocks
-                                .get(atom_index)
-                                .ok_or(PlanewaveError::ShapeMismatch {
-                                    what: "D block count",
-                                    expected: atom_index + 1,
-                                    actual: d_blocks.len(),
-                                })?;
-                        T::gemm_into(
-                            &mut engine,
-                            [rows, rows],
-                            [1, rows as isize],
-                            0,
-                            d_block,
-                            [rows, n_bands],
-                            [1, rows as isize],
-                            atom_off as isize,
-                            p_buf,
-                            [rows, n_bands],
-                            [1, rows as isize],
-                            atom_off as isize,
-                            x_buf,
-                            1,
-                            0,
-                            false,
-                            false,
-                        )?;
-                    }
-                    atom_off += seg_len;
-                    atom_index += 1;
-                }
-            }
-            debug_assert_eq!(atom_off, p_len);
-
-            // H psi += B X.
-            let mut atom_off = 0usize;
-            let mut atom_index = 0usize;
-            for chunk in chunks.iter() {
-                let chunk_slice = chunk.slot_slice(table_slot)?;
-                let chunk_g_max = chunk.g_max;
-                let mut col_offset = 0usize;
-                for &n_basis in &chunk.atom_basis {
-                    let rows = n_basis * spinor;
-                    let seg_len = rows * n_bands;
-                    if n_g > 0 && n_basis > 0 {
-                        for spin_axis in 0..spinor {
-                            let h_offset = h_offset_base + g_max * spin_axis;
-                            T::gemm_into(
-                                &mut engine,
-                                [n_g, n_basis],
-                                [1, chunk_g_max as isize],
-                                (col_offset * chunk_g_max) as isize,
-                                chunk_slice,
-                                [n_basis, n_bands],
-                                [1, rows as isize],
-                                (atom_off + n_basis * spin_axis) as isize,
-                                x_buf,
-                                [n_g, n_bands],
-                                [1, psi_band_stride],
-                                h_offset as isize,
-                                h_data,
-                                1,
-                                0,
-                                false,
-                                true,
-                            )?;
+                for (task, worker) in nonlocal_workers[..tasks].iter_mut().enumerate() {
+                    let b_start = task * n_bands / tasks;
+                    let b_end = (task + 1) * n_bands / tasks;
+                    let count = b_end - b_start;
+                    let mut worker_off = 0usize;
+                    let mut global_atom_off = 0usize;
+                    for chunk in chunks.iter() {
+                        for &n_basis in &chunk.atom_basis {
+                            let rows = n_basis * spinor;
+                            let seg_len = rows * count;
+                            let global_seg_start = global_atom_off + rows * b_start;
+                            for (idx, value) in worker.p_buf[worker_off..worker_off + seg_len]
+                                .iter_mut()
+                                .enumerate()
+                            {
+                                let src = global_seg_start + idx;
+                                *value = Complex::new(
+                                    T::from_f64(reduce_buf[2 * src]),
+                                    T::from_f64(reduce_buf[2 * src + 1]),
+                                );
+                            }
+                            worker_off += seg_len;
+                            global_atom_off += rows * n_bands;
                         }
                     }
-                    atom_off += seg_len;
-                    col_offset += n_basis;
-                    atom_index += 1;
+                }
+
+                // Phase 3: X = D P and H psi += B X, split across bands.
+                if n_g == 0 {
+                    continue;
+                }
+                if tasks == 1 {
+                    nonlocal_back_band_range(
+                        &mut nonlocal_workers[0],
+                        chunks,
+                        d_blocks,
+                        table_slot,
+                        n_g,
+                        g_max,
+                        spinor,
+                        psi_band_stride,
+                        h_slot,
+                        n_bands,
+                    )?;
+                } else {
+                    for worker in nonlocal_workers[..tasks].iter_mut() {
+                        worker.err = None;
+                    }
+                    let mut task_slots: [NonlocalTaskSlot<'_, T>; MAX_NONLOCAL_TASKS] =
+                        std::array::from_fn(|_| None);
+                    let mut rest_h = h_slot;
+                    for (task, worker) in nonlocal_workers[..tasks].iter_mut().enumerate() {
+                        let b_start = task * n_bands / tasks;
+                        let b_end = (task + 1) * n_bands / tasks;
+                        let count = b_end - b_start;
+                        let (h_chunk, tail) = rest_h.split_at_mut(count * band_stride);
+                        rest_h = tail;
+                        task_slots[task] = Some((worker, h_chunk));
+                    }
+                    let shares_ref = &nonlocal_shares[..tasks];
+                    let active_slots = &mut task_slots[..tasks];
+                    let chunks_ref: &[ChunkData<T>] = chunks;
+                    let d_blocks_ref: &[Vec<Complex<T>>] = d_blocks;
+                    let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
+                        exec.token()
+                            .fork_sized_slots(shares_ref, active_slots, |task, item, _child| {
+                                let Some((worker, h_chunk)) = item.as_mut() else {
+                                    return;
+                                };
+                                let b_start = task * n_bands / tasks;
+                                let b_end = (task + 1) * n_bands / tasks;
+                                let count = b_end - b_start;
+                                if let Err(error) = nonlocal_back_band_range(
+                                    worker,
+                                    chunks_ref,
+                                    d_blocks_ref,
+                                    table_slot,
+                                    n_g,
+                                    g_max,
+                                    spinor,
+                                    psi_band_stride,
+                                    h_chunk,
+                                    count,
+                                ) {
+                                    worker.err = Some(error);
+                                }
+                            })
+                            .map_err(PlanewaveError::ThreadPool)?;
+                        Ok(())
+                    });
+                    result.map_err(PlanewaveError::Tensor)??;
+                    for worker in nonlocal_workers[..tasks].iter_mut() {
+                        if let Some(error) = worker.err.take() {
+                            return Err(error);
+                        }
+                    }
                 }
             }
-            let _ = atom_index;
         }
         if let (Some(timer), Some(start)) = (stage_timer.as_ref(), stage_start) {
             timer.add_nonlocal(start.elapsed().as_nanos() as u64);
@@ -1157,11 +1308,17 @@ impl<T: WaveScalar> BlockOperator<T> for PlaneWaveOperator<T> {
 
 impl<T: WaveScalar> GatherLocal<T> {
     fn ensure_serial_blocks(&mut self, psi: &WaveBlock<T>) -> Result<(), PlanewaveError> {
-        let counts: Vec<usize> = (0..psi.slots().len())
-            .map(|slot| psi.band_local(slot))
-            .collect();
-        let rebuild = self.serial_slots != psi.slots() || self.serial_counts != counts;
+        let counts_match = self.serial_counts.len() == psi.slots().len()
+            && self
+                .serial_counts
+                .iter()
+                .enumerate()
+                .all(|(slot, &count)| count == psi.band_local(slot));
+        let rebuild = self.serial_slots != psi.slots() || !counts_match;
         if rebuild {
+            let counts: Vec<usize> = (0..psi.slots().len())
+                .map(|slot| psi.band_local(slot))
+                .collect();
             let band_map = BandMap::block_cyclic(&counts, &self.serial_grid, 1, false)?;
             let serial_in = WaveBlock::zeros(
                 psi.slots().to_vec(),
@@ -1332,6 +1489,268 @@ impl<T: WaveScalar> GatherLocal<T> {
         }
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nonlocal_pg1_band_range<T: WaveScalar>(
+    worker: &mut NonlocalWorker<T>,
+    chunks: &[ChunkData<T>],
+    d_blocks: &[Vec<Complex<T>>],
+    table_slot: usize,
+    n_g: usize,
+    g_max: usize,
+    spinor: usize,
+    psi_band_stride: isize,
+    psi_chunk: &[Complex<T>],
+    h_chunk: &mut [Complex<T>],
+    count: usize,
+) -> Result<(), PlanewaveError> {
+    let mut atom_index = 0usize;
+    for chunk in chunks.iter() {
+        let chunk_slice = chunk.slot_slice(table_slot)?;
+        let chunk_g_max = chunk.g_max;
+        let mut col_offset = 0usize;
+        for &n_basis in &chunk.atom_basis {
+            if n_basis > 0 {
+                let rows = n_basis * spinor;
+                let seg_len = rows.checked_mul(count).ok_or(PlanewaveError::BoxOverflow)?;
+                if worker.p_buf.len() < seg_len {
+                    worker
+                        .p_buf
+                        .resize(seg_len, Complex::new(T::zero(), T::zero()));
+                }
+                if worker.x_buf.len() < seg_len {
+                    worker
+                        .x_buf
+                        .resize(seg_len, Complex::new(T::zero(), T::zero()));
+                }
+                let p_seg = &mut worker.p_buf[..seg_len];
+                let x_seg = &mut worker.x_buf[..seg_len];
+                for spin_axis in 0..spinor {
+                    T::gemm_into(
+                        &mut worker.engine,
+                        [n_g, n_basis],
+                        [1, chunk_g_max as isize],
+                        (col_offset * chunk_g_max) as isize,
+                        chunk_slice,
+                        [n_g, count],
+                        [1, psi_band_stride],
+                        (g_max * spin_axis) as isize,
+                        psi_chunk,
+                        [n_basis, count],
+                        [1, rows as isize],
+                        (n_basis * spin_axis) as isize,
+                        p_seg,
+                        0,
+                        0,
+                        true,
+                        false,
+                    )?;
+                }
+                let d_block = d_blocks
+                    .get(atom_index)
+                    .ok_or(PlanewaveError::ShapeMismatch {
+                        what: "D block count",
+                        expected: atom_index + 1,
+                        actual: d_blocks.len(),
+                    })?;
+                T::gemm_into(
+                    &mut worker.engine,
+                    [rows, rows],
+                    [1, rows as isize],
+                    0,
+                    d_block,
+                    [rows, count],
+                    [1, rows as isize],
+                    0,
+                    p_seg,
+                    [rows, count],
+                    [1, rows as isize],
+                    0,
+                    x_seg,
+                    1,
+                    0,
+                    false,
+                    false,
+                )?;
+                for spin_axis in 0..spinor {
+                    T::gemm_into(
+                        &mut worker.engine,
+                        [n_g, n_basis],
+                        [1, chunk_g_max as isize],
+                        (col_offset * chunk_g_max) as isize,
+                        chunk_slice,
+                        [n_basis, count],
+                        [1, rows as isize],
+                        (n_basis * spin_axis) as isize,
+                        x_seg,
+                        [n_g, count],
+                        [1, psi_band_stride],
+                        (g_max * spin_axis) as isize,
+                        h_chunk,
+                        1,
+                        0,
+                        false,
+                        true,
+                    )?;
+                }
+            }
+            col_offset += n_basis;
+            atom_index += 1;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nonlocal_project_band_range<T: WaveScalar>(
+    worker: &mut NonlocalWorker<T>,
+    chunks: &[ChunkData<T>],
+    total_projectors: usize,
+    table_slot: usize,
+    n_g: usize,
+    g_max: usize,
+    spinor: usize,
+    psi_band_stride: isize,
+    psi_chunk: &[Complex<T>],
+    count: usize,
+) -> Result<(), PlanewaveError> {
+    let p_len = total_projectors
+        .checked_mul(spinor)
+        .and_then(|v| v.checked_mul(count))
+        .ok_or(PlanewaveError::BoxOverflow)?;
+    if worker.p_buf.len() < p_len {
+        worker
+            .p_buf
+            .resize(p_len, Complex::new(T::zero(), T::zero()));
+    }
+    worker.p_buf[..p_len].fill(Complex::new(T::zero(), T::zero()));
+    if n_g == 0 {
+        return Ok(());
+    }
+    let mut atom_off = 0usize;
+    for chunk in chunks.iter() {
+        let chunk_slice = chunk.slot_slice(table_slot)?;
+        let chunk_g_max = chunk.g_max;
+        let mut col_offset = 0usize;
+        for &n_basis in &chunk.atom_basis {
+            let rows = n_basis * spinor;
+            let seg_len = rows * count;
+            if n_basis > 0 {
+                for spin_axis in 0..spinor {
+                    T::gemm_into(
+                        &mut worker.engine,
+                        [n_g, n_basis],
+                        [1, chunk_g_max as isize],
+                        (col_offset * chunk_g_max) as isize,
+                        chunk_slice,
+                        [n_g, count],
+                        [1, psi_band_stride],
+                        (g_max * spin_axis) as isize,
+                        psi_chunk,
+                        [n_basis, count],
+                        [1, rows as isize],
+                        (atom_off + n_basis * spin_axis) as isize,
+                        &mut worker.p_buf[..p_len],
+                        0,
+                        0,
+                        true,
+                        false,
+                    )?;
+                }
+            }
+            atom_off += seg_len;
+            col_offset += n_basis;
+        }
+    }
+    debug_assert_eq!(atom_off, p_len);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nonlocal_back_band_range<T: WaveScalar>(
+    worker: &mut NonlocalWorker<T>,
+    chunks: &[ChunkData<T>],
+    d_blocks: &[Vec<Complex<T>>],
+    table_slot: usize,
+    n_g: usize,
+    g_max: usize,
+    spinor: usize,
+    psi_band_stride: isize,
+    h_chunk: &mut [Complex<T>],
+    count: usize,
+) -> Result<(), PlanewaveError> {
+    let mut atom_off = 0usize;
+    let mut atom_index = 0usize;
+    for chunk in chunks.iter() {
+        let chunk_slice = chunk.slot_slice(table_slot)?;
+        let chunk_g_max = chunk.g_max;
+        let mut col_offset = 0usize;
+        for &n_basis in &chunk.atom_basis {
+            let rows = n_basis * spinor;
+            let seg_len = rows * count;
+            if n_basis > 0 {
+                if worker.x_buf.len() < seg_len {
+                    worker
+                        .x_buf
+                        .resize(seg_len, Complex::new(T::zero(), T::zero()));
+                }
+                let p_seg = &worker.p_buf[atom_off..atom_off + seg_len];
+                let x_seg = &mut worker.x_buf[..seg_len];
+                let d_block = d_blocks
+                    .get(atom_index)
+                    .ok_or(PlanewaveError::ShapeMismatch {
+                        what: "D block count",
+                        expected: atom_index + 1,
+                        actual: d_blocks.len(),
+                    })?;
+                T::gemm_into(
+                    &mut worker.engine,
+                    [rows, rows],
+                    [1, rows as isize],
+                    0,
+                    d_block,
+                    [rows, count],
+                    [1, rows as isize],
+                    0,
+                    p_seg,
+                    [rows, count],
+                    [1, rows as isize],
+                    0,
+                    x_seg,
+                    1,
+                    0,
+                    false,
+                    false,
+                )?;
+                for spin_axis in 0..spinor {
+                    T::gemm_into(
+                        &mut worker.engine,
+                        [n_g, n_basis],
+                        [1, chunk_g_max as isize],
+                        (col_offset * chunk_g_max) as isize,
+                        chunk_slice,
+                        [n_basis, count],
+                        [1, rows as isize],
+                        (n_basis * spin_axis) as isize,
+                        x_seg,
+                        [n_g, count],
+                        [1, psi_band_stride],
+                        (g_max * spin_axis) as isize,
+                        h_chunk,
+                        1,
+                        0,
+                        false,
+                        true,
+                    )?;
+                }
+            }
+            atom_off += seg_len;
+            col_offset += n_basis;
+            atom_index += 1;
+        }
+    }
+    Ok(())
 }
 
 fn maps_from_table(map_table: BTreeMap<KsId, Arc<SphereBoxMap>>) -> Vec<(KsId, Arc<SphereBoxMap>)> {

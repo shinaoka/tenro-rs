@@ -78,6 +78,39 @@ fn col_major_strides(shape: &[usize]) -> [isize; 8] {
     strides
 }
 
+/// Rebase a strided slice view to offset 0 when the offset and both strides are
+/// non-negative.
+///
+/// `tenferro-cpu`'s contraction plan cache hashes only `(dtype, shape, config,
+/// conj)` into a slot while comparing `offset` in the cache key. Passing a
+/// non-zero per-atom offset on a multi-threaded `CpuEngine` causes slices of
+/// the same shape to collide in one cache slot and rebuild their `tcontract`
+/// `PackedPlan` on every call above `FaerLimit::c64`. `PlaneWaveOperator` now
+/// runs nonlocal GEMMs on per-worker serial engines, while keeping this rebase
+/// in `WaveScalar::gemm_into` ensures any multi-threaded caller using strided
+/// offsets still reuses a single zero-offset cached plan.
+#[inline]
+fn rebase_slice<T>(slice: &[T], strides: [isize; 2], offset: isize) -> (&[T], isize) {
+    if offset > 0 && strides[0] >= 0 && strides[1] >= 0 {
+        let start = offset as usize;
+        if let Some(sub) = slice.get(start..) {
+            return (sub, 0);
+        }
+    }
+    (slice, offset)
+}
+
+#[inline]
+fn rebase_slice_mut<T>(slice: &mut [T], strides: [isize; 2], offset: isize) -> (&mut [T], isize) {
+    if offset > 0 && strides[0] >= 0 && strides[1] >= 0 {
+        let start = offset as usize;
+        if start <= slice.len() {
+            return (&mut slice[start..], 0);
+        }
+    }
+    (slice, offset)
+}
+
 macro_rules! impl_scalar {
     ($real:ty, $complex:ty, $view:ident, $view_mut:ident, $dtype:expr) => {
         impl WaveScalar for $real {
@@ -174,6 +207,9 @@ macro_rules! impl_scalar {
                 lhs_conj: bool,
                 accumulate: bool,
             ) -> Result<(), tenferro_tensor::Error> {
+                let (lhs, lhs_offset) = rebase_slice(lhs, lhs_strides, lhs_offset);
+                let (rhs, rhs_offset) = rebase_slice(rhs, rhs_strides, rhs_offset);
+                let (out, out_offset) = rebase_slice_mut(out, out_strides, out_offset);
                 let lhs_view = TypedTensorView::<$complex>::from_slice(
                     lhs_shape,
                     lhs_strides,
@@ -238,4 +274,185 @@ pub(crate) fn cscale<T: WaveScalar>(a: Complex<T>, s: T) -> Complex<T> {
 #[inline]
 pub(crate) fn cnorm_sq<T: WaveScalar>(a: Complex<T>) -> T {
     a.re.mul(a.re).add(a.im.mul(a.im))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WaveScalar, rebase_slice, rebase_slice_mut};
+    use tenferro_cpu::CpuEngine;
+    use tenferro_tensor::Complex64;
+
+    #[test]
+    fn rebase_slice_rebases_nonnegative_strided_views_and_preserves_edge_cases() {
+        let data = [10i32, 20, 30, 40, 50];
+
+        let (sub, off) = rebase_slice(&data, [1, 2], 2);
+        assert_eq!(off, 0);
+        assert_eq!(sub, &[30, 40, 50]);
+
+        let (sub, off) = rebase_slice(&data, [0, 1], 3);
+        assert_eq!(off, 0);
+        assert_eq!(sub, &[40, 50]);
+
+        let (sub, off) = rebase_slice(&data, [1, 2], 0);
+        assert_eq!(off, 0);
+        assert_eq!(sub, &data);
+
+        let (sub, off) = rebase_slice(&data, [-1, 2], 2);
+        assert_eq!(off, 2);
+        assert_eq!(sub, &data);
+
+        let (sub, off) = rebase_slice(&data, [1, -2], 2);
+        assert_eq!(off, 2);
+        assert_eq!(sub, &data);
+
+        let (sub, off) = rebase_slice(&data, [1, 2], -1);
+        assert_eq!(off, -1);
+        assert_eq!(sub, &data);
+
+        let (sub, off) = rebase_slice(&data, [1, 2], 6);
+        assert_eq!(off, 6);
+        assert_eq!(sub, &data);
+
+        let mut mut_data = data;
+        let (sub, off) = rebase_slice_mut(&mut mut_data, [1, 2], 2);
+        assert_eq!(off, 0);
+        assert_eq!(sub, &[30, 40, 50]);
+
+        let (sub, off) = rebase_slice_mut(&mut mut_data, [1, -1], 2);
+        assert_eq!(off, 2);
+        assert_eq!(sub.len(), 5);
+
+        let (sub, off) = rebase_slice_mut(&mut mut_data, [1, 2], 6);
+        assert_eq!(off, 6);
+        assert_eq!(sub.len(), 5);
+    }
+
+    #[test]
+    fn gemm_into_with_nonzero_offsets_matches_reference_and_preserves_guards() {
+        let m = 3usize;
+        let k = 4usize;
+        let n = 5usize;
+        let lhs_pad = 3usize; // not a multiple of m or k
+        let rhs_pad = 5usize;
+        let out_pad = 2usize;
+        let guard = Complex64::new(-999.25, 777.5);
+
+        let mut lhs_buf = vec![guard; lhs_pad + k * m + 2];
+        for col in 0..m {
+            for row in 0..k {
+                let idx = row + k * col;
+                lhs_buf[lhs_pad + idx] =
+                    Complex64::new((row + 1) as f64 * 0.3, -((col + 1) as f64 * 0.2));
+            }
+        }
+        let mut rhs_buf = vec![guard; rhs_pad + k * n + 3];
+        for col in 0..n {
+            for row in 0..k {
+                let idx = row + k * col;
+                rhs_buf[rhs_pad + idx] =
+                    Complex64::new((col + 2) as f64 * 0.15, (row + 1) as f64 * 0.25);
+            }
+        }
+        let mut expected = vec![Complex64::new(0.0, 0.0); m * n];
+        for col in 0..n {
+            for row in 0..m {
+                let mut sum = Complex64::new(0.0, 0.0);
+                for p in 0..k {
+                    let a = lhs_buf[lhs_pad + p + k * row].conj();
+                    let b = rhs_buf[rhs_pad + p + k * col];
+                    sum += a * b;
+                }
+                expected[row + m * col] = sum;
+            }
+        }
+
+        for threads in [1usize, 2] {
+            let mut engine = if threads == 1 {
+                CpuEngine::serial()
+            } else {
+                let pool = tenferro_cpu::Pool::builder()
+                    .threads(threads)
+                    .build()
+                    .unwrap();
+                CpuEngine::try_new(pool).unwrap()
+            };
+            let mut out_buf = vec![guard; out_pad + m * n + 4];
+            f64::gemm_into(
+                &mut engine,
+                [k, m],
+                [1, k as isize],
+                lhs_pad as isize,
+                &lhs_buf,
+                [k, n],
+                [1, k as isize],
+                rhs_pad as isize,
+                &rhs_buf,
+                [m, n],
+                [1, m as isize],
+                out_pad as isize,
+                &mut out_buf,
+                0,
+                0,
+                true,
+                false,
+            )
+            .unwrap();
+            for &g in &out_buf[..out_pad] {
+                assert_eq!(g, guard);
+            }
+            for &g in &out_buf[out_pad + m * n..] {
+                assert_eq!(g, guard);
+            }
+            for (idx, (&got, &want)) in out_buf[out_pad..out_pad + m * n]
+                .iter()
+                .zip(&expected)
+                .enumerate()
+            {
+                assert!(
+                    (got - want).norm() <= 1.0e-14,
+                    "overwrite mismatch at {idx} (threads={threads}): {got:?} vs {want:?}"
+                );
+            }
+
+            // Accumulate a second time and verify 2 * expected.
+            f64::gemm_into(
+                &mut engine,
+                [k, m],
+                [1, k as isize],
+                lhs_pad as isize,
+                &lhs_buf,
+                [k, n],
+                [1, k as isize],
+                rhs_pad as isize,
+                &rhs_buf,
+                [m, n],
+                [1, m as isize],
+                out_pad as isize,
+                &mut out_buf,
+                0,
+                0,
+                true,
+                true,
+            )
+            .unwrap();
+            for &g in &out_buf[..out_pad] {
+                assert_eq!(g, guard);
+            }
+            for &g in &out_buf[out_pad + m * n..] {
+                assert_eq!(g, guard);
+            }
+            for (idx, (&got, &want)) in out_buf[out_pad..out_pad + m * n]
+                .iter()
+                .zip(&expected)
+                .enumerate()
+            {
+                let doubled = want * 2.0;
+                assert!(
+                    (got - doubled).norm() <= 1.0e-14,
+                    "accumulate mismatch at {idx} (threads={threads}): {got:?} vs {doubled:?}"
+                );
+            }
+        }
+    }
 }
