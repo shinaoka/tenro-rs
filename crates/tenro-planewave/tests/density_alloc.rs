@@ -5,8 +5,8 @@
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell as ThreadCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use common::{cubic_cell, lcg};
 use tenferro_cpu::CpuEngine;
@@ -18,16 +18,31 @@ use tenro_planewave::{
 
 struct CountingAllocator;
 
-static ARMED: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+// Per-thread counters: another thread in the process (the test harness
+// watchdog, a pool worker, or a concurrently running test) may allocate while
+// a measurement is armed. A measurement arms the calling thread and every
+// thread of the measured engine's team; unrelated threads stay unarmed.
+thread_local! {
+    static ARMED: ThreadCell<bool> = const { ThreadCell::new(false) };
+    static ALLOCATIONS: ThreadCell<usize> = const { ThreadCell::new(0) };
+}
+
+fn note_allocation() {
+    // `try_with` keeps the hook from panicking during thread teardown.
+    let _ = ARMED.try_with(|armed| {
+        if armed.get() {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        }
+    });
+}
 
 // SAFETY: forwards every method to the system allocator unchanged; the counter
-// only observes calls while armed.
+// only observes calls on armed threads while armed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() && ARMED.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if !ptr.is_null() {
+            note_allocation();
         }
         ptr
     }
@@ -38,8 +53,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() && ARMED.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if !new_ptr.is_null() {
+            note_allocation();
         }
         new_ptr
     }
@@ -48,12 +63,70 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn measure(operation: impl FnOnce()) -> usize {
-    ALLOCATIONS.store(0, Ordering::Relaxed);
-    ARMED.store(true, Ordering::Relaxed);
-    operation();
-    ARMED.store(false, Ordering::Relaxed);
-    ALLOCATIONS.load(Ordering::Relaxed)
+const MAX_TEAM: usize = 64;
+
+fn arm_here() {
+    ALLOCATIONS.with(|count| count.set(0));
+    ARMED.with(|armed| armed.set(true));
+}
+
+fn disarm_here() -> usize {
+    ARMED.with(|armed| armed.set(false));
+    ALLOCATIONS.with(|count| count.get())
+}
+
+/// Arm and reset the counters on every thread of `engine`'s team: the calling
+/// thread and each pool worker. Unrelated threads stay unarmed.
+fn arm_team(engine: &mut CpuEngine) {
+    let n = engine.num_threads();
+    assert!(n <= MAX_TEAM, "team width {n} exceeds {MAX_TEAM}");
+    if n > 1 {
+        let shares = [1usize; MAX_TEAM];
+        let mut slots = [(); MAX_TEAM];
+        engine
+            .with_exec(|exec| {
+                exec.token()
+                    .fork_sized_slots(&shares[..n], &mut slots[..n], |task, _, _| {
+                        if task > 0 {
+                            arm_here();
+                        }
+                    })
+            })
+            .expect("with_exec")
+            .expect("fork_sized_slots");
+    }
+    // Task 0 runs on the calling thread; arm it after the fork wrapper returns
+    // so the wrapper's own bookkeeping is not counted.
+    arm_here();
+}
+
+fn disarm_team(engine: &mut CpuEngine) -> usize {
+    let calling = disarm_here();
+    let n = engine.num_threads();
+    assert!(n <= MAX_TEAM, "team width {n} exceeds {MAX_TEAM}");
+    if n == 1 {
+        return calling;
+    }
+    let shares = [1usize; MAX_TEAM];
+    let mut slots = [0usize; MAX_TEAM];
+    engine
+        .with_exec(|exec| {
+            exec.token()
+                .fork_sized_slots(&shares[..n], &mut slots[..n], |task, slot, _| {
+                    if task > 0 {
+                        *slot = disarm_here();
+                    }
+                })
+        })
+        .expect("with_exec")
+        .expect("fork_sized_slots");
+    calling + slots[1..n].iter().sum::<usize>()
+}
+
+fn measure(engine: &mut CpuEngine, operation: impl FnOnce(&mut CpuEngine)) -> usize {
+    arm_team(engine);
+    operation(engine);
+    disarm_team(engine)
 }
 
 #[test]
@@ -111,15 +184,15 @@ fn density_does_not_allocate_after_warmup() {
             .unwrap();
     }
     assert_eq!(
-        measure(|| density
-            .compute_coarse(&mut engine, &psi, &weights, &mut coarse_field)
+        measure(&mut engine, |engine| density
+            .compute_coarse(engine, &psi, &weights, &mut coarse_field)
             .unwrap()),
         0,
         "Density::compute_coarse allocated after warm-up"
     );
     assert_eq!(
-        measure(|| density
-            .compute_dense(&mut engine, &psi, &weights, &mut dense_field)
+        measure(&mut engine, |engine| density
+            .compute_dense(engine, &psi, &weights, &mut dense_field)
             .unwrap()),
         0,
         "Density::compute_dense allocated after warm-up"

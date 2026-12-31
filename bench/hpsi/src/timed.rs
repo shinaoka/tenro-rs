@@ -415,6 +415,12 @@ impl TimedHpsiPlan {
         &self.layout
     }
 
+    /// Engine owning the plan's FFT thread team, if one was reserved. The
+    /// timed plan also runs its back-projection GEMMs on this engine.
+    pub fn shared_engine_mut(&mut self) -> Option<&mut CpuEngine> {
+        self.local_plan.shared_engine_mut()
+    }
+
     /// Apply `H` and optionally `S` to one rank-local block.
     pub fn apply_hs(
         &mut self,

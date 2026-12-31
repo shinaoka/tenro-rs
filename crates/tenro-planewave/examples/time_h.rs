@@ -43,16 +43,26 @@ use tenro_planewave::{
 
 struct CountingAllocator;
 
+// Process-wide counters: `apply` spreads the FFT and nonlocal GEMMs across the
+// engine's worker pool (`--threads N`), so an allocation on any thread belongs
+// to the measured operation. This is a standalone timing binary, not a libtest
+// target, so there is no harness watchdog or concurrent test to exclude.
 static ARMED: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: forwards every method to the system allocator unchanged; the counter
-// only observes calls while armed.
+fn note_allocation() {
+    if ARMED.load(Ordering::Relaxed) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: forwards every method to the system allocator unchanged; the
+// process-wide counter only observes calls while armed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() && ARMED.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if !ptr.is_null() {
+            note_allocation();
         }
         ptr
     }
@@ -63,8 +73,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() && ARMED.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if !new_ptr.is_null() {
+            note_allocation();
         }
         new_ptr
     }
