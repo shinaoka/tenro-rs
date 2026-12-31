@@ -129,6 +129,15 @@ class CommittedInputsTest(unittest.TestCase):
         self.assertFalse(large_sirius["parameters"]["use_symmetry"])
         self.assertEqual(sum(len(v) for v in large_sirius["unit_cell"]["atoms"].values()), 216)
 
+    def test_startup_qe_fft_grids(self) -> None:
+        sr_qe = (INPUTS / "t0.2-isolated-sr-paw" / "qe.in").read_text(encoding="utf-8")
+        self.assertIn("  nr1 = 75, nr2 = 75, nr3 = 75", sr_qe)
+        srvo3_qe = (INPUTS / "t4.3-srvo3" / "qe.in").read_text(encoding="utf-8")
+        self.assertIn("  nr1 = 27, nr2 = 27, nr3 = 27", srvo3_qe)
+        for case in EXPECTED_INPUT_CASES - {"t0.2-isolated-sr-paw", "t4.3-srvo3"}:
+            qe = (INPUTS / case / "qe.in").read_text(encoding="utf-8")
+            self.assertNotIn("nr1", qe, case)
+
     def test_committed_run_decks(self) -> None:
         step07 = REFERENCE / "gate-cases" / "step07-inputs"
         ev = REFERENCE / "gate-cases" / "ev-inputs"
@@ -298,7 +307,7 @@ class EnergyManifestTest(unittest.TestCase):
             ("t0.2-isolated-fe-paw", "free-energy", "SIRIUS", "Ha", "-161.36347506"),
             ("t0.2-isolated-fe-paw", "free-energy", "QE", "Ha", "-161.18810450"),
             ("t0.2-isolated-si-paw", "paw-one-center", "QE", "Ha", "-17.79420259"),
-            ("t4.3-srvo3", "ev-energy-change-per-atom-plus3-minus-minus3", "SIRIUS", "mHa/atom", "-28.117"),
+            ("t4.3-srvo3", "ev-internal-energy-change-per-atom-plus3-minus-minus3", "SIRIUS", "mHa/atom", "-28.117"),
             ("t4.3-srvo3", "ev-sirius-minus-qe", "SIRIUS-QE", "meV/atom", "-0.18"),
             ("stage2-gate-nc-lda", "total", "SIRIUS", "Ha", "-7.30679126672069845e+00"),
             ("stage2-gate-us-lda", "total", "SIRIUS", "Ha", "-1.07473543657223765e+01"),

@@ -364,7 +364,7 @@ def generate_sirius_input(model: dict) -> dict:
     }
 
 
-def generate_qe_input(model: dict, cache_dir: Path) -> str:
+def generate_qe_input(model: dict, cache_dir: Path, fft_grid: tuple[int, int, int] | None = None) -> str:
     prefix = re.sub(r"[^A-Za-z0-9_]", "_", model["id"])[:64]
     lines = [
         "&CONTROL",
@@ -385,6 +385,8 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
         f"  smearing = '{model['smearing']['qe']}'",
         f"  degauss = {model['smearing']['width_ha'] * HA_TO_RY:.6f}",
     ]
+    if fft_grid is not None:
+        lines.append(f"  nr1 = {fft_grid[0]}, nr2 = {fft_grid[1]}, nr3 = {fft_grid[2]}")
     if not model.get("use_symmetry", True):
         lines.append("  nosym = .true.")
     if model["spin"]:

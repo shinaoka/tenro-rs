@@ -48,6 +48,13 @@ GATE_CASES = (
     "t0.2-isolated-v-paw",
 )
 METALLIC_CASES = ("gate-al-fcc", "gate-al-slab", "t4.3-srvo3")
+# Explicit QE FFT grids for the startup decks that have them.  The isolated Sr
+# grid is the SIRIUS coarse grid of the p385.1 rerun; the SrVO3 grid is the
+# SIRIUS coarse grid of the p359.1 unstrained run (same cell and cutoffs).
+QE_FFT_GRIDS = {
+    "t0.2-isolated-sr-paw": (75, 75, 75),
+    "t4.3-srvo3": (27, 27, 27),
+}
 
 
 class GateInputError(Exception):
@@ -73,7 +80,7 @@ def canonical_inputs(case: str, calculation: dict, datasets: dict, sweep, cache_
         label: f"{CACHE_PLACEHOLDER}/{Path(path).name}"
         for label, path in sirius["unit_cell"]["atom_files"].items()
     }
-    qe = sweep.generate_qe_input(model, cache_dir)
+    qe = sweep.generate_qe_input(model, cache_dir, QE_FFT_GRIDS.get(case))
     qe = qe.replace(str(cache_dir.resolve()), CACHE_PLACEHOLDER)
     sirius_text = json.dumps(sirius, indent=2) + "\n"
     return sirius_text, qe

@@ -87,7 +87,16 @@ cache paths are written as `<dataset-cache>`):
   These are the inputs of `reference/gate-case-rerun.tsv`; they are not the
   decks that produced the step-0.7 energies.  `t4.3-srvo3` is a Gamma-only
   startup deck at 25/100 Ry with no stored energy in issue #2, which records no
-  k mesh for it.  Regenerate or check the startup decks (only
+  k mesh for it.  Only `t0.2-isolated-sr-paw` and `t4.3-srvo3` set explicit QE
+  FFT grids: 75×75×75 for Sr and 27×27×27 for SrVO3.  The Sr grid is the SIRIUS
+  coarse grid of the p385.1 rerun; that run's QE deck had no explicit grid and
+  QE chose 75×75×75 itself.  The SrVO3 grid is the SIRIUS coarse grid of the
+  p359.1 unstrained run (same cell and cutoffs).  The other 14 startup decks
+  leave `nr1/nr2/nr3` unset so QE chooses its own grid; in the p385.1 rerun
+  this differed from the SIRIUS grid in four of the 15 cases:
+  `gate-al-fcc` QE 18×18×18 vs SIRIUS 20×20×20, `gate-al-slab` 18×18×100 vs
+  20×20×100, `gate-si-diamond` 24×24×24 vs 27×27×27 and `gate-tio2-rutile`
+  30×30×18 vs 30×30×20.  Regenerate or check the startup decks (only
   `datasets/manifest.toml` and `datasets/calculations.toml` are read; no
   dataset content is needed):
 
@@ -103,13 +112,15 @@ cache paths are written as `<dataset-cache>`):
   cases with energy rows in issue #2 plus `gate-si-large-gamma` (the excluded
   2-iteration run; no energy row).  They use 25/100 Ry cutoffs and Gaussian
   smearing for all cases, including `gate-al-fcc` and `gate-al-slab`, as the
-  issue #2 short-part table did.  SIRIUS runs used `num_dft_iter` 100,
-  `energy_tol` 1e-6, `density_tol` 1e-6 and Anderson beta 0.4.  QE runs used
-  `electron_maxstep` 100, `conv_thr` 1e-8 and the explicit `nr1/nr2/nr3` of the
-  SIRIUS coarse grid; mixing was plain beta 0.4, except `gate-al-slab` and the
-  isolated Ti, V, Fe and Cu atoms, which used `local-TF` beta 0.3 (the isolated
-  Si, O and Al atoms used plain beta 0.4, as recorded in issue #2).  The
-  `gate-si-large-gamma` deck has the 2-iteration limit.
+  issue #2 short-part table did.  Except for `gate-si-large-gamma`, SIRIUS
+  runs used `num_dft_iter` 100, `energy_tol` 1e-6, `density_tol` 1e-6 and
+  Anderson beta 0.4, and QE runs used `electron_maxstep` 100, `conv_thr` 1e-8
+  and the explicit `nr1/nr2/nr3` of the SIRIUS coarse grid; mixing was plain
+  beta 0.4, except `gate-al-slab` and the isolated Ti, V, Fe and Cu atoms,
+  which used `local-TF` beta 0.3 (the isolated Si, O and Al atoms used plain
+  beta 0.4, as recorded in issue #2).  The `gate-si-large-gamma` deck used
+  `num_dft_iter` 2, `energy_tol` 1e-4 and QE `electron_maxstep` 2,
+  `conv_thr` 1e-4 (mixing plain beta 0.4, explicit 100×100×100 grid).
 
 - `reference/gate-cases/ev-inputs/<cell>/{sirius.json,qe.in}` are the E(V)
   decks actually run on evo2
@@ -119,6 +130,9 @@ cache paths are written as `<dataset-cache>`):
   constant).  They use 60/500 Ry cutoffs, Fermi-Dirac smearing (SIRIUS width
   0.005 Ha, QE `degauss` 0.01 Ry), SIRIUS Anderson beta 0.4 and QE plain beta
   0.4.  The data location is `evo2:~/work/p365.1-p78.5-ev/` (bench p365.1).
+  The QE decks set only the dense grid (`nr1/nr2/nr3`); QE's smooth grid
+  therefore differs from the SIRIUS coarse grid in five of the six cells
+  (for example Al −3 %: QE smooth 25³ against SIRIUS coarse 30³).
   Issue #2 states "SIRIUS mixer beta 0.1 for SrVO3", but the p365.1 run
   directory (`result.json`/`summary.json` and the decks) shows both SrVO3 cells
   converged at beta 0.4 with the beta 0.1 fallback not used; the beta 0.1
@@ -154,7 +168,11 @@ columns `case`, `quantity`, `program`, `version`, `value`, `unit`, `input`,
   0.01 Ry).  Their `input` column names the `gate-cases/ev-inputs/` decks from
   p365.1: the two strain decks of the program for the per-program energy
   changes and all four decks for the derived SIRIUS-QE rows, separated by `;`.
-  The SrVO3 `datasets` field records the JTH Sr dataset above.
+  The `ev-internal-energy-change-per-atom-plus3-minus-minus3` rows are
+  differences of internal energy, not free energy (for Al in SIRIUS the
+  internal-energy change is 0.1020 mHa/atom against a free-energy change of
+  0.0768 mHa/atom).  The SrVO3 `datasets` field records the JTH Sr dataset
+  above.
 - The SIRIUS `energy-terms` values of the existing stage-2 gate records
   `stage2-gate-{nc,us,paw}-lda` from `~/work/tenro-ref/p68.3/`; their input
   path follows `reference/stage2-gate-manifest.tsv` (the full records stay

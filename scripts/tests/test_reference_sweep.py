@@ -179,6 +179,13 @@ class InputGenerationTest(unittest.TestCase):
         self.assertIn("  smearing = 'marzari-vanderbilt'", qe)
         self.assertIn("  degauss = 0.005000", qe)
 
+    def test_explicit_fft_grid_is_optional(self) -> None:
+        by_id = {calculation["id"]: calculation for calculation in self.calculations}
+        model = RUNNER.build_model(by_id["t0.2-isolated-sr-paw"], self.datasets, self.cache)
+        self.assertNotIn("nr1", RUNNER.generate_qe_input(model, self.cache))
+        qe = RUNNER.generate_qe_input(model, self.cache, (75, 75, 75))
+        self.assertIn("  nr1 = 75, nr2 = 75, nr3 = 75", qe)
+
     def test_invalid_smearing_is_rejected(self) -> None:
         with self.assertRaisesRegex(RUNNER.SweepError, "unsupported smearing model"):
             RUNNER.resolve_smearing("unknown", 0.005)
