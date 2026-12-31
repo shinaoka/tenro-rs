@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tenferro_cpu::CpuEngine;
 use tenferro_tensor::{Complex, Complex64, TypedTensor};
@@ -24,6 +25,7 @@ use crate::error::PlanewaveError;
 use crate::fft::WavefunctionFft;
 use crate::scalar::{WaveScalar, cadd, cscale};
 use crate::sphere::{BandMap, FftBox, GMap, GSphere, KsId, SphereBoxMap, WaveBlock};
+use crate::timing::{StageTimer, StageTimings};
 
 /// Application of `H` and `S` to a block of wavefunctions.
 ///
@@ -142,6 +144,7 @@ pub struct PlaneWaveOperator<T: WaveScalar> {
     p_buf: Vec<Complex<T>>,
     x_buf: Vec<Complex<T>>,
     reduce_buf: Vec<f64>,
+    stage_timer: Option<StageTimer>,
 }
 
 fn validate_potential<T: WaveScalar>(
@@ -531,12 +534,34 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             p_buf: Vec::new(),
             x_buf: Vec::new(),
             reduce_buf: Vec::new(),
+            stage_timer: None,
         })
     }
 
     /// Shared handle to the thread team of this operator.
     pub fn engine(&self) -> SharedEngine {
         Rc::clone(&self.engine)
+    }
+
+    /// Enable per-stage wall-clock timing of [`BlockOperator::apply`].
+    ///
+    /// The timer is off by default and does not change the result of `apply`
+    /// or allocate inside it. Each `apply` accumulates nanoseconds per stage;
+    /// [`Self::take_stage_timings`] reads and resets them.
+    pub fn enable_stage_timing(&mut self) {
+        let workers = self.engine.borrow().num_threads().max(1);
+        self.stage_timer = Some(StageTimer::new(workers));
+    }
+
+    /// Disable the per-stage timer and discard its accumulators.
+    pub fn disable_stage_timing(&mut self) {
+        self.stage_timer = None;
+    }
+
+    /// Read and reset the stage timings of the `apply` calls since the last
+    /// call, or `None` when timing is disabled.
+    pub fn take_stage_timings(&mut self) -> Option<StageTimings> {
+        self.stage_timer.as_ref().map(StageTimer::take)
     }
 
     /// Coarse wavefunction box.
@@ -673,16 +698,22 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             engine,
             potential,
             kernel,
+            stage_timer,
             ..
         } = self;
         let mut engine = engine.borrow_mut();
         match kernel {
-            LocalKernel::Direct(fft) => fft.apply_local(&mut engine, potential, psi, h),
-            LocalKernel::Gather(gather) => gather.apply(&mut engine, potential, psi, h),
+            LocalKernel::Direct(fft) => {
+                fft.apply_local_inner(&mut engine, potential, psi, h, stage_timer.as_ref())
+            }
+            LocalKernel::Gather(gather) => {
+                gather.apply(&mut engine, potential, psi, h, stage_timer.as_ref())
+            }
         }
     }
 
     fn add_kinetic(&self, psi: &WaveBlock<T>, h: &mut WaveBlock<T>) -> Result<(), PlanewaveError> {
+        let stage_start = self.stage_timer.as_ref().map(|_| Instant::now());
         let shape = h.data().shape();
         let g_max = shape[0];
         let spinor = self.spinor;
@@ -705,6 +736,9 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                 }
             }
         }
+        if let (Some(timer), Some(start)) = (self.stage_timer.as_ref(), stage_start) {
+            timer.add_kinetic(start.elapsed().as_nanos() as u64);
+        }
         Ok(())
     }
 
@@ -713,6 +747,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
         psi: &WaveBlock<T>,
         h: &mut WaveBlock<T>,
     ) -> Result<(), PlanewaveError> {
+        let stage_start = self.stage_timer.as_ref().map(|_| Instant::now());
         let shape = h.data().shape();
         let g_max = shape[0];
         let band_cap = shape[2];
@@ -732,6 +767,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             x_buf,
             reduce_buf,
             engine,
+            stage_timer,
             ..
         } = self;
         let mut engine = engine.borrow_mut();
@@ -909,6 +945,9 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                 }
             }
             let _ = atom_index;
+        }
+        if let (Some(timer), Some(start)) = (stage_timer.as_ref(), stage_start) {
+            timer.add_nonlocal(start.elapsed().as_nanos() as u64);
         }
         Ok(())
     }
@@ -1154,6 +1193,7 @@ impl<T: WaveScalar> GatherLocal<T> {
         potential: &TypedTensor<T>,
         psi: &WaveBlock<T>,
         h: &mut WaveBlock<T>,
+        timer: Option<&StageTimer>,
     ) -> Result<(), PlanewaveError> {
         self.ensure_serial_blocks(psi)?;
         let spinor = self.spinor;
@@ -1251,7 +1291,7 @@ impl<T: WaveScalar> GatherLocal<T> {
             let serial_out = serial_out.as_mut().ok_or(PlanewaveError::InvalidData {
                 what: "gather serial output block",
             })?;
-            serial_fft.apply_local(engine, potential, serial_in, serial_out)?;
+            serial_fft.apply_local_inner(engine, potential, serial_in, serial_out, timer)?;
         }
 
         {

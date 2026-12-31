@@ -38,7 +38,7 @@ use tenro_crystal::{Atom, Cell};
 use tenro_planewave::atoms::ProjectorTable;
 use tenro_planewave::{
     BandMap, BlockOperator, FftBox, GMap, GSphere, KsId, PlaneWaveOperator, ProcessGrid, Sphere,
-    SphereBoxMap, WaveBlock,
+    SphereBoxMap, StageTimings, WaveBlock,
 };
 
 struct CountingAllocator;
@@ -195,6 +195,24 @@ fn git_head() -> String {
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .filter(|head| !head.is_empty())
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        0.5 * (values[mid - 1] + values[mid])
+    } else {
+        values[mid]
+    }
+}
+
+fn median_stage_ms(samples: &[StageTimings], extract: impl Fn(&StageTimings) -> u64) -> f64 {
+    let mut values: Vec<f64> = samples
+        .iter()
+        .map(|sample| extract(sample) as f64 * 1.0e-6)
+        .collect();
+    median(&mut values)
 }
 
 fn parse_value(
@@ -354,6 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut operator = PlaneWaveOperator::new(
         engine, coarse, &cell, 1, potential, table, maps, d_blocks, 1,
     )?;
+    operator.enable_stage_timing();
 
     for _ in 0..warmup {
         operator.apply(&psi, &mut h, None)?;
@@ -363,20 +382,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .apply(&psi, &mut h, None)
             .expect("steady-state apply");
     });
+    let _ = operator.take_stage_timings();
     let mut samples = Vec::with_capacity(iters);
+    let mut stage_samples = Vec::with_capacity(iters);
     for _ in 0..iters {
         let start = Instant::now();
         operator.apply(&psi, &mut h, None)?;
         samples.push(start.elapsed().as_secs_f64() * 1.0e3);
+        stage_samples.push(
+            operator
+                .take_stage_timings()
+                .ok_or("stage timing was not enabled")?,
+        );
     }
-    samples.sort_by(|a, b| a.total_cmp(b));
-    let median = if samples.len() % 2 == 0 {
-        0.5 * (samples[samples.len() / 2 - 1] + samples[samples.len() / 2])
-    } else {
-        samples[samples.len() / 2]
-    };
+    let median_ms = median(&mut samples);
     let min = samples[0];
     let max = samples[samples.len() - 1];
+
+    let stage_fft_forward_ms = median_stage_ms(&stage_samples, |sample| sample.fft_forward_ns);
+    let stage_fft_backward_ms = median_stage_ms(&stage_samples, |sample| sample.fft_backward_ns);
+    let stage_gather_ms = median_stage_ms(&stage_samples, |sample| sample.gather_ns);
+    let stage_scatter_ms = median_stage_ms(&stage_samples, |sample| sample.scatter_ns);
+    let stage_local_potential_ms =
+        median_stage_ms(&stage_samples, |sample| sample.local_potential_ns);
+    let stage_nonlocal_ms = median_stage_ms(&stage_samples, |sample| sample.nonlocal_ns);
+    let stage_kinetic_ms = median_stage_ms(&stage_samples, |sample| sample.kinetic_ns);
+    let stage_sum_ms = stage_fft_forward_ms
+        + stage_fft_backward_ms
+        + stage_gather_ms
+        + stage_scatter_ms
+        + stage_local_potential_ms
+        + stage_nonlocal_ms
+        + stage_kinetic_ms;
+    let stage_diff_ms = stage_sum_ms - median_ms;
 
     println!("case stage2-gate-nc-lda");
     println!("threads {threads}");
@@ -384,8 +422,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("iters {iters}");
     println!("git_head {}", git_head());
     println!("steady_state_allocations {allocations}");
-    println!("median_ms {median:.6}");
+    println!("median_ms {median_ms:.6}");
     println!("min_ms {min:.6}");
     println!("max_ms {max:.6}");
+    println!("stage_fft_forward_ms {stage_fft_forward_ms:.6}");
+    println!("stage_fft_backward_ms {stage_fft_backward_ms:.6}");
+    println!("stage_gather_ms {stage_gather_ms:.6}");
+    println!("stage_scatter_ms {stage_scatter_ms:.6}");
+    println!("stage_local_potential_ms {stage_local_potential_ms:.6}");
+    println!("stage_nonlocal_ms {stage_nonlocal_ms:.6}");
+    println!("stage_kinetic_ms {stage_kinetic_ms:.6}");
+    println!("stage_sum_ms {stage_sum_ms:.6}");
+    println!("stage_diff_ms {stage_diff_ms:.6}");
     Ok(())
 }
