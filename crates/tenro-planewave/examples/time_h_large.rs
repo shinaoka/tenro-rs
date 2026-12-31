@@ -4,7 +4,7 @@
 //! Builds a 4x4x4 supercell of the two-atom diamond Si primitive cell
 //! (128 atoms, lattice constant 5.43 A), the plane-wave sphere at 50 Ry
 //! (25 Ha, |G+k| <= 7.071 bohr^-1), the 132x132x132 box, the stored
-//! projectors of `si-paw-pbe` (13 per atom), the ionic `D` blocks, and a
+//! projectors of `si-paw-pbe` (18 per atom), the ionic `D` blocks, and a
 //! reproducible potential, then times one `apply` (`H`, `S = 1`) on a
 //! 640-band block at Gamma.
 //!
@@ -51,7 +51,7 @@ const BOHR_TO_ANGSTROM: f64 = 0.529177210903;
 const SUPERCELL_REPEAT: usize = 4;
 const ATOMS: usize = 128;
 const BANDS: usize = 640;
-const PROJECTORS_PER_ATOM: usize = 13;
+const PROJECTORS_PER_ATOM: usize = 18;
 const EXPECTED_PLANE_WAVES: usize = 103_379;
 const ECUTWFC_RY: f64 = 50.0;
 const FFT_DIMS: [usize; 3] = [132, 132, 132];
