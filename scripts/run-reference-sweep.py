@@ -24,6 +24,11 @@ The smearing model (gaussian, fermi-dirac, methfessel-paxton or
 marzari-vanderbilt) and width in Hartree apply to both programs and are
 written into the generated inputs and sweep-summary.json.  The defaults are
 gaussian and 0.005 Ha (0.01 Ry for QE).
+
+A calculation entry may give an explicit geometry instead of the generic
+cell: `lattice_angstrom` (3x3 rows), `atoms` (label, frac and optional mag),
+`kgrid`, `use_symmetry`, `threads` and `timeout_seconds`.  These fields are
+used by the step-0.7 gate cases.
 """
 
 from __future__ import annotations
@@ -194,8 +199,41 @@ def build_model(
     spin = any(marker in calc_id for marker in SPIN_MARKERS)
     antiferromagnetic = "antiferromagnetic" in calc_id
     atoms: list[dict] = []
+    lattice = None
+    kgrid = [int(value) for value in calculation.get("kgrid", KG_RID)]
+    use_symmetry = bool(calculation.get("use_symmetry", True))
+    threads = int(calculation.get("threads", 1))
+    if threads < 1:
+        raise SweepError(f"{calc_id}: threads must be >= 1")
+    timeout_seconds = float(calculation.get("timeout_seconds", 0.0))
+    if timeout_seconds < 0.0:
+        raise SweepError(f"{calc_id}: timeout_seconds must be >= 0")
 
-    if "isolated" in calc_id:
+    if calculation.get("lattice_angstrom") is not None:
+        # Explicit geometry for the step-0.7 gate cases (see the docstring).
+        lattice = [[float(value) for value in row] for row in calculation["lattice_angstrom"]]
+        if len(lattice) != 3 or any(len(row) != 3 for row in lattice):
+            raise SweepError(f"{calc_id}: lattice_angstrom must be 3x3")
+        labels = {item["label"]: item for item in species}
+        for atom in calculation.get("atoms", []):
+            label = atom.get("label")
+            if label not in labels:
+                raise SweepError(f"{calc_id}: atom label {label!r} not in datasets")
+            frac = [float(value) for value in atom.get("frac", [])]
+            if len(frac) != 3:
+                raise SweepError(f"{calc_id}: atom {label!r} needs 3 fractional coordinates")
+            atoms.append(
+                {
+                    "species": label,
+                    "element": labels[label]["element"],
+                    "frac": tuple(frac),
+                    "mag": float(atom.get("mag", 0.0)),
+                }
+            )
+        if not atoms:
+            raise SweepError(f"{calc_id}: explicit geometry has no atoms")
+        cell_a = None
+    elif "isolated" in calc_id:
         cell_a = 12.0
         for index, element in enumerate(elements):
             atoms.append(
@@ -259,6 +297,11 @@ def build_model(
         "species": species,
         "atoms": atoms,
         "cell_angstrom": cell_a,
+        "lattice_angstrom": lattice,
+        "kgrid": kgrid,
+        "use_symmetry": use_symmetry,
+        "threads": threads,
+        "timeout_seconds": timeout_seconds,
         "spin": spin,
         "antiferromagnetic": antiferromagnetic,
         "sirius_xc": SIRIUS_XC[functional],
@@ -275,6 +318,14 @@ def generate_sirius_input(model: dict) -> dict:
         if model["spin"]:
             coords.extend([0.0, 0.0, float(atom["mag"])])
         atoms_by_label[atom["species"]].append(coords)
+    if model.get("lattice_angstrom") is not None:
+        lattice_vectors = [
+            [value / BOHR_TO_ANGSTROM for value in row] for row in model["lattice_angstrom"]
+        ]
+        lattice_scale = 1.0
+    else:
+        lattice_vectors = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        lattice_scale = model["cell_angstrom"] / BOHR_TO_ANGSTROM
     return {
         "control": {
             "processing_unit": "cpu",
@@ -285,20 +336,20 @@ def generate_sirius_input(model: dict) -> dict:
             "xc_functionals": list(model["sirius_xc"]),
             "smearing": model["smearing"]["sirius"],
             "smearing_width": model["smearing"]["width_ha"],
-            "use_symmetry": True,
+            "use_symmetry": model.get("use_symmetry", True),
             "gk_cutoff": GK_CUTOFF_BOHR,
             "pw_cutoff": PW_CUTOFF_BOHR,
             "energy_tol": 1e-4,
             "num_dft_iter": 2,
-            "ngridk": list(KG_RID),
+            "ngridk": list(model.get("kgrid", KG_RID)),
             "num_mag_dims": 1 if model["spin"] else 0,
         },
         "iterative_solver": {
             "type": "davidson",
         },
         "unit_cell": {
-            "lattice_vectors": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            "lattice_vectors_scale": model["cell_angstrom"] / BOHR_TO_ANGSTROM,
+            "lattice_vectors": lattice_vectors,
+            "lattice_vectors_scale": lattice_scale,
             "atom_types": labels,
             "atom_files": {
                 species["label"]: str(species["path"]) for species in model["species"]
@@ -334,6 +385,8 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
         f"  smearing = '{model['smearing']['qe']}'",
         f"  degauss = {model['smearing']['width_ha'] * HA_TO_RY:.6f}",
     ]
+    if not model.get("use_symmetry", True):
+        lines.append("  nosym = .true.")
     if model["spin"]:
         lines.append("  nspin = 2")
         for index, species in enumerate(model["species"], start=1):
@@ -351,11 +404,17 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
     ]
     for species in model["species"]:
         lines.append(f"{species['label']} {species['mass']} {species['filename']}")
+    lines.append("CELL_PARAMETERS angstrom")
+    if model.get("lattice_angstrom") is not None:
+        for row in model["lattice_angstrom"]:
+            lines.append(" ".join(f"{value:.10f}" for value in row))
+    else:
+        lines += [
+            f"{model['cell_angstrom']:.10f} 0.0 0.0",
+            f"0.0 {model['cell_angstrom']:.10f} 0.0",
+            f"0.0 0.0 {model['cell_angstrom']:.10f}",
+        ]
     lines += [
-        "CELL_PARAMETERS angstrom",
-        f"{model['cell_angstrom']:.10f} 0.0 0.0",
-        f"0.0 {model['cell_angstrom']:.10f} 0.0",
-        f"0.0 0.0 {model['cell_angstrom']:.10f}",
         "ATOMIC_POSITIONS crystal",
     ]
     for atom in model["atoms"]:
@@ -363,7 +422,8 @@ def generate_qe_input(model: dict, cache_dir: Path) -> str:
         lines.append(f"{atom['species']} {x:.10f} {y:.10f} {z:.10f}")
     lines += [
         "K_POINTS automatic",
-        f"{KG_RID[0]} {KG_RID[1]} {KG_RID[2]} 0 0 0",
+        f"{model.get('kgrid', KG_RID)[0]} {model.get('kgrid', KG_RID)[1]} "
+        f"{model.get('kgrid', KG_RID)[2]} 0 0 0",
     ]
     return "\n".join(lines) + "\n"
 
@@ -428,11 +488,11 @@ def first_error_line(stdout: str, stderr: str) -> str:
     return ""
 
 
-def run_program(command: list[str], cwd: Path, timeout: float) -> tuple[str, str, str]:
+def run_program(command: list[str], cwd: Path, timeout: float, threads: int = 1) -> tuple[str, str, str]:
     stdout_path = cwd / "run.out"
     stderr_path = cwd / "run.err"
     env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = str(threads)
     env["OPENBLAS_NUM_THREADS"] = "1"
     try:
         with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
@@ -575,12 +635,14 @@ def run_sweep(args: argparse.Namespace) -> int:
             print(f"{calc_id}: input generation failed: {error}", flush=True)
             continue
 
+        threads = int(calculation.get("threads", 1))
+        case_timeout = max(args.timeout, float(calculation.get("timeout_seconds", 0.0)))
         for program, executable, directory in (
             ("sirius", sirius_exe, paths["sirius"]),
             ("qe", qe_exe, paths["qe"]),
         ):
             command = command_for(program, executable, args.ranks, args.mpirun)
-            status, exit_status, error_line = run_program(command, directory, args.timeout)
+            status, exit_status, error_line = run_program(command, directory, case_timeout, threads)
             rows.append(
                 {
                     "combination": calc_id,
@@ -608,8 +670,18 @@ def run_sweep(args: argparse.Namespace) -> int:
         "sirius": str(sirius_exe),
         "qe": str(qe_exe),
         "timeout_seconds": args.timeout,
+        "timeout_overrides": {
+            calc["id"]: float(calc.get("timeout_seconds", 0.0))
+            for calc in calculations
+            if float(calc.get("timeout_seconds", 0.0)) > 0.0
+        },
         "mpi_ranks": args.ranks,
         "threads_per_rank": 1,
+        "threads_overrides": {
+            calc["id"]: int(calc.get("threads", 1))
+            for calc in calculations
+            if int(calc.get("threads", 1)) != 1
+        },
         "smearing": smearing,
         "counts": counts,
         "table": str(table_path),
