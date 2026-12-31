@@ -41,10 +41,13 @@ inputs and `sweep-summary.json`. The work directory, dataset cache, build trees 
 
 The scripts of step 0.6 are `scripts/reference/sirius_reference.cpp` (the SIRIUS component driver),
 `scripts/build-sirius-driver.py` (builds it out of tree against the SIRIUS install), `scripts/run-sirius-reference.py`
-(regenerates the stage-2 gate records and their per-quantity manifest outside the repository) and
+(regenerates the stage-2 gate records and their per-quantity manifest outside the repository),
+`scripts/regenerate-level2-excerpt.py` (regenerates the small committed CI excerpt) and
 `tenro_atomdata::reference` (the reader for the `tenro-reference` v1 text format). The format and record
 conventions are in `docs/reference-format.md`; the repository manifest and stored path are in `reference/README.md`
-and `reference/stage2-gate-manifest.tsv`.
+and `reference/stage2-gate-manifest.tsv`. The committed excerpt `reference/level2-nc-lda.ref` contains the
+`potential` and `energy-terms` records of one small norm-conserving silicon cell; the potential test falls back
+to it when the full stored records are absent, and a missing excerpt is an error in CI.
 
 ## Tolerances against QE at equal settings
 

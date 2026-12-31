@@ -26,6 +26,31 @@ sweep cell produced small negative US/PAW densities where SIRIUS clips the XC
 field; the diamond cell has positive densities everywhere, so the stored
 potentials are admissible references.  No dataset file is in the repository.
 
+## Committed level-2 excerpt
+
+CI runs at least one stored-reference case on every pull request without
+keeping the full records in the repository.  The committed excerpt
+`reference/level2-nc-lda.ref` (468 KB) contains the `potential` and
+`energy-terms` records, including the valence-density arrays, for one small
+norm-conserving silicon cell: one Si atom in a simple-cubic cell of 6 bohr,
+Gamma only, `pw_cutoff` 4 bohr^-1, `gk_cutoff` 2 bohr^-1, LDA-PW
+(`XC_LDA_X`, `XC_LDA_C_PW`), Gaussian smearing width 0.005 Ha, 12 bands,
+10^3 dense and coarse FFT grids, and 126 potential G vectors (half sphere).
+The provenance recorded in the file is SIRIUS release 7.13.0 at commit
+`035af6f177f761aa2eb9fdb94b30921f9c0a6b2e` with dataset `si-nc-lda`
+(`Si.pw-mt_fhi.UPF`, SHA-256
+`6af85a098ae3dbc4b76c3995bda941d2b67950df43d4a4c3dc7db41bae27e35c`);
+it was generated on `evo-w7`.  The full stage-2 gate records stay outside
+the repository.
+
+Regenerate the excerpt with:
+
+```sh
+python3 scripts/regenerate-level2-excerpt.py \
+    --driver <build>/tenro-sirius-reference \
+    --workdir <workdir outside the repository>
+```
+
 `stage2-gate-manifest.tsv` is the compact repository manifest (one row per
 record with program, version, input, dataset hashes, command and machine);
 `stage2-gate-run-summary.json` records the host, tolerances and driver hash.

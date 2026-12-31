@@ -62,7 +62,7 @@ jobs:
         if: matrix.crate == 'tenro-atomdata'
         run: python3 scripts/fetch-datasets.py --only si-nc-lda,si-paw-pbe,si-us-pbe,si-nc-pbe,o-paw-pbe,o-us-pbe,o-nc-pbe,al-paw-pbe,al-us-pbe,al-nc-pbe,fe-paw-pbe,fe-us-pbe,fe-nc-pbe,ti-paw-pbe,ti-us-pbe,ti-nc-pbe,o-us-van-ak,fe-us-van-ak,pt-us-rel-pbe
       - name: Fetch silicon dataset
-        if: matrix.crate == 'tenro'
+        if: matrix.crate == 'tenro' || matrix.crate == 'tenro-planewave'
         run: python3 scripts/fetch-datasets.py --only si-nc-lda
       - run: cargo test -p ${{ matrix.crate }} --profile ci --locked
 
