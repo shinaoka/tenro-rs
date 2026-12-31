@@ -1720,3 +1720,274 @@ fn stage_timer_splits_apply_without_changing_result() {
     timed.disable_stage_timing();
     assert!(timed.take_stage_timings().is_none());
 }
+
+#[test]
+fn simulated_g_and_band_splits_threaded_spinor_and_uneven_bands() {
+    let species = synthetic::norm_conserving().unwrap();
+    let cell = cell_with_atoms(
+        [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
+        &[
+            ([0.0, 0.0, 0.0], 0),
+            ([0.25, 0.25, 0.25], 0),
+            ([0.5, 0.1, 0.6], 0),
+        ],
+    );
+    let coarse = FftBox::new([8, 8, 8]).unwrap();
+    let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
+    let spheres = vec![
+        Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.85, GSphere::Full, &cell).unwrap()),
+        Arc::new(Sphere::new([0.1, -0.2, 0.1], 0.85, GSphere::Full, &cell).unwrap()),
+    ];
+    let basis = species_basis(&species);
+    let threads = 3usize;
+    let modes = vec![
+        ([1, 0, 0], Complex64::new(0.2, -0.1)),
+        ([0, 1, 0], Complex64::new(-0.15, 0.3)),
+    ];
+    let [n0, n1, n2] = coarse.dims();
+    let box_len = coarse.len();
+
+    for spinor in [1usize, 2] {
+        let d_blocks = Arc::new(hermitian_blocks(
+            &[basis * spinor, basis * spinor, basis * spinor],
+            0x7777_1111_2222_3333 ^ (spinor as u64),
+        ));
+        let potential_parts = if spinor == 1 {
+            let pot = mode_potential(coarse, 0.4, &modes);
+            Arc::new((pot.shape().to_vec(), pot.as_slice().unwrap().to_vec()))
+        } else {
+            let v0 = mode_potential(coarse, 0.4, &modes);
+            let vx = mode_potential(coarse, 0.15, &modes);
+            let vy = mode_potential(coarse, -0.1, &modes);
+            let vz = mode_potential(coarse, 0.2, &modes);
+            let mut v_data = vec![0.0f64; box_len * 4];
+            for (comp, field) in [&v0, &vx, &vy, &vz].iter().enumerate() {
+                v_data[comp * box_len..(comp + 1) * box_len]
+                    .copy_from_slice(field.as_slice().unwrap());
+            }
+            Arc::new((vec![n0, n1, n2, 4], v_data))
+        };
+
+        for (pg, pb) in [(2usize, 1usize), (3, 1), (2, 2)] {
+            // Choose band counts so every rank holds [5, 7] local bands:
+            // neither is divisible by threads = 3, and both exceed 3 so all
+            // worker tasks run with uneven band ranges in Phases 1-3.
+            let n_bands = [5 * pb, 7 * pb];
+
+            let serial_grid = ProcessGrid::serial();
+            let serial_entries: Vec<(KsId, Arc<Sphere>)> = slots
+                .iter()
+                .enumerate()
+                .map(|(s, id)| (*id, Arc::clone(&spheres[s])))
+                .collect();
+            let serial_g_map = Arc::new(GMap::partition(&serial_entries, &serial_grid).unwrap());
+            let serial_maps: Vec<_> = slots
+                .iter()
+                .enumerate()
+                .map(|(s, id)| {
+                    (
+                        *id,
+                        Arc::new(SphereBoxMap::coarse(Arc::clone(&spheres[s]), coarse).unwrap()),
+                    )
+                })
+                .collect();
+            let serial_table = ProjectorTable::new(
+                &cell,
+                std::slice::from_ref(&species),
+                Arc::clone(&serial_grid),
+                Arc::clone(&serial_g_map),
+                &serial_entries,
+                2,
+                4.0,
+            )
+            .unwrap();
+            let serial_band_map = BandMap::block_cyclic(&n_bands, &serial_grid, 1, false).unwrap();
+            let serial_psi = build_block(
+                &spheres,
+                &slots,
+                &serial_grid,
+                &serial_g_map,
+                &serial_band_map,
+                spinor,
+                1,
+                1,
+                321 + spinor as u64,
+                true,
+            );
+            let mut serial_op = PlaneWaveOperator::new(
+                CpuEngine::serial(),
+                coarse,
+                &cell,
+                spinor,
+                tensor_from_parts(&potential_parts.0, &potential_parts.1),
+                serial_table,
+                serial_maps,
+                (*d_blocks).clone(),
+                2,
+            )
+            .unwrap();
+            let mut serial_h = build_block(
+                &spheres,
+                &slots,
+                &serial_grid,
+                &serial_g_map,
+                &serial_band_map,
+                spinor,
+                1,
+                1,
+                999,
+                true,
+            );
+            serial_op.apply(&serial_psi, &mut serial_h, None).unwrap();
+
+            let species_c = species.clone();
+            let cell_c = cell.clone();
+            let slots_c = slots.clone();
+            let spheres_c = spheres.clone();
+            let potential_c = Arc::clone(&potential_parts);
+            let d_blocks_c = Arc::clone(&d_blocks);
+            let serial_psi_data = serial_psi.data_slice().to_vec();
+            let serial_psi_shape = serial_psi.data().shape().to_vec();
+            let serial_h_data = serial_h.data_slice().to_vec();
+            let serial_h_shape = serial_h.data().shape().to_vec();
+
+            let results = ProcessGrid::run_simulated(pg, pb, move |grid| {
+                let entries: Vec<(KsId, Arc<Sphere>)> = slots_c
+                    .iter()
+                    .enumerate()
+                    .map(|(s, id)| (*id, Arc::clone(&spheres_c[s])))
+                    .collect();
+                let g_map = Arc::new(GMap::partition(&entries, &grid)?);
+                let maps: Vec<_> = slots_c
+                    .iter()
+                    .enumerate()
+                    .map(|(s, id)| {
+                        Ok::<_, PlanewaveError>((
+                            *id,
+                            Arc::new(SphereBoxMap::coarse(Arc::clone(&spheres_c[s]), coarse)?),
+                        ))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let table = ProjectorTable::new(
+                    &cell_c,
+                    std::slice::from_ref(&species_c),
+                    Arc::clone(&grid),
+                    Arc::clone(&g_map),
+                    &entries,
+                    2,
+                    4.0,
+                )?;
+                let band_map = BandMap::block_cyclic(&n_bands, &grid, 1, false)?;
+                for slot in 0..slots_c.len() {
+                    let local_b = band_map.local_slot(slot).len();
+                    assert!(
+                        local_b > threads && local_b % threads != 0,
+                        "expected uneven local band count > {threads}, got {local_b}"
+                    );
+                }
+                let mut psi = build_block(
+                    &spheres_c, &slots_c, &grid, &g_map, &band_map, spinor, 2, 1, 123, true,
+                );
+                {
+                    let psi_shape = psi.data().shape().to_vec();
+                    for (slot, id) in slots_c.iter().enumerate() {
+                        let local_g = g_map.local_slot(*id)?;
+                        let local_bands = band_map.local_slot(slot);
+                        for (local_band, &global_band) in local_bands.iter().enumerate() {
+                            for sa in 0..spinor {
+                                for (row, &global_g) in local_g.iter().enumerate() {
+                                    let src = global_g
+                                        + serial_psi_shape[0]
+                                            * (sa
+                                                + spinor
+                                                    * (global_band + serial_psi_shape[2] * slot));
+                                    let dst = row
+                                        + psi_shape[0]
+                                            * (sa + spinor * (local_band + psi_shape[2] * slot));
+                                    psi.data_mut()[dst] = serial_psi_data[src];
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut h = build_block(
+                    &spheres_c, &slots_c, &grid, &g_map, &band_map, spinor, 2, 1, 456, true,
+                );
+                let mut h_repeat = build_block(
+                    &spheres_c, &slots_c, &grid, &g_map, &band_map, spinor, 2, 1, 789, true,
+                );
+                let pool = tenferro_cpu::Pool::builder()
+                    .threads(threads)
+                    .build()
+                    .unwrap();
+                let engine = CpuEngine::try_new(pool).unwrap();
+                let mut op = PlaneWaveOperator::new(
+                    engine,
+                    coarse,
+                    &cell_c,
+                    spinor,
+                    tensor_from_parts(&potential_c.0, &potential_c.1),
+                    table,
+                    maps,
+                    (*d_blocks_c).clone(),
+                    2,
+                )?;
+                op.apply(&psi, &mut h, None)?;
+                op.apply(&psi, &mut h_repeat, None)?;
+
+                let h_shape = h.data().shape();
+                let mut rows = Vec::new();
+                for (slot, id) in slots_c.iter().enumerate() {
+                    let local_g = g_map.local_slot(*id)?;
+                    let local_bands = band_map.local_slot(slot);
+                    for (local_band, &global_band) in local_bands.iter().enumerate() {
+                        for sa in 0..spinor {
+                            for (row, &global_g) in local_g.iter().enumerate() {
+                                let h_idx = row
+                                    + h_shape[0]
+                                        * (sa + spinor * (local_band + h_shape[2] * slot));
+                                assert_eq!(
+                                    h.data_slice()[h_idx],
+                                    h_repeat.data_slice()[h_idx],
+                                    "pg={pg} pb={pb} spinor={spinor} repeated apply must be bitwise equal"
+                                );
+                                rows.push((*id, global_band, sa, global_g, h.data_slice()[h_idx]));
+                            }
+                        }
+                    }
+                }
+                Ok(rows)
+            })
+            .unwrap();
+
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            for rows in results {
+                for (id, global_band, sa, global_g, actual_h) in rows {
+                    let slot = slots.iter().position(|s| *s == id).unwrap();
+                    let row = serial_g_map
+                        .local_slot(id)
+                        .unwrap()
+                        .iter()
+                        .position(|&g| g == global_g)
+                        .unwrap();
+                    let idx = row
+                        + serial_h_shape[0]
+                            * (sa + spinor * (global_band + serial_h_shape[2] * slot));
+                    actual.push(actual_h);
+                    expected.push(serial_h_data[idx]);
+                }
+            }
+            let scale = max_abs_complex(&expected).max(1.0);
+            let max_err = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (*a - *b).norm())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_err <= 1.0e-12 * scale,
+                "threaded split mismatch pg={pg} pb={pb} spinor={spinor}: max_err={max_err:e}, scale={scale:e}"
+            );
+        }
+    }
+}
