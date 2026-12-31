@@ -204,7 +204,8 @@ fn build_potential(
     if let Some(bad) = real.data_slice().iter().position(|v| !v.is_finite()) {
         return Err(format!("potential is non-finite at flat index {bad}").into());
     }
-    Ok(real.data().clone())
+    let dims = box_.dims();
+    TypedTensor::from_vec_col_major(dims, real.data_slice().to_vec()).map_err(Into::into)
 }
 
 fn git_head() -> String {
