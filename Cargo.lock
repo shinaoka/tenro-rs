@@ -327,9 +327,9 @@ checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
 
 [[package]]
 name = "few_special_functions"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3ae1adc6754ff3effe5c14b5f7dcdeb6196d648ab7476bbc136dfbdfa7f927b"
+checksum = "cc077955407d52404ca74c87052d29edce69c48de06a961cb12969ad680a8f9a"
 dependencies = [
  "libm",
  "num-complex",
@@ -1586,8 +1586,7 @@ dependencies = [
 [[package]]
 name = "tenferro-fft"
 version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "778fe46be63d5f8baf1ecbf40932cd9447f389d45ae7b273181b40a70d892ce8"
+source = "git+https://github.com/tensor4all/tenferro-sci-rs?rev=6520d13685561715af6cd42a776a68e33c71f83d#6520d13685561715af6cd42a776a68e33c71f83d"
 dependencies = [
  "computegraph",
  "num-complex",
@@ -1945,8 +1944,8 @@ dependencies = [
 
 [[package]]
 name = "tsci-specials"
-version = "0.18.0"
-source = "git+https://github.com/tensor4all/tenferro-sci-rs?rev=94f7792ee71bd8315b56fb2b3d619568f45a7374#94f7792ee71bd8315b56fb2b3d619568f45a7374"
+version = "0.19.0"
+source = "git+https://github.com/tensor4all/tenferro-sci-rs?rev=6520d13685561715af6cd42a776a68e33c71f83d#6520d13685561715af6cd42a776a68e33c71f83d"
 dependencies = [
  "astro-float-num",
  "colmat",

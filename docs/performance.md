@@ -286,6 +286,19 @@ Cases: Si (small, many k points), Al or Cu (metal, dense k mesh), a transition-m
 hundred atoms at Γ. A change that breaks a gate is not merged without a recorded decision. Fast matrix-multiplication algorithms of
 Strassen type are not used.
 
+## Timing driver for H (part 2a gate)
+
+The committed driver `crates/tenro-planewave/examples/time_h.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the stored T0.2 record `stage2-gate-nc-lda`: box 27x27x27, `n_g = 537`, 14 bands, 2 atoms, 11 projectors per atom, one k point at Gamma, real `V_eff` from the `potential` record and ionic `D` from `Si.pw-mt_fhi.UPF`. The record is read from `$TENRO_REFERENCE_DIR/stage2-gate-nc-lda/stage2-gate-nc-lda.ref`, or `~/work/tenro-ref/p68.3/stage2-gate-nc-lda/stage2-gate-nc-lda.ref` when `TENRO_REFERENCE_DIR` is unset; the dataset comes from the dataset cache (`$TENRO_DATASET_CACHE`, else `$XDG_CACHE_HOME/tenro/datasets`, else `$HOME/.cache/tenro/datasets`). The driver fails with a message naming the missing path or cache variable when either is absent.
+
+`--threads N` builds a `tenferro_cpu::Pool` with `N` threads and hands it to `CpuEngine` (`CpuEngine::serial()` for `N = 1`). That one thread team is the setting offered by the crate and tenferro: it sizes the variant (a) FFT plan workers and the GEMM pool, and the operator rejects an engine of another width. The driver does not pin itself; the process is pinned by the harness. It prints the median, min and max of the timed `apply` calls in ms, the steady-state allocation count of one `apply` after warm-up, and the settings (`threads`, `warmup`, `iters`, `git_head`).
+
+```sh
+TENRO_REFERENCE_DIR=$HOME/work/tenro-ref/p68.3 \
+cargo run --release -p tenro-planewave --example time_h -- --threads 1 --warmup 2 --iters 10
+TENRO_REFERENCE_DIR=$HOME/work/tenro-ref/p68.3 \
+cargo run --release -p tenro-planewave --example time_h -- --threads 8 --warmup 2 --iters 10
+```
+
 ## What is missing below
 
 Checked on 2026-12-28 (tenferro-rs fdb685c1d, tenferro-sci-rs 9f8f3f9, pencil-rs `dev` be9dd36).
