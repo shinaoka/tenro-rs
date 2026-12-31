@@ -208,9 +208,12 @@ reference and the complete D of PAW is compared for LDA only.
   small negative US/PAW densities where SIRIUS clips the XC field, which the
   book excludes from reference comparisons.  The run script verifies each
   dataset file's SHA-256 before invoking the driver.
-- The stored records are under `~/work/tenro-ref/p68.3/` on the worker host;
-  `reference/stage2-gate-manifest.tsv` is the repository record of the
+- The full stored records are under `~/work/tenro-ref/p68.3/` on the worker
+  host; `reference/stage2-gate-manifest.tsv` is the repository record of the
   command and inputs (one row per record, and every record carries the same
   manifest metadata for each of its numbers).  Its machine-local absolute
   paths are replaced by workdir-relative paths and placeholders; the exact
-  invocation is kept in the out-of-tree evidence only.
+  invocation is kept in the out-of-tree evidence only.  The small committed
+  CI excerpt `reference/level2-nc-lda.ref` contains the `potential` and
+  `energy-terms` records of one small norm-conserving silicon cell and is
+  documented in `reference/README.md`.

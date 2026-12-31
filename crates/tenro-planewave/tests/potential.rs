@@ -479,7 +479,26 @@ fn effective_potential_is_assembled_and_mapped_to_coarse_box() {
     );
 }
 
-fn reference_dir() -> Option<(PathBuf, bool)> {
+fn is_ci() -> bool {
+    std::env::var_os("CI").is_some_and(|value| {
+        let text = value.to_string_lossy();
+        !text.is_empty() && text != "0" && !text.eq_ignore_ascii_case("false")
+    })
+}
+
+fn full_reference_path(dir: &std::path::Path, case: &str) -> PathBuf {
+    dir.join(format!("stage2-gate-{case}-lda"))
+        .join(format!("stage2-gate-{case}-lda.ref"))
+}
+
+fn committed_excerpt(case: &str) -> Option<PathBuf> {
+    if case != "nc" {
+        return None;
+    }
+    Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference/level2-nc-lda.ref"))
+}
+
+fn stored_reference(case: &str) -> Option<ReferenceFile> {
     if let Some(dir) = std::env::var_os("TENRO_REFERENCE_DIR") {
         let base = PathBuf::from(dir);
         assert!(
@@ -487,29 +506,39 @@ fn reference_dir() -> Option<(PathBuf, bool)> {
             "TENRO_REFERENCE_DIR is set to {}, which is not a directory",
             base.display()
         );
-        return Some((base, true));
-    }
-    let base =
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("work/tenro-ref/p68.3"))?;
-    if base.is_dir() {
-        Some((base, false))
-    } else {
-        None
-    }
-}
-
-fn stored_reference(case: &str) -> Option<ReferenceFile> {
-    let (dir, required) = reference_dir()?;
-    let path = dir
-        .join(format!("stage2-gate-{case}-lda"))
-        .join(format!("stage2-gate-{case}-lda.ref"));
-    if !path.is_file() {
+        let path = full_reference_path(&base, case);
         assert!(
-            !required,
+            path.is_file(),
             "TENRO_REFERENCE_DIR is set, but stored reference {} is missing",
             path.display()
         );
-        eprintln!("skipping: stored reference {} is missing", path.display());
+        return Some(ReferenceFile::read_file(&path).unwrap());
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = PathBuf::from(home).join("work/tenro-ref/p68.3");
+        let path = full_reference_path(&base, case);
+        if path.is_file() {
+            return Some(ReferenceFile::read_file(&path).unwrap());
+        }
+    }
+    let Some(path) = committed_excerpt(case) else {
+        assert!(
+            !is_ci(),
+            "stored SIRIUS reference for case {case} is missing in CI"
+        );
+        eprintln!("skipping: stored SIRIUS reference for case {case} is missing");
+        return None;
+    };
+    if !path.is_file() {
+        assert!(
+            !is_ci(),
+            "stored SIRIUS reference excerpt {} is missing in CI",
+            path.display()
+        );
+        eprintln!(
+            "skipping: stored SIRIUS reference excerpt {} is missing",
+            path.display()
+        );
         return None;
     }
     Some(ReferenceFile::read_file(&path).unwrap())
