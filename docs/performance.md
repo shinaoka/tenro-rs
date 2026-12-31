@@ -319,8 +319,9 @@ cargo run --release -p tenro-planewave --example time_h_large -- --threads 1 --w
 cargo run --release -p tenro-planewave --example time_h_large -- --threads 8 --warmup 1 --iters 3
 python3 scripts/write-large-h-case-inputs.py --workdir $HOME/work/tenro-ref/size-m-128
 python3 scripts/build-sirius-driver.py \
-  --root $HOME/.cache/tenro/reference/sirius \
-  --build-dir $HOME/work/tenro-ref/sirius-driver-build \
+  --root "$HOME/.cache/tenro/reference/sirius" \
+  --deps-prefix "$HOME/.cache/tenro/reference/sirius-deps" \
+  --build-dir "$HOME/work/tenro-ref/sirius-driver-build" \
   --jobs 4
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   $HOME/work/tenro-ref/sirius-driver-build/tenro-sirius-reference \
@@ -334,11 +335,11 @@ OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 \
   --warmup 1 --iters 3
 ```
 
-`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is also a valid SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` was added in issue #103 (`--mode=time-hs`, accepting GGA/PBE inputs while keeping the LDA-only record-writing modes unchanged).
+`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is also a valid SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` was added in issue #103 (`--mode=time-hs`, accepting GGA/PBE inputs while keeping the LDA-only record-writing modes unchanged). Building the driver against an existing SIRIUS `035af6f` installation requires the SIRIUS dependency prefix (`--deps-prefix "$HOME/.cache/tenro/reference/sirius-deps"`, the conda/micromamba environment providing GSL and the other SIRIUS libraries); without `--deps-prefix`, CMake cannot find GSL on `evo`.
 
 In `--mode=time-hs` (one rank, one k group, single node, SIRIUS commit `035af6f`), setup (context initialization, initial atomic density, effective potential with PBE XC and PAW `D`, k-point `Hamiltonian_k` preparation, and deterministic 640-band block initialization) runs outside the timer. Each timed iteration measures three calls to `Hamiltonian_k<double>::apply_h_s` on the same block after `--warmup` unrecorded warm-up iterations: `H` alone (`h_*_ms`, matching tenro's `H`-only path), `S` alone (`s_*_ms`), and combined `H` and `S` (`hs_*_ms`, sharing beta-projector generation and `<beta|phi>` as in Davidson). The driver prints `ranks`, `k_groups`, `threads` (`omp_get_max_threads()`), `plane_waves`, `fft_dims` (dense), `fft_coarse_dims` (coarse), `timed_scope`, and median/min/max ms for `H`, `S`, and combined `HS`.
 
-Paired 128-atom size-M numbers (both `time_h_large` and `tenro-sirius-reference --mode=time-hs` at `--warmup 1 --iters 3`, recording host, threads, SIRIUS commit `035af6f`, MHz, and `nproc`) are pending the joint `evo2` measurement job (not measured on `primerose`, where `$HOME/.cache/tenro/reference/sirius/install` is absent and heavy compute is restricted to Slurm).
+Paired 128-atom size-M numbers (both `time_h_large` and `tenro-sirius-reference --mode=time-hs` at `--warmup 1 --iters 3`, recording host, threads, SIRIUS commit `035af6f`, MHz, and `nproc`) are pending the joint `evo2` measurement job (not measured on `primerose`, where `$HOME/.cache/tenro/reference/sirius/install` is absent and heavy compute is restricted to Slurm). On `evo`, the 128-atom PAW/PBE case reached initial-density generation and exceeded 220 s at one thread (setup alone, before any timed row), so the paired `evo2` job needs a longer time limit for the 1-thread row.
 
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 
