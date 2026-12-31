@@ -78,6 +78,37 @@ fn col_major_strides(shape: &[usize]) -> [isize; 8] {
     strides
 }
 
+/// Rebase a strided slice view to offset 0 when the offset and both strides are
+/// non-negative.
+///
+/// `tenferro-cpu`'s contraction plan cache hashes only `(dtype, shape, config,
+/// conj)` into a slot while comparing `offset` in the cache key. Passing a
+/// non-zero per-atom offset causes atoms of the same species to collide in one
+/// cache slot and rebuild their `tcontract` `PackedPlan` on every call at
+/// `threads > 1` (above `FaerLimit::c64`). Rebasing to offset 0 points at the
+/// same elements and lets every atom of the same shape reuse one cached plan.
+#[inline]
+fn rebase_slice<T>(slice: &[T], strides: [isize; 2], offset: isize) -> (&[T], isize) {
+    if offset > 0 && strides[0] >= 0 && strides[1] >= 0 {
+        let start = offset as usize;
+        if let Some(sub) = slice.get(start..) {
+            return (sub, 0);
+        }
+    }
+    (slice, offset)
+}
+
+#[inline]
+fn rebase_slice_mut<T>(slice: &mut [T], strides: [isize; 2], offset: isize) -> (&mut [T], isize) {
+    if offset > 0 && strides[0] >= 0 && strides[1] >= 0 {
+        let start = offset as usize;
+        if start <= slice.len() {
+            return (&mut slice[start..], 0);
+        }
+    }
+    (slice, offset)
+}
+
 macro_rules! impl_scalar {
     ($real:ty, $complex:ty, $view:ident, $view_mut:ident, $dtype:expr) => {
         impl WaveScalar for $real {
@@ -174,6 +205,9 @@ macro_rules! impl_scalar {
                 lhs_conj: bool,
                 accumulate: bool,
             ) -> Result<(), tenferro_tensor::Error> {
+                let (lhs, lhs_offset) = rebase_slice(lhs, lhs_strides, lhs_offset);
+                let (rhs, rhs_offset) = rebase_slice(rhs, rhs_strides, rhs_offset);
+                let (out, out_offset) = rebase_slice_mut(out, out_strides, out_offset);
                 let lhs_view = TypedTensorView::<$complex>::from_slice(
                     lhs_shape,
                     lhs_strides,
