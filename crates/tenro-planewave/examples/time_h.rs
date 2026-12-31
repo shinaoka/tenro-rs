@@ -20,11 +20,11 @@
 #![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell as ThreadCell;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tenferro_cpu::CpuEngine;
@@ -43,25 +43,21 @@ use tenro_planewave::{
 
 struct CountingAllocator;
 
-// Per-thread counters: another thread in the process (the test harness
-// watchdog, a pool worker, or a concurrently running test) may allocate while
-// a measurement is armed; only the measuring thread's allocations count.
-thread_local! {
-    static ARMED: ThreadCell<bool> = const { ThreadCell::new(false) };
-    static ALLOCATIONS: ThreadCell<usize> = const { ThreadCell::new(0) };
-}
+// Process-wide counters: `apply` spreads the FFT and nonlocal GEMMs across the
+// engine's worker pool (`--threads N`), so an allocation on any thread belongs
+// to the measured operation. This is a standalone timing binary, not a libtest
+// target, so there is no harness watchdog or concurrent test to exclude.
+static ARMED: AtomicBool = AtomicBool::new(false);
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
 fn note_allocation() {
-    // `try_with` keeps the hook from panicking during thread teardown.
-    let _ = ARMED.try_with(|armed| {
-        if armed.get() {
-            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-        }
-    });
+    if ARMED.load(Ordering::Relaxed) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-// SAFETY: forwards every method to the system allocator unchanged; the counter
-// only observes calls on the measuring thread while armed.
+// SAFETY: forwards every method to the system allocator unchanged; the
+// process-wide counter only observes calls while armed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
@@ -88,11 +84,11 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn measure_allocations(operation: impl FnOnce()) -> usize {
-    ALLOCATIONS.with(|count| count.set(0));
-    ARMED.with(|armed| armed.set(true));
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ARMED.store(true, Ordering::Relaxed);
     operation();
-    ARMED.with(|armed| armed.set(false));
-    ALLOCATIONS.with(|count| count.get())
+    ARMED.store(false, Ordering::Relaxed);
+    ALLOCATIONS.load(Ordering::Relaxed)
 }
 
 fn lcg(seed: &mut u64) -> f64 {

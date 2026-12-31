@@ -20,7 +20,8 @@ struct CountingAllocator;
 
 // Per-thread counters: another thread in the process (the test harness
 // watchdog, a pool worker, or a concurrently running test) may allocate while
-// a measurement is armed; only the measuring thread's allocations count.
+// a measurement is armed. A measurement arms the calling thread and every
+// thread of the measured engine's team; unrelated threads stay unarmed.
 thread_local! {
     static ARMED: ThreadCell<bool> = const { ThreadCell::new(false) };
     static ALLOCATIONS: ThreadCell<usize> = const { ThreadCell::new(0) };
@@ -36,7 +37,7 @@ fn note_allocation() {
 }
 
 // SAFETY: forwards every method to the system allocator unchanged; the counter
-// only observes calls on the measuring thread while armed.
+// only observes calls on armed threads while armed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
@@ -62,12 +63,70 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn measure(operation: impl FnOnce()) -> usize {
+const MAX_TEAM: usize = 64;
+
+fn arm_here() {
     ALLOCATIONS.with(|count| count.set(0));
     ARMED.with(|armed| armed.set(true));
-    operation();
+}
+
+fn disarm_here() -> usize {
     ARMED.with(|armed| armed.set(false));
     ALLOCATIONS.with(|count| count.get())
+}
+
+/// Arm and reset the counters on every thread of `engine`'s team: the calling
+/// thread and each pool worker. Unrelated threads stay unarmed.
+fn arm_team(engine: &mut CpuEngine) {
+    let n = engine.num_threads();
+    assert!(n <= MAX_TEAM, "team width {n} exceeds {MAX_TEAM}");
+    if n > 1 {
+        let shares = [1usize; MAX_TEAM];
+        let mut slots = [(); MAX_TEAM];
+        engine
+            .with_exec(|exec| {
+                exec.token()
+                    .fork_sized_slots(&shares[..n], &mut slots[..n], |task, _, _| {
+                        if task > 0 {
+                            arm_here();
+                        }
+                    })
+            })
+            .expect("with_exec")
+            .expect("fork_sized_slots");
+    }
+    // Task 0 runs on the calling thread; arm it after the fork wrapper returns
+    // so the wrapper's own bookkeeping is not counted.
+    arm_here();
+}
+
+fn disarm_team(engine: &mut CpuEngine) -> usize {
+    let calling = disarm_here();
+    let n = engine.num_threads();
+    assert!(n <= MAX_TEAM, "team width {n} exceeds {MAX_TEAM}");
+    if n == 1 {
+        return calling;
+    }
+    let shares = [1usize; MAX_TEAM];
+    let mut slots = [0usize; MAX_TEAM];
+    engine
+        .with_exec(|exec| {
+            exec.token()
+                .fork_sized_slots(&shares[..n], &mut slots[..n], |task, slot, _| {
+                    if task > 0 {
+                        *slot = disarm_here();
+                    }
+                })
+        })
+        .expect("with_exec")
+        .expect("fork_sized_slots");
+    calling + slots[1..n].iter().sum::<usize>()
+}
+
+fn measure(engine: &mut CpuEngine, operation: impl FnOnce(&mut CpuEngine)) -> usize {
+    arm_team(engine);
+    operation(engine);
+    disarm_team(engine)
 }
 
 #[test]
@@ -123,7 +182,9 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
         fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
     }
     assert_eq!(
-        measure(|| fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap()),
+        measure(&mut engine, |engine| fft
+            .apply_local(engine, &v, &psi, &mut out)
+            .unwrap()),
         0,
         "apply_local allocated after warm-up"
     );
@@ -135,8 +196,8 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
             .unwrap();
     }
     assert_eq!(
-        measure(|| fft
-            .accumulate_density(&mut engine, &psi, &weights, &mut rho)
+        measure(&mut engine, |engine| fft
+            .accumulate_density(engine, &psi, &weights, &mut rho)
             .unwrap()),
         0,
         "accumulate_density allocated after warm-up"
@@ -155,10 +216,13 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
         tenro_planewave::g_to_real(&mut dense_fft, &mut engine, &g_field, &mut r_field).unwrap();
     }
     assert_eq!(
-        measure(
-            || tenro_planewave::g_to_real(&mut dense_fft, &mut engine, &g_field, &mut r_field)
-                .unwrap()
-        ),
+        measure(&mut engine, |engine| tenro_planewave::g_to_real(
+            &mut dense_fft,
+            engine,
+            &g_field,
+            &mut r_field
+        )
+        .unwrap()),
         0,
         "DenseFft to_box allocated after warm-up"
     );
@@ -167,10 +231,13 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
         tenro_planewave::real_to_g(&mut dense_fft, &mut engine, &r_field, &mut g_back).unwrap();
     }
     assert_eq!(
-        measure(
-            || tenro_planewave::real_to_g(&mut dense_fft, &mut engine, &r_field, &mut g_back)
-                .unwrap()
-        ),
+        measure(&mut engine, |engine| tenro_planewave::real_to_g(
+            &mut dense_fft,
+            engine,
+            &r_field,
+            &mut g_back
+        )
+        .unwrap()),
         0,
         "DenseFft from_box allocated after warm-up"
     );
@@ -186,8 +253,8 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
             .unwrap();
     }
     assert_eq!(
-        measure(|| box_map
-            .coarse_to_dense(&mut engine, &coarse_field, &mut dense_field)
+        measure(&mut engine, |engine| box_map
+            .coarse_to_dense(engine, &coarse_field, &mut dense_field)
             .unwrap()),
         0,
         "BoxMap coarse_to_dense allocated after warm-up"
@@ -199,8 +266,8 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
             .unwrap();
     }
     assert_eq!(
-        measure(|| box_map
-            .dense_to_coarse(&mut engine, &dense_field, &mut coarse_back)
+        measure(&mut engine, |engine| box_map
+            .dense_to_coarse(engine, &dense_field, &mut coarse_back)
             .unwrap()),
         0,
         "BoxMap dense_to_coarse allocated after warm-up"
@@ -261,7 +328,9 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
         fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap();
     }
     assert_eq!(
-        measure(|| fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap()),
+        measure(&mut engine, |engine| fft
+            .apply_local(engine, &v, &psi, &mut out)
+            .unwrap()),
         0,
         "multithread apply_local allocated after warm-up"
     );
@@ -273,8 +342,8 @@ fn fft_and_box_map_do_not_allocate_after_warmup() {
             .unwrap();
     }
     assert_eq!(
-        measure(|| fft
-            .accumulate_density(&mut engine, &psi, &weights, &mut rho)
+        measure(&mut engine, |engine| fft
+            .accumulate_density(engine, &psi, &weights, &mut rho)
             .unwrap()),
         0,
         "multithread accumulate_density allocated after warm-up"
@@ -360,11 +429,74 @@ fn apply_local_ignores_allocations_on_other_threads() {
     }
     for _ in 0..64 {
         assert_eq!(
-            measure(|| fft.apply_local(&mut engine, &v, &psi, &mut out).unwrap()),
+            measure(&mut engine, |engine| fft
+                .apply_local(engine, &v, &psi, &mut out)
+                .unwrap()),
             0,
             "apply_local counted another thread's allocation"
         );
     }
     stop.store(true, Ordering::Relaxed);
     assert!(worker.join().unwrap() > 0);
+}
+
+#[test]
+fn pooled_worker_allocations_are_counted_and_other_threads_ignored() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let pool = tenferro_cpu::Pool::builder().threads(2).build().unwrap();
+    let mut engine = CpuEngine::try_new(pool).unwrap();
+    assert_eq!(engine.num_threads(), 2);
+
+    let run_fork = |engine: &mut CpuEngine, inject: bool| {
+        engine
+            .with_exec(|exec| {
+                let shares = [1usize, 1];
+                let mut slots = [(); 2];
+                exec.token()
+                    .fork_sized_slots(&shares, &mut slots, |task, _, _| {
+                        if inject && task == 1 {
+                            let mut scratch = Vec::with_capacity(64);
+                            scratch.push(1u8);
+                            std::hint::black_box(&scratch);
+                        }
+                    })
+            })
+            .unwrap()
+            .unwrap();
+    };
+    // Warm up the team's dispatch path before measuring.
+    run_fork(&mut engine, false);
+
+    // An unrelated background thread allocating continuously must stay
+    // ignored, while a single allocation on pool worker task 1 is caught.
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let background = {
+        let stop = Arc::clone(&stop);
+        let started = Arc::clone(&started);
+        std::thread::spawn(move || {
+            let mut iters = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let mut scratch = Vec::with_capacity(4096);
+                scratch.push(1u8);
+                std::hint::black_box(&scratch);
+                iters += 1;
+                started.store(true, Ordering::Relaxed);
+            }
+            iters
+        })
+    };
+    while !started.load(Ordering::Relaxed) {
+        std::hint::spin_loop();
+    }
+
+    let quiet = measure(&mut engine, |engine| run_fork(engine, false));
+    assert_eq!(quiet, 0, "counted an unrelated background allocation");
+
+    let injected = measure(&mut engine, |engine| run_fork(engine, true));
+    assert_eq!(injected, 1, "pooled worker allocation was not counted");
+
+    stop.store(true, Ordering::Relaxed);
+    assert!(background.join().unwrap() > 0);
 }
