@@ -24,8 +24,12 @@ pub(crate) const STAGE_NONLOCAL_BACK_PROJECTION: usize = 2;
 /// `Pψ` together), and the kinetic diagonal multiplication.
 ///
 /// `nonlocal_projection_ns`, `nonlocal_d_ns`, and `nonlocal_back_projection_ns`
-/// break down `nonlocal_ns` into `P = B^H ψ`, `X = D P`, and `H ψ += B X`;
-/// they are not added on top of `nonlocal_ns` in [`Self::sum_ns`].
+/// time the compute sub-stages `P = B^H ψ`, `X = D P`, and `H ψ += B X` inside
+/// `nonlocal_ns` (plus, in the G-row split path, the worker-partial reduction
+/// into `P` and write-back into `H ψ`). They do not include the `P_G > 1`
+/// column reduction and its packing/unpacking or thread fork/join overhead,
+/// which remain inside `nonlocal_ns`. They are not added on top of
+/// `nonlocal_ns` in [`Self::sum_ns`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageTimings {
     /// Gather of the sphere coefficients into the coarse box.
@@ -38,9 +42,9 @@ pub struct StageTimings {
     pub fft_backward_ns: u64,
     /// Scatter of the coarse box back to the sphere.
     pub scatter_ns: u64,
-    /// Nonlocal application (`P†ψ`, column sum if `P_G > 1`, `D`, `Pψ`).
+    /// Nonlocal application (`P†ψ`, column sum and packing if `P_G > 1`, `D`, `Pψ`).
     pub nonlocal_ns: u64,
-    /// Nonlocal projection `P = B^H ψ` (slowest worker when multi-threaded).
+    /// Nonlocal projection `P = B^H ψ` (slowest worker when multi-threaded; excludes `P_G > 1` column reduction and packing).
     pub nonlocal_projection_ns: u64,
     /// Nonlocal on-site matrix application `X = D P` (slowest worker when multi-threaded).
     pub nonlocal_d_ns: u64,
@@ -54,7 +58,8 @@ impl StageTimings {
     /// Sum of the seven top-level stages in nanoseconds.
     ///
     /// Uses `nonlocal_ns` rather than adding the `nonlocal_*_ns` sub-stages,
-    /// which are a breakdown of `nonlocal_ns`.
+    /// which time the compute sub-stages inside `nonlocal_ns` (excluding
+    /// `P_G > 1` column reduction and packing).
     pub fn sum_ns(&self) -> u64 {
         self.gather_ns
             + self.fft_forward_ns
