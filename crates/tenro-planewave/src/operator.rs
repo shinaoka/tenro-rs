@@ -25,7 +25,10 @@ use crate::error::PlanewaveError;
 use crate::fft::WavefunctionFft;
 use crate::scalar::{WaveScalar, cadd, cscale};
 use crate::sphere::{BandMap, FftBox, GMap, GSphere, KsId, SphereBoxMap, WaveBlock};
-use crate::timing::{StageTimer, StageTimings};
+use crate::timing::{
+    NONLOCAL_STAGES, STAGE_NONLOCAL_BACK_PROJECTION, STAGE_NONLOCAL_D, STAGE_NONLOCAL_PROJECTION,
+    StageTimer, StageTimings,
+};
 
 /// Application of `H` and `S` to a block of wavefunctions.
 ///
@@ -801,6 +804,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
             ..
         } = self;
         let mut engine = engine.borrow_mut();
+        let timer_ref = stage_timer.as_ref();
         let band_stride = g_max * spinor;
         let psi_band_stride = band_stride as isize;
         let max_tasks = nonlocal_workers.len().min(MAX_NONLOCAL_TASKS);
@@ -848,6 +852,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                         psi_slot,
                         h_slot,
                         n_bands,
+                        0,
+                        timer_ref,
                     )?;
                 } else {
                     for worker in nonlocal_workers[..tasks].iter_mut() {
@@ -891,6 +897,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                                     psi_chunk,
                                     h_chunk,
                                     count,
+                                    task,
+                                    timer_ref,
                                 ) {
                                     worker.err = Some(error);
                                 }
@@ -919,6 +927,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                         psi_band_stride,
                         psi_slot,
                         n_bands,
+                        0,
+                        timer_ref,
                     )?;
                 } else {
                     for worker in nonlocal_workers[..tasks].iter_mut() {
@@ -947,6 +957,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                                     psi_band_stride,
                                     psi_chunk,
                                     count,
+                                    task,
+                                    timer_ref,
                                 ) {
                                     worker.err = Some(error);
                                 }
@@ -1041,6 +1053,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                         psi_band_stride,
                         h_slot,
                         n_bands,
+                        0,
+                        timer_ref,
                     )?;
                 } else {
                     for worker in nonlocal_workers[..tasks].iter_mut() {
@@ -1081,6 +1095,8 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
                                     psi_band_stride,
                                     h_chunk,
                                     count,
+                                    task,
+                                    timer_ref,
                                 ) {
                                     worker.err = Some(error);
                                 }
@@ -1504,7 +1520,11 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
     psi_chunk: &[Complex<T>],
     h_chunk: &mut [Complex<T>],
     count: usize,
+    task: usize,
+    timer: Option<&StageTimer>,
 ) -> Result<(), PlanewaveError> {
+    let mut stage_ns = [0u64; NONLOCAL_STAGES];
+    let timed = timer.is_some();
     let mut atom_index = 0usize;
     for chunk in chunks.iter() {
         let chunk_slice = chunk.slot_slice(table_slot)?;
@@ -1526,6 +1546,7 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
                 }
                 let p_seg = &mut worker.p_buf[..seg_len];
                 let x_seg = &mut worker.x_buf[..seg_len];
+                let stage_start = timed.then(Instant::now);
                 for spin_axis in 0..spinor {
                     T::gemm_into(
                         &mut worker.engine,
@@ -1547,6 +1568,9 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
                         false,
                     )?;
                 }
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_PROJECTION] += start.elapsed().as_nanos() as u64;
+                }
                 let d_block = d_blocks
                     .get(atom_index)
                     .ok_or(PlanewaveError::ShapeMismatch {
@@ -1554,6 +1578,7 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
                         expected: atom_index + 1,
                         actual: d_blocks.len(),
                     })?;
+                let stage_start = timed.then(Instant::now);
                 T::gemm_into(
                     &mut worker.engine,
                     [rows, rows],
@@ -1573,6 +1598,10 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
                     false,
                     false,
                 )?;
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_D] += start.elapsed().as_nanos() as u64;
+                }
+                let stage_start = timed.then(Instant::now);
                 for spin_axis in 0..spinor {
                     T::gemm_into(
                         &mut worker.engine,
@@ -1594,10 +1623,16 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
                         true,
                     )?;
                 }
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] += start.elapsed().as_nanos() as u64;
+                }
             }
             col_offset += n_basis;
             atom_index += 1;
         }
+    }
+    if let Some(timer) = timer {
+        timer.add_nonlocal_stages(task, &stage_ns);
     }
     Ok(())
 }
@@ -1614,6 +1649,8 @@ fn nonlocal_project_band_range<T: WaveScalar>(
     psi_band_stride: isize,
     psi_chunk: &[Complex<T>],
     count: usize,
+    task: usize,
+    timer: Option<&StageTimer>,
 ) -> Result<(), PlanewaveError> {
     let p_len = total_projectors
         .checked_mul(spinor)
@@ -1628,6 +1665,8 @@ fn nonlocal_project_band_range<T: WaveScalar>(
     if n_g == 0 {
         return Ok(());
     }
+    let mut stage_ns = [0u64; NONLOCAL_STAGES];
+    let timed = timer.is_some();
     let mut atom_off = 0usize;
     for chunk in chunks.iter() {
         let chunk_slice = chunk.slot_slice(table_slot)?;
@@ -1637,6 +1676,7 @@ fn nonlocal_project_band_range<T: WaveScalar>(
             let rows = n_basis * spinor;
             let seg_len = rows * count;
             if n_basis > 0 {
+                let stage_start = timed.then(Instant::now);
                 for spin_axis in 0..spinor {
                     T::gemm_into(
                         &mut worker.engine,
@@ -1658,12 +1698,18 @@ fn nonlocal_project_band_range<T: WaveScalar>(
                         false,
                     )?;
                 }
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_PROJECTION] += start.elapsed().as_nanos() as u64;
+                }
             }
             atom_off += seg_len;
             col_offset += n_basis;
         }
     }
     debug_assert_eq!(atom_off, p_len);
+    if let Some(timer) = timer {
+        timer.add_nonlocal_stages(task, &stage_ns);
+    }
     Ok(())
 }
 
@@ -1679,7 +1725,11 @@ fn nonlocal_back_band_range<T: WaveScalar>(
     psi_band_stride: isize,
     h_chunk: &mut [Complex<T>],
     count: usize,
+    task: usize,
+    timer: Option<&StageTimer>,
 ) -> Result<(), PlanewaveError> {
+    let mut stage_ns = [0u64; NONLOCAL_STAGES];
+    let timed = timer.is_some();
     let mut atom_off = 0usize;
     let mut atom_index = 0usize;
     for chunk in chunks.iter() {
@@ -1704,6 +1754,7 @@ fn nonlocal_back_band_range<T: WaveScalar>(
                         expected: atom_index + 1,
                         actual: d_blocks.len(),
                     })?;
+                let stage_start = timed.then(Instant::now);
                 T::gemm_into(
                     &mut worker.engine,
                     [rows, rows],
@@ -1723,6 +1774,10 @@ fn nonlocal_back_band_range<T: WaveScalar>(
                     false,
                     false,
                 )?;
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_D] += start.elapsed().as_nanos() as u64;
+                }
+                let stage_start = timed.then(Instant::now);
                 for spin_axis in 0..spinor {
                     T::gemm_into(
                         &mut worker.engine,
@@ -1744,11 +1799,17 @@ fn nonlocal_back_band_range<T: WaveScalar>(
                         true,
                     )?;
                 }
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] += start.elapsed().as_nanos() as u64;
+                }
             }
             atom_off += seg_len;
             col_offset += n_basis;
             atom_index += 1;
         }
+    }
+    if let Some(timer) = timer {
+        timer.add_nonlocal_stages(task, &stage_ns);
     }
     Ok(())
 }

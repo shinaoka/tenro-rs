@@ -311,7 +311,7 @@ cargo run --release -p tenro-planewave --example time_h -- --threads 8 --warmup 
 
 ### Timing driver for H on the size-M cell (issue #93)
 
-`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; `S = 1` is the current norm-conserving operator path. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1 thread and 0 at 8 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98).
+`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; `S = 1` is the current norm-conserving operator path. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1 thread and 0 at 8 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98). Passing `--stages` enables the operator's zero-allocation stage timer and prints per-stage medians (ms and percent of total) alongside `stage_rest`, `stage_sum`, and `stage_total`; the default output is unchanged when `--stages` is omitted.
 
 ```sh
 python3 scripts/fetch-datasets.py --only si-paw-pbe
@@ -339,7 +339,18 @@ OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 \
 
 In `--mode=time-hs` (one rank, one k group, single node, SIRIUS commit `035af6f`), setup (context initialization, initial atomic density, effective potential with PBE XC and PAW `D`, k-point `Hamiltonian_k` preparation, and deterministic 640-band block initialization) runs outside the timer. Each timed iteration measures three calls to `Hamiltonian_k<double>::apply_h_s` on the same block after `--warmup` unrecorded warm-up iterations: `H` alone (`h_*_ms`, matching tenro's `H`-only path), `S` alone (`s_*_ms`), and combined `H` and `S` (`hs_*_ms`, sharing beta-projector generation and `<beta|phi>` as in Davidson). The driver prints `ranks`, `k_groups`, `threads` (`omp_get_max_threads()`), `plane_waves`, `fft_dims` (dense), `fft_coarse_dims` (coarse), `timed_scope`, and median/min/max ms for `H`, `S`, and combined `HS`.
 
-Paired 128-atom size-M numbers (both `time_h_large` and `tenro-sirius-reference --mode=time-hs` at `--warmup 1 --iters 3`, recording host, threads, SIRIUS commit `035af6f`, MHz, and `nproc`) are pending the joint `evo2` measurement job (not measured on `primerose`, where `$HOME/.cache/tenro/reference/sirius/install` is absent and heavy compute is restricted to Slurm). On `evo`, the 128-atom PAW/PBE case reached initial-density generation and exceeded 220 s at one thread (setup alone, before any timed row), so the paired `evo2` job needs a longer time limit for the 1-thread row.
+#### 128-atom comparison (`evo2` job 10662)
+
+Measured on `evo2` (job 10662), comparing `tenro` `main` `e16bd23d` (without #106; 132³ FFT box) against SIRIUS `035af6f` (135³ FFT box) at `--warmup 1 --iters 3`. All times are medians of three iterations with spread below 3 %:
+
+| Threads | tenro `H` (`S = 1`) | SIRIUS `H` | SIRIUS `H+S` | tenro / SIRIUS (`H` vs `H`) |
+|---:|---:|---:|---:|---:|
+| 1 | 70.9 s | 56.2 s | 72.7 s | 1.26× |
+| 8 | 11.30 s | 8.25 s | 10.40 s | 1.37× |
+
+What each side applies: tenro applies `H` only with `S = 1` (the overlap `S` is not applied in this driver), while SIRIUS times `H` alone and `H+S` together. Compare `H` with `H`, and compare `H+S` only when tenro applies both `H` and `S`.
+
+The time gate ("not above SIRIUS") is **not met** for this size (`1.26×` at 1 thread and `1.37×` at 8 threads on `H` vs `H`). The 1-thread per-stage split (`time_h_large --stages` alongside SIRIUS's timers) and a post-#106 8-thread rerun are pending.
 
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 
