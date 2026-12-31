@@ -318,11 +318,27 @@ python3 scripts/fetch-datasets.py --only si-paw-pbe
 cargo run --release -p tenro-planewave --example time_h_large -- --threads 1 --warmup 1 --iters 3
 cargo run --release -p tenro-planewave --example time_h_large -- --threads 8 --warmup 1 --iters 3
 python3 scripts/write-large-h-case-inputs.py --workdir $HOME/work/tenro-ref/size-m-128
-$HOME/.cache/tenro/reference/sirius/install/bin/sirius.scf \
-  --input=$HOME/work/tenro-ref/size-m-128/sirius/sirius.json
+python3 scripts/build-sirius-driver.py \
+  --root $HOME/.cache/tenro/reference/sirius \
+  --build-dir $HOME/work/tenro-ref/sirius-driver-build \
+  --jobs 4
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  $HOME/work/tenro-ref/sirius-driver-build/tenro-sirius-reference \
+  --mode=time-hs \
+  --input=$HOME/work/tenro-ref/size-m-128/sirius/sirius.json \
+  --warmup 1 --iters 3
+OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 \
+  $HOME/work/tenro-ref/sirius-driver-build/tenro-sirius-reference \
+  --mode=time-hs \
+  --input=$HOME/work/tenro-ref/size-m-128/sirius/sirius.json \
+  --warmup 1 --iters 3
 ```
 
-`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is an SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` does not exist yet (the driver rejects GGA/PBE input and has no timing code).
+`scripts/write-large-h-case-inputs.py` writes the SIRIUS JSON input for the same cell, atoms, cutoffs, Γ-only k mesh, 640 bands, Gaussian smearing (0.005 Ha) and `si-paw-pbe` dataset, with symmetry reduction off so the block matches the full-sphere tenro driver. SIRIUS chooses a 135³ FFT box for this input, about 7 % more points than tenro's 132³, which has to be kept in mind before comparing times. The generated input is also a valid SCF input for `sirius.scf`; the H and S timing path in the SIRIUS reference driver `scripts/reference/sirius_reference.cpp` was added in issue #103 (`--mode=time-hs`, accepting GGA/PBE inputs while keeping the LDA-only record-writing modes unchanged).
+
+In `--mode=time-hs` (one rank, one k group, single node, SIRIUS commit `035af6f`), setup (context initialization, initial atomic density, effective potential with PBE XC and PAW `D`, k-point `Hamiltonian_k` preparation, and deterministic 640-band block initialization) runs outside the timer. Each timed iteration measures three calls to `Hamiltonian_k<double>::apply_h_s` on the same block after `--warmup` unrecorded warm-up iterations: `H` alone (`h_*_ms`, matching tenro's `H`-only path), `S` alone (`s_*_ms`), and combined `H` and `S` (`hs_*_ms`, sharing beta-projector generation and `<beta|phi>` as in Davidson). The driver prints `ranks`, `k_groups`, `threads` (`omp_get_max_threads()`), `plane_waves`, `fft_dims` (dense), `fft_coarse_dims` (coarse), `timed_scope`, and median/min/max ms for `H`, `S`, and combined `HS`.
+
+Paired 128-atom size-M numbers (both `time_h_large` and `tenro-sirius-reference --mode=time-hs` at `--warmup 1 --iters 3`, recording host, threads, SIRIUS commit `035af6f`, MHz, and `nproc`) are pending the joint `evo2` measurement job (not measured on `primerose`, where `$HOME/.cache/tenro/reference/sirius/install` is absent and heavy compute is restricted to Slurm).
 
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 

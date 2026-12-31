@@ -1,21 +1,33 @@
-// Reference component driver linked to SIRIUS at commit 035af6f.
+// Reference component and H/S timing driver linked to SIRIUS at commit 035af6f.
 //
-// It writes the component records of the tenro-reference v1 format:
-// projectors, Q(G), q, D, on-site terms, energy terms, V_loc and potentials,
-// and optionally one complete SCF step (stage 2 gate).  The driver is single
-// rank: it reads one SIRIUS JSON input, runs SIRIUS on the worker host and
-// writes a text file outside the repository.
+// In record-writing modes (all, components, scf-step) it writes the component
+// records of the tenro-reference v1 format: projectors, Q(G), q, D, on-site
+// terms, energy terms, V_loc and potentials, and optionally one complete SCF
+// step (stage 2 gate), rejecting GGA functionals as documented in
+// docs/reference-format.md.
+//
+// In timing mode (--mode=time-hs) it accepts LDA or GGA/PBE pseudopotential
+// JSON inputs (including the size-M 128-atom si-paw-pbe case from
+// scripts/write-large-h-case-inputs.py), initializes the density, effective
+// potential and k-point Hamiltonian outside the timed loop, and times one
+// block application of H, of S, and of H and S together through
+// sirius::Hamiltonian_k<double>::apply_h_s (following SIRIUS commit 035af6f,
+// src/hamiltonian/hamiltonian.hpp and src/hamiltonian/diagonalize.cpp,
+// BSD-3-Clause).  The driver is single rank, one k group, single node.
 
 #include "access.hpp"
 #include <sirius.hpp>
 #include "core/json.hpp"
 #include "hamiltonian/diagonalize.hpp"
+#include "hamiltonian/hamiltonian.hpp"
 #include <cfenv>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -49,12 +61,31 @@ struct Options
     double energy_tol{1e-10};
     double iter_tol{1e-10};
     double step_tol{1e-12};
+    int warmup{2};
+    int iters{10};
+    int kpoint{0};
 };
 
 [[noreturn]] void
 usage_error(std::string const& msg)
 {
     throw std::runtime_error(msg);
+}
+
+int
+parse_int(std::string const& text, std::string const& key)
+{
+    size_t pos = 0;
+    int value = 0;
+    try {
+        value = std::stoi(text, &pos);
+    } catch (std::exception const&) {
+        usage_error("--" + key + " expects an integer, got: " + text);
+    }
+    if (pos != text.size()) {
+        usage_error("--" + key + " expects an integer, got: " + text);
+    }
+    return value;
 }
 
 Options
@@ -107,18 +138,39 @@ parse_options(int argc, char** argv)
             opt.iter_tol = std::stod(take_value(i, arg, key));
         } else if (key == "step-tol") {
             opt.step_tol = std::stod(take_value(i, arg, key));
+        } else if (key == "warmup") {
+            opt.warmup = parse_int(take_value(i, arg, key), key);
+        } else if (key == "iters") {
+            opt.iters = parse_int(take_value(i, arg, key), key);
+        } else if (key == "kpoint") {
+            opt.kpoint = parse_int(take_value(i, arg, key), key);
         } else {
             usage_error("unknown option: --" + key);
         }
     }
-    if (opt.input.empty() || opt.output.empty()) {
-        usage_error("--input and --output are required");
+    if (opt.mode != "all" && opt.mode != "components" && opt.mode != "scf-step" && opt.mode != "time-hs") {
+        usage_error("--mode must be all, components, scf-step or time-hs");
     }
-    if (opt.mode != "all" && opt.mode != "components" && opt.mode != "scf-step") {
-        usage_error("--mode must be all, components or scf-step");
-    }
-    if (opt.max_iter < 1) {
-        usage_error("--max-iter must be positive");
+    if (opt.mode == "time-hs") {
+        if (opt.input.empty()) {
+            usage_error("--input is required");
+        }
+        if (opt.warmup < 0) {
+            usage_error("--warmup must be non-negative");
+        }
+        if (opt.iters < 1) {
+            usage_error("--iters must be positive");
+        }
+        if (opt.kpoint < 0) {
+            usage_error("--kpoint must be non-negative");
+        }
+    } else {
+        if (opt.input.empty() || opt.output.empty()) {
+            usage_error("--input and --output are required");
+        }
+        if (opt.max_iter < 1) {
+            usage_error("--max-iter must be positive");
+        }
     }
     return opt;
 }
@@ -1131,6 +1183,252 @@ write_scf_step_record(RecordWriter& w, Options const& opt, Simulation_context co
     w.end();
 }
 
+struct TimingStats
+{
+    double median_ms{0.0};
+    double min_ms{0.0};
+    double max_ms{0.0};
+};
+
+TimingStats
+summarize_ms(std::vector<double> samples)
+{
+    if (samples.empty()) {
+        throw std::runtime_error("no timing samples collected");
+    }
+    std::sort(samples.begin(), samples.end());
+    TimingStats st;
+    st.min_ms = samples.front();
+    st.max_ms = samples.back();
+    size_t n = samples.size();
+    if (n % 2 == 0) {
+        st.median_ms = 0.5 * (samples[n / 2 - 1] + samples[n / 2]);
+    } else {
+        st.median_ms = samples[n / 2];
+    }
+    return st;
+}
+
+template <typename F>
+void
+time_hs_block(Simulation_context const& ctx, Hamiltonian_k<double> const& Hk, wf::band_range br,
+              wf::Wave_functions<double> const& phi, wf::Wave_functions<double>& hphi,
+              wf::Wave_functions<double>& sphi, int warmup, int iters,
+              std::vector<double>& h_ms, std::vector<double>& s_ms, std::vector<double>& hs_ms)
+{
+    bool nc_mag = (ctx.num_mag_dims() == 3);
+    int num_spinors = (ctx.num_mag_dims() == 1) ? 2 : 1;
+
+    auto apply_h = [&]() {
+        for (int ispn_step = 0; ispn_step < num_spinors; ispn_step++) {
+            auto sr = nc_mag ? wf::spin_range(0, 2) : wf::spin_range(ispn_step);
+            Hk.template apply_h_s<F>(sr, br, phi, &hphi, nullptr);
+        }
+    };
+    auto apply_s = [&]() {
+        for (int ispn_step = 0; ispn_step < num_spinors; ispn_step++) {
+            auto sr = nc_mag ? wf::spin_range(0, 2) : wf::spin_range(ispn_step);
+            Hk.template apply_h_s<F>(sr, br, phi, nullptr, &sphi);
+        }
+    };
+    auto apply_hs = [&]() {
+        for (int ispn_step = 0; ispn_step < num_spinors; ispn_step++) {
+            auto sr = nc_mag ? wf::spin_range(0, 2) : wf::spin_range(ispn_step);
+            Hk.template apply_h_s<F>(sr, br, phi, &hphi, &sphi);
+        }
+    };
+
+    for (int i = 0; i < warmup; i++) {
+        apply_h();
+        apply_s();
+        apply_hs();
+    }
+
+    h_ms.clear();
+    s_ms.clear();
+    hs_ms.clear();
+    h_ms.reserve(static_cast<size_t>(iters));
+    s_ms.reserve(static_cast<size_t>(iters));
+    hs_ms.reserve(static_cast<size_t>(iters));
+
+    for (int i = 0; i < iters; i++) {
+        auto t0 = std::chrono::steady_clock::now();
+        apply_h();
+        auto t1 = std::chrono::steady_clock::now();
+        h_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+
+        auto t2 = std::chrono::steady_clock::now();
+        apply_s();
+        auto t3 = std::chrono::steady_clock::now();
+        s_ms.push_back(std::chrono::duration<double, std::milli>(t3 - t2).count());
+
+        auto t4 = std::chrono::steady_clock::now();
+        apply_hs();
+        auto t5 = std::chrono::steady_clock::now();
+        hs_ms.push_back(std::chrono::duration<double, std::milli>(t5 - t4).count());
+    }
+}
+
+void
+run_time_hs(Options const& opt, Simulation_context& ctx)
+{
+    if (ctx.full_potential()) {
+        throw std::runtime_error("time-hs mode requires a pseudopotential calculation");
+    }
+    if (ctx.comm().size() != 1 || ctx.comm_k().size() != 1 || ctx.comm_band().size() != 1) {
+        throw std::runtime_error("time-hs mode requires one MPI rank and one k group");
+    }
+
+    auto const& par = ctx.cfg().parameters();
+    bool reduce_kp = ctx.use_symmetry() && par.use_ibz();
+    K_point_set kset(ctx, par.ngridk(), par.shiftk(), reduce_kp);
+    if (opt.kpoint >= kset.num_kpoints()) {
+        throw std::runtime_error("kpoint index out of range");
+    }
+    auto* kp = kset.get<double>(opt.kpoint);
+    int ngk = kp->num_gkvec();
+    if (ngk != kp->num_gkvec_loc()) {
+        throw std::runtime_error("time-hs mode requires a single MPI rank");
+    }
+    int nb = ctx.num_bands();
+    if (nb < 1) {
+        throw std::runtime_error("time-hs mode requires at least one band");
+    }
+
+    // Build initial density, effective potential (including GGA/PBE XC and PAW
+    // on-site/augmentation D) and k-point Hamiltonian outside the timed loop.
+    Density density(ctx);
+    density.initial_density();
+    Potential potential(ctx);
+    potential.generate(density, ctx.use_symmetry(), true);
+    Hamiltonian0<double> H0(potential);
+    auto Hk = H0(*kp);
+
+    auto num_md = wf::num_mag_dims(ctx.num_mag_dims() == 3 ? 3 : 0);
+    wf::Wave_functions<double> phi(kp->gkvec_sptr(), num_md, wf::num_bands(nb), ctx.host_memory_t());
+    wf::Wave_functions<double> hphi(kp->gkvec_sptr(), num_md, wf::num_bands(nb), ctx.host_memory_t());
+    wf::Wave_functions<double> sphi(kp->gkvec_sptr(), num_md, wf::num_bands(nb), ctx.host_memory_t());
+
+    // Deterministic LCG matching crates/tenro-planewave/examples/time_h_large.rs.
+    auto lcg = [](uint64_t& seed) -> double {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        double bits = static_cast<double>(seed >> 11) / static_cast<double>(1ULL << 53);
+        return bits * 2.0 - 1.0;
+    };
+    uint64_t rng = 0x5eed1234ULL;
+    int num_sc = phi.num_sc().get();
+    for (int ispn = 0; ispn < num_sc; ispn++) {
+        for (int ib = 0; ib < nb; ib++) {
+            for (int ig = 0; ig < ngk; ig++) {
+                double re = lcg(rng);
+                double im = (ctx.gamma_point() && ig == 0) ? 0.0 : lcg(rng);
+                phi.pw_coeffs(ig, wf::spin_index(ispn), wf::band_index(ib)) = std::complex<double>(re, im);
+            }
+        }
+    }
+
+    std::vector<double> h_ms;
+    std::vector<double> s_ms;
+    std::vector<double> hs_ms;
+    {
+        auto mem = ctx.processing_unit_memory_t();
+        auto mg_phi = phi.memory_guard(mem, wf::copy_to::device);
+        auto mg_hphi = hphi.memory_guard(mem, wf::copy_to::host);
+        auto mg_sphi = sphi.memory_guard(mem, wf::copy_to::host);
+        wf::band_range br(0, nb);
+        if (ctx.gamma_point() && !ctx.so_correction()) {
+            time_hs_block<double>(ctx, Hk, br, phi, hphi, sphi, opt.warmup, opt.iters, h_ms, s_ms, hs_ms);
+        } else {
+            time_hs_block<std::complex<double>>(ctx, Hk, br, phi, hphi, sphi, opt.warmup, opt.iters, h_ms, s_ms,
+                                                hs_ms);
+        }
+    }
+
+    auto check_finite_and_band0_norm = [&](wf::Wave_functions<double> const& wf_out, char const* label) {
+        double norm2 = 0.0;
+        for (int ispn = 0; ispn < wf_out.num_sc().get(); ispn++) {
+            for (int ib = 0; ib < nb; ib++) {
+                for (int ig = 0; ig < ngk; ig++) {
+                    auto v = wf_out.pw_coeffs(ig, wf::spin_index(ispn), wf::band_index(ib));
+                    if (!std::isfinite(v.real()) || !std::isfinite(v.imag())) {
+                        throw std::runtime_error(std::string(label) + " contains non-finite value");
+                    }
+                    if (ib == 0) {
+                        norm2 += std::norm(v);
+                    }
+                }
+            }
+        }
+        return std::sqrt(norm2);
+    };
+    double h_band0_norm = check_finite_and_band0_norm(hphi, "hphi");
+    double s_band0_norm = check_finite_and_band0_norm(sphi, "sphi");
+
+    TimingStats h_stats = summarize_ms(h_ms);
+    TimingStats s_stats = summarize_ms(s_ms);
+    TimingStats hs_stats = summarize_ms(hs_ms);
+
+    auto const& uc = ctx.unit_cell();
+    auto const& fft_dense = ctx.spfft<double>();
+    auto const& fft_coarse = ctx.spfft_coarse<double>();
+    auto vk = kp->vk();
+
+    std::ostringstream out;
+    out << "program SIRIUS\n";
+    out << "sirius_git_hash " << sirius::git_hash() << "\n";
+    out << "sirius_release " << sirius::major_version() << "." << sirius::minor_version() << "."
+        << sirius::revision() << "\n";
+    out << "driver tenro-sirius-reference 1\n";
+    out << "mode time-hs\n";
+    out << "input " << opt.input << "\n";
+    out << "host " << (opt.machine.empty() ? host_name() : opt.machine) << "\n";
+    out << "xc_functionals " << join_strings(par.xc_functionals()) << "\n";
+    out << "atoms " << uc.num_atoms() << "\n";
+    out << std::fixed << std::setprecision(6);
+    out << "volume_bohr3 " << uc.omega() << "\n";
+    out << "plane_waves " << ngk << "\n";
+    out << "bands " << nb << "\n";
+    out << "num_spins " << ctx.num_spins() << "\n";
+    out << "gamma_point " << (ctx.gamma_point() ? 1 : 0) << "\n";
+    out << "kpoint_index " << opt.kpoint << "\n";
+    out << "kpoint_fractional " << vk[0] << " " << vk[1] << " " << vk[2] << "\n";
+    out << "fft_dims " << fft_dense.dim_x() << " " << fft_dense.dim_y() << " " << fft_dense.dim_z() << "\n";
+    out << "fft_coarse_dims " << fft_coarse.dim_x() << " " << fft_coarse.dim_y() << " " << fft_coarse.dim_z()
+        << "\n";
+    out << "ranks " << mpi::Communicator::world().size() << "\n";
+    out << "k_groups " << ctx.comm_k().size() << "\n";
+    out << "threads " << omp_get_max_threads() << "\n";
+    out << "warmup " << opt.warmup << "\n";
+    out << "iters " << opt.iters << "\n";
+    out << "timed_scope H=apply_h_s(H_only) S=apply_h_s(S_only) HS=apply_h_s(H_and_S) excluding_setup\n";
+    out << "h_median_ms " << h_stats.median_ms << "\n";
+    out << "h_min_ms " << h_stats.min_ms << "\n";
+    out << "h_max_ms " << h_stats.max_ms << "\n";
+    out << "s_median_ms " << s_stats.median_ms << "\n";
+    out << "s_min_ms " << s_stats.min_ms << "\n";
+    out << "s_max_ms " << s_stats.max_ms << "\n";
+    out << "hs_median_ms " << hs_stats.median_ms << "\n";
+    out << "hs_min_ms " << hs_stats.min_ms << "\n";
+    out << "hs_max_ms " << hs_stats.max_ms << "\n";
+    out << std::scientific << std::setprecision(12);
+    out << "h_band0_norm " << h_band0_norm << "\n";
+    out << "s_band0_norm " << s_band0_norm << "\n";
+
+    std::string text = out.str();
+    std::cout << text << std::flush;
+    if (!opt.output.empty()) {
+        std::ofstream os(opt.output);
+        if (!os) {
+            throw std::runtime_error("cannot open output file " + opt.output);
+        }
+        os << text;
+        os.flush();
+        if (!os) {
+            throw std::runtime_error("failed writing output file " + opt.output);
+        }
+    }
+}
+
 } // namespace
 
 int
@@ -1154,6 +1452,11 @@ main(int argc, char** argv)
         {
         auto json = preprocess_input(opt.input);
         Simulation_context ctx(json);
+        if (opt.mode == "time-hs") {
+            ctx.verbosity(0);
+            ctx.initialize();
+            run_time_hs(opt, ctx);
+        } else {
         auto& cfg = ctx.cfg();
         cfg.parameters().density_tol(opt.density_tol);
         cfg.parameters().energy_tol(opt.energy_tol);
@@ -1230,6 +1533,7 @@ main(int argc, char** argv)
                                   scf_iterations);
         }
         w.close();
+        }
         }
         sirius::finalize(true, false);
     } catch (std::exception const& e) {

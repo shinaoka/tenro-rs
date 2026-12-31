@@ -187,8 +187,11 @@ The driver runs SIRIUS to convergence (with `density_tol`, `energy_tol`,
 SCF loop and the recorded step's iterative diagonalization converged, then
 performs and records one additional complete SCF step from that state.  The
 input density and input occupation matrices are therefore from the same mixed
-iteration.  The driver rejects GGA functionals: on-site GGA is not a stored
-reference and the complete D of PAW is compared for LDA only.
+iteration.  In record-writing modes (`all`, `components`, `scf-step`) the
+driver rejects GGA functionals: on-site GGA is not a stored reference and the
+complete D of PAW is compared for LDA only.  Timing mode (`--mode=time-hs`,
+issue #103) accepts both LDA and GGA/PBE inputs and writes timing output
+instead of reference records.
 
 ## Driver, build and regeneration
 
