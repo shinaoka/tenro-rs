@@ -408,6 +408,24 @@ Stage-counter notes:
 - At more than 1 thread, `stage_sum_non_additive` sums the named stage counters rather than the wall total, so it excludes thread fork/join and the `P_G > 1` column reduction (while `stage_nonlocal_wall` reports the enclosing nonlocal interval).
 - In serial mode (`threads == 1`), untimed nonlocal dispatch overhead lands in `stage_rest`.
 
+#### SIRIUS timer trees (`evo2` job 10852)
+
+Measured on `evo2` (job 10852, ended 2027-01-01 21:36 JST, 128 atoms, same input and driver build as job 10662, `SIRIUS_PRINT_TIMING=1`, 8 threads `taskset -c 0-7` then 1 thread `taskset -c 0`, `--mode=time-hs --warmup 1 --iters 3`). Whole-run timer trees, so they include setup; 12 `apply_h_s` calls = warmup + 3 iterations x {`H`, `S`, `H+S`}; driver `hs_median_ms` 8.34 s at 8 threads and 56.15 s at 1 thread.
+
+8 threads (total 114.88 s):
+- `Hamiltonian_k::apply_h_s` 12 calls 93.04 s 80.99%, median 8.34 s, min 4.30 s, max 10.49 s
+  - `Local_operator::apply_h` 8 calls 32.74 s (`apply_h|bands` 8 calls, same)
+  - `wf::inner` 12 calls 25.85 s
+  - `Non_local_operator::apply` 16 calls 33.87 s
+- `Beta_projector_generator::generate` 12 calls ~22 us; `Hamiltonian_k` 205.84 us (`prepare_k` 203.16 us); `Q_operator::initialize` 13.09 ms; `finalize` 1.38 ms
+
+1 thread (total 686.82 s):
+- `Hamiltonian_k::apply_h_s` 12 calls 647.88 s 94.33%, median 56.15 s, min 33.08 s, max 72.66 s
+  - `Local_operator::apply_h` 8 calls 184.99 s 26.93% (`apply_h|bands` 184.55 s, median 23.11 s)
+  - `wf::inner` 12 calls 199.41 s 29.03%, median 16.62 s
+  - `Non_local_operator::apply` 16 calls 262.91 s 38.28%, median 16.43 s
+- `Beta_projector_generator::generate` 12 calls 22.37 us; `Hamiltonian_k` 205.84 us (`prepare_k` 203.16 us); `Q_operator::initialize` 13.09 ms; `finalize` 1.38 ms
+
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 
 The committed example `crates/tenro-planewave/examples/bench_fft_h.rs` separates empty-column skipping from the `tenferro-fft` backend (RustFFT vs optional FFTW through `tenferro-fft/fftw`) on one thread (`CpuEngine::serial()`, no pool inside the transform) for the 27³ `stage2-gate-nc-lda` box (2-atom diamond Si, 537 plane waves) and the 132³ size-M box (128-atom 4×4×4 diamond Si supercell, 50 Ry, 103,379 plane waves, as in #93). Both boxes are constructed in-memory so the command runs unchanged on `evo` and `evo2` without dataset files:
