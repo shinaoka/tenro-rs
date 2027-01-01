@@ -401,10 +401,23 @@ At 8 threads in the same job (`--threads 8 --warmup 1 --iters 3`, 0 steady-state
 
 Reading the 1-thread breakdown: the nonlocal part (`nonlocal_projection` + `nonlocal_d` + `nonlocal_back_projection`) is 61.5 % of the `H` time, and `nonlocal_back_projection` alone (40.1 %) costs about twice `nonlocal_projection` (21.4 %); the two FFTs are 33.3 % together, `local_potential` is 3.8 %, and the rest is under 1.5 %.
 
-Proposed next step (no optimization work started yet): because back projection dominates, the next step would be to inspect how projectors are applied in `nonlocal_back_projection` (the G-row / projector loop and its memory access pattern) and check whether the line-selective FFT of `tenferro-sci-rs#403` changes the FFT share before any optimization.
+The rows above were measured with one back-projection GEMM per atom (`k = 18`), which reads and writes the whole `H` block (1.06 GB) once per atom, 128 times per `apply`. That memory traffic, not the arithmetic, bounded the stage.
+
+**Back projection per atom chunk.** With `spinor = 1`, `H += B X` is now one GEMM per projector chunk (`atom_chunk_size` atoms; 16 in this driver, so `k = 288`) on all three paths: band-parallel, G-row split and `P_G > 1`. The projection `P = B^H psi` and the product `X = D P` stay one GEMM per atom. `X` is always written in the chunk layout (leading dimension = projectors of the chunk), which the back projection reads; `P` has that layout only on the band-parallel path with `P_G = 1` and stays in per-atom blocks on the other two. `spinor = 2` stays at one GEMM per atom and component, because the spin-interleaved rows do not form one strided matrix per chunk (issue #111). The result differs from the per-atom order only by rounding; the tests compare the two at `1e-14` of the largest `H` element. The per-chunk `evo2` rows are not measured yet.
+
+Memory with `spinor = 1`, compared with one back-projection GEMM per atom:
+
+| Path | `P` | `X` |
+|---|---|---|
+| Band-parallel, `P_G = 1` (also 1 thread) | grows: one chunk per worker instead of one atom | grows: one chunk per worker instead of one atom |
+| Band-parallel, `P_G > 1` | unchanged: all atoms for the worker's bands, per-atom blocks (the column sum uses them) | grows: one chunk per worker instead of one atom |
+| G-row split, any `P_G` | unchanged: all atoms and bands, per-atom blocks (summed over the workers, and over the column for `P_G > 1`) | same size, all atoms and bands; only the layout changes to chunk blocks |
+
+A buffer that holds one chunk has `(projectors of the largest chunk) x (bands of the worker) x 16 bytes` (`Complex64`; 8 bytes for `Complex32`). For the size-M case on the band-parallel path with `P_G = 1` that is `288 x 640 x 16 B = 2.95 MB` each for `P` and `X` at 1 thread, against 0.18 MB each per atom. At more threads on this path the bands are divided among the workers, so the total over the workers is the same.
 
 Stage-counter notes:
-- In the parallel G-row split path (`nonlocal_g_split_back` in `crates/tenro-planewave/src/operator.rs`), the `nonlocal_back_projection` counter excludes the `h_part` staging-buffer zero-fill (affects parallel timings only).
+- The back-projection GEMM is timed once per projector chunk with `spinor = 1` and once per atom with `spinor = 2`, and charged to `nonlocal_back_projection`.
+- In the parallel G-row split path (`nonlocal_g_split_back` in `crates/tenro-planewave/src/operator.rs`), the `nonlocal_back_projection` counter also includes the final add of the workers' `h_part` staging buffers into `H`, but excludes their zero-fill (affects parallel timings only).
 - At more than 1 thread, `stage_sum_non_additive` sums the named stage counters rather than the wall total, so it excludes thread fork/join and the `P_G > 1` column reduction (while `stage_nonlocal_wall` reports the enclosing nonlocal interval).
 - In serial mode (`threads == 1`), untimed nonlocal dispatch overhead lands in `stage_rest`.
 

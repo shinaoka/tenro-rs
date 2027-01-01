@@ -2429,3 +2429,305 @@ fn line_selective_fft_matches_full_box_apply_to_1e_12() {
         }
     }
 }
+
+/// Tolerance of the per-chunk back projection against the per-atom path
+/// (`atom_chunk_size = 1`), relative to the largest element of the per-atom
+/// result.  The two differ only in how the projector terms of one H element are
+/// grouped, so the difference is rounding: at most `4.1e-16` was seen.
+const CHUNK_TOLERANCE: f64 = 1.0e-14;
+
+/// Seven atoms of two species with 4 and 18 projectors.
+///
+/// With 3 atoms per chunk every full chunk mixes the species and the last chunk
+/// holds one atom; with 4 the last chunk holds three.
+struct MixedChunkCase {
+    species: Vec<Species>,
+    cell: Cell,
+    coarse: FftBox,
+    sphere: Arc<Sphere>,
+    d_blocks: Vec<Vec<Complex64>>,
+    n_projectors: usize,
+    q_max: f64,
+}
+
+const MIXED_SLOT: KsId = KsId { k: 0, spin: 0 };
+
+fn mixed_chunk_case(box_len: usize, cutoff: f64) -> MixedChunkCase {
+    let small = synthetic::norm_conserving().unwrap();
+    let mut large = small.clone();
+    let s = large.projectors[0].clone();
+    let p = large.projectors[1].clone();
+    let mut d = p.clone();
+    d.l = 2;
+    large.projectors = vec![s.clone(), s, p.clone(), p, d.clone(), d];
+    let species = vec![small, large];
+    let atoms = [
+        ([0.0, 0.0, 0.0], 0),
+        ([0.25, 0.25, 0.25], 1),
+        ([0.5, 0.1, 0.6], 1),
+        ([0.75, 0.6, 0.3], 0),
+        ([0.1, 0.7, 0.45], 1),
+        ([0.6, 0.4, 0.9], 0),
+        ([0.35, 0.85, 0.15], 0),
+    ];
+    let basis: Vec<usize> = atoms
+        .iter()
+        .map(|&(_, index)| species_basis(&species[index]))
+        .collect();
+    assert_eq!(basis, [4, 18, 18, 4, 18, 4, 4]);
+    let cell = cell_with_atoms([[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 9.0]], &atoms);
+    let sphere = Arc::new(Sphere::new([0.1, -0.2, 0.15], cutoff, GSphere::Full, &cell).unwrap());
+    MixedChunkCase {
+        species,
+        coarse: FftBox::new([box_len; 3]).unwrap(),
+        sphere,
+        d_blocks: hermitian_blocks(&basis, 0x0111_2027_0102_0001),
+        n_projectors: basis.iter().sum(),
+        // `|G+k|^2 / 2 <= cutoff`; the radial table needs no larger margin here.
+        q_max: (2.0 * cutoff).sqrt() + 1.0,
+        cell,
+    }
+}
+
+impl MixedChunkCase {
+    fn entries(&self) -> Vec<(KsId, Arc<Sphere>)> {
+        vec![(MIXED_SLOT, Arc::clone(&self.sphere))]
+    }
+
+    fn table(
+        &self,
+        grid: &Arc<ProcessGrid>,
+        g_map: &Arc<GMap>,
+        atom_chunk_size: usize,
+    ) -> ProjectorTable {
+        ProjectorTable::new(
+            &self.cell,
+            &self.species,
+            Arc::clone(grid),
+            Arc::clone(g_map),
+            &self.entries(),
+            atom_chunk_size,
+            self.q_max,
+        )
+        .unwrap()
+    }
+
+    fn operator(
+        &self,
+        table: &ProjectorTable,
+        threads: usize,
+        with_d: bool,
+    ) -> PlaneWaveOperator<f64> {
+        let engine = if threads == 1 {
+            CpuEngine::serial()
+        } else {
+            let pool = tenferro_cpu::Pool::builder()
+                .threads(threads)
+                .build()
+                .unwrap();
+            CpuEngine::try_new(pool).unwrap()
+        };
+        let mut d_blocks = self.d_blocks.clone();
+        if !with_d {
+            for value in d_blocks.iter_mut().flatten() {
+                *value = Complex64::new(0.0, 0.0);
+            }
+        }
+        let modes = [
+            ([1, 0, 0], Complex64::new(0.4, -0.3)),
+            ([0, 1, -1], Complex64::new(-0.2, 0.5)),
+        ];
+        let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&self.sphere), self.coarse).unwrap());
+        PlaneWaveOperator::new(
+            engine,
+            self.coarse,
+            &self.cell,
+            1,
+            mode_potential(self.coarse, 0.6, &modes),
+            table.clone(),
+            vec![(MIXED_SLOT, map)],
+            d_blocks,
+            2,
+        )
+        .unwrap()
+    }
+
+    /// Random block with one padding row, so the H stride differs from `n_g`.
+    fn random_block(
+        &self,
+        grid: &Arc<ProcessGrid>,
+        g_map: &Arc<GMap>,
+        n_bands: usize,
+        seed: u64,
+    ) -> WaveBlock<f64> {
+        let band_map = BandMap::block_cyclic(&[n_bands], grid, 1, false).unwrap();
+        build_block(
+            &[Arc::clone(&self.sphere)],
+            &[MIXED_SLOT],
+            grid,
+            g_map,
+            &band_map,
+            1,
+            1,
+            0,
+            seed,
+            false,
+        )
+    }
+}
+
+fn apply_to_new(op: &mut PlaneWaveOperator<f64>, psi: &WaveBlock<f64>) -> Vec<Complex64> {
+    let shape = psi.data().shape().to_vec();
+    let zeros = vec![Complex64::new(0.0, 0.0); psi.data_slice().len()];
+    let mut h = WaveBlock::from_data(
+        TypedTensor::from_vec_col_major([shape[0], shape[1], shape[2], shape[3]], zeros).unwrap(),
+        psi.slots().to_vec(),
+        GSphere::Full,
+        1,
+        Arc::clone(psi.grid()),
+        Arc::clone(psi.g_owner()),
+        BandMap::block_cyclic(&[psi.band_local(0)], psi.grid(), 1, false).unwrap(),
+    )
+    .unwrap();
+    op.apply(psi, &mut h, None).unwrap();
+    h.data_slice().to_vec()
+}
+
+fn max_diff(a: &[Complex64], b: &[Complex64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).norm())
+        .fold(0.0, f64::max)
+}
+
+/// `nonlocal` is the largest element of the nonlocal part alone; it must be far
+/// above the tolerance for the comparison to say anything about it.
+fn assert_chunk_close(actual: &[Complex64], per_atom: &[Complex64], nonlocal: f64, what: &str) {
+    let tolerance = CHUNK_TOLERANCE * max_abs_complex(per_atom);
+    assert!(
+        nonlocal > 1.0e9 * tolerance,
+        "{what}: nonlocal part {nonlocal:e} is too small"
+    );
+    let diff = max_diff(actual, per_atom);
+    assert!(
+        diff <= tolerance,
+        "{what}: max difference {diff:e} > {tolerance:e}"
+    );
+}
+
+#[test]
+fn chunked_back_projection_matches_per_atom_matrix_and_is_hermitian() {
+    let case = mixed_chunk_case(12, 2.0);
+    let n_g = case.sphere.len();
+    let grid = ProcessGrid::serial();
+    let g_map = Arc::new(GMap::partition(&case.entries(), &grid).unwrap());
+
+    // The unit vectors as bands give the full H matrix, one column per band.
+    let mut unit = case.random_block(&grid, &g_map, n_g, 1);
+    let g_max = unit.data().shape()[0];
+    assert_eq!(g_max, n_g + 1);
+    for (index, value) in unit.data_mut().iter_mut().enumerate() {
+        let on = index % g_max == index / g_max;
+        *value = Complex64::new(if on { 1.0 } else { 0.0 }, 0.0);
+    }
+    // Fewer and more bands than threads, and a count that 4 does not divide.
+    let blocks = [1usize, 3, 7, 30]
+        .map(|n_bands| case.random_block(&grid, &g_map, n_bands, 40 + n_bands as u64));
+
+    let tables = [1usize, 3, 4, 7, 16].map(|size| (size, case.table(&grid, &g_map, size)));
+    for threads in [1usize, 4] {
+        let mut per_atom = case.operator(&tables[0].1, threads, true);
+        let mut without_d = case.operator(&tables[0].1, threads, false);
+        let matrix_ref = apply_to_new(&mut per_atom, &unit);
+        let matrix_scale = max_diff(&matrix_ref, &apply_to_new(&mut without_d, &unit));
+        let block_refs: Vec<(Vec<Complex64>, f64)> = blocks
+            .iter()
+            .map(|psi| {
+                let h = apply_to_new(&mut per_atom, psi);
+                let scale = max_diff(&h, &apply_to_new(&mut without_d, psi));
+                (h, scale)
+            })
+            .collect();
+
+        for (atom_chunk_size, table) in &tables {
+            let what = format!("threads {threads}, atom_chunk_size {atom_chunk_size}");
+            let mut op = case.operator(table, threads, true);
+            let matrix = apply_to_new(&mut op, &unit);
+            assert_chunk_close(&matrix, &matrix_ref, matrix_scale, &what);
+            for (psi, (h_ref, scale)) in blocks.iter().zip(&block_refs) {
+                let h = apply_to_new(&mut op, psi);
+                let n_bands = psi.band_local(0);
+                assert_chunk_close(&h, h_ref, *scale, &format!("{what}, {n_bands} bands"));
+            }
+            // Hermiticity at the tolerance of the dense check in
+            // `operator_matches_dense_each_term_together_and_is_hermitian`.
+            let scale = max_abs_complex(&matrix).max(1.0);
+            for col in 0..n_g {
+                for row in 0..=col {
+                    let a = matrix[row + g_max * col];
+                    let b = matrix[col + g_max * row].conj();
+                    assert!(
+                        (a - b).norm() <= 1.0e-9 * scale,
+                        "{what}: H not Hermitian at ({row},{col})"
+                    );
+                }
+            }
+            #[cfg(debug_assertions)]
+            assert!(!op.nonlocal_g_row_split_taken(), "{what}: band path");
+        }
+    }
+}
+
+#[test]
+fn chunked_back_projection_g_row_split_matches_per_atom() {
+    // The projector table must reach the 4 MiB floor of the G-row split.
+    let case = mixed_chunk_case(40, 24.0);
+    let table_bytes = case.sphere.len() * case.n_projectors * std::mem::size_of::<Complex64>();
+    assert!(table_bytes >= 4 << 20, "table has {table_bytes} bytes");
+    let grid = ProcessGrid::serial();
+    let g_map = Arc::new(GMap::partition(&case.entries(), &grid).unwrap());
+    let psi = case.random_block(&grid, &g_map, 5, 77);
+    // One thread has no split: it is the reference of the band path.
+    let table = case.table(&grid, &g_map, 1);
+    let serial = apply_to_new(&mut case.operator(&table, 1, true), &psi);
+    let scale = max_diff(
+        &serial,
+        &apply_to_new(&mut case.operator(&table, 1, false), &psi),
+    );
+    let per_atom = apply_to_new(&mut case.operator(&table, 4, true), &psi);
+    for atom_chunk_size in [3usize, 7] {
+        let what = format!("G-row split, atom_chunk_size {atom_chunk_size}");
+        let mut op = case.operator(&case.table(&grid, &g_map, atom_chunk_size), 4, true);
+        let h = apply_to_new(&mut op, &psi);
+        #[cfg(debug_assertions)]
+        assert!(op.nonlocal_g_row_split_taken(), "{what}: split path");
+        assert_chunk_close(&h, &per_atom, scale, &what);
+        assert_chunk_close(&h, &serial, scale, &format!("{what}, against one thread"));
+        assert_eq!(h, apply_to_new(&mut op, &psi), "{what}: repeated apply");
+    }
+}
+
+#[test]
+fn chunked_back_projection_matches_per_atom_with_split_g_column() {
+    // `P_G = 2` keeps P per atom for the column sum and uses the separate back
+    // projection of that path.
+    ProcessGrid::run_simulated(2, 1, |grid| {
+        let case = mixed_chunk_case(12, 2.0);
+        let g_map = Arc::new(GMap::partition(&case.entries(), &grid)?);
+        let psi = case.random_block(&grid, &g_map, 7, 90 + grid.rank_g() as u64);
+        let tables = [1usize, 3, 4, 7].map(|size| (size, case.table(&grid, &g_map, size)));
+        for threads in [1usize, 4] {
+            let per_atom = apply_to_new(&mut case.operator(&tables[0].1, threads, true), &psi);
+            let without_d = apply_to_new(&mut case.operator(&tables[0].1, threads, false), &psi);
+            let scale = max_diff(&per_atom, &without_d);
+            for (atom_chunk_size, table) in &tables[1..] {
+                let h = apply_to_new(&mut case.operator(table, threads, true), &psi);
+                let what = format!("P_G = 2, threads {threads}, atom_chunk_size {atom_chunk_size}");
+                assert_chunk_close(&h, &per_atom, scale, &what);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}

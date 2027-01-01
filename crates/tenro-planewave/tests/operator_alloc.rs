@@ -710,3 +710,118 @@ fn operator_apply_g_row_split_small_bands_does_not_allocate_at_8_and_12_threads(
         );
     }
 }
+
+#[test]
+fn operator_apply_uneven_projector_chunks_does_not_allocate_after_warmup() {
+    // Chunks of 3, 3 and 1 atoms with 4 and 18 projectors per atom: the
+    // leading dimension of the chunk `P` and `X` blocks (the chunk's projector
+    // count) changes between chunks while the per-atom GEMM shapes repeat.
+    let mut small = synthetic::norm_conserving().unwrap();
+    small.projectors.truncate(2);
+    let species = [small, species_18_projectors()];
+    let basis_of = |index: usize| -> usize {
+        species[index]
+            .projectors
+            .iter()
+            .map(|channel| 2 * channel.l + 1)
+            .sum()
+    };
+    let atoms = [
+        ([0.0, 0.0, 0.0], 0usize),
+        ([0.25, 0.25, 0.25], 1),
+        ([0.5, 0.1, 0.6], 1),
+        ([0.75, 0.6, 0.3], 0),
+        ([0.1, 0.7, 0.45], 1),
+        ([0.6, 0.4, 0.9], 0),
+        ([0.35, 0.85, 0.15], 1),
+    ];
+    let cell = Cell::new(
+        [[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 9.0]],
+        atoms
+            .iter()
+            .map(|&(position, index)| Atom::new(position, index).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let coarse = FftBox::new([12, 12, 12]).unwrap();
+    let grid = ProcessGrid::serial();
+    let slot = KsId { k: 0, spin: 0 };
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::Full, &cell).unwrap());
+    let entries = vec![(slot, Arc::clone(&sphere))];
+    let g_map = Arc::new(GMap::partition(&entries, &grid).unwrap());
+    let maps = vec![(
+        slot,
+        Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), coarse).unwrap()),
+    )];
+    let table = ProjectorTable::new(
+        &cell,
+        &species,
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        &entries,
+        3,
+        6.0,
+    )
+    .unwrap();
+    let d_blocks: Vec<Vec<Complex64>> = atoms
+        .iter()
+        .enumerate()
+        .map(|(atom, &(_, index))| hermitian(basis_of(index), 301 + atom as u64))
+        .collect();
+    let band_map = BandMap::block_cyclic(&[30], &grid, 1, false).unwrap();
+    let zeros = || {
+        WaveBlock::<f64>::zeros(
+            vec![slot],
+            GSphere::Full,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map.clone(),
+        )
+        .unwrap()
+    };
+    let mut psi = zeros();
+    let mut rng = 0x0102_2027u64;
+    for value in psi.data_mut() {
+        *value = random_complex(&mut rng);
+    }
+    for threads in [1usize, 4] {
+        let engine = if threads == 1 {
+            CpuEngine::serial()
+        } else {
+            let pool = tenferro_cpu::Pool::builder()
+                .threads(threads)
+                .build()
+                .unwrap();
+            CpuEngine::try_new(pool).unwrap()
+        };
+        let mut operator = PlaneWaveOperator::new(
+            engine,
+            coarse,
+            &cell,
+            1,
+            potential(coarse),
+            table.clone(),
+            maps.clone(),
+            d_blocks.clone(),
+            1,
+        )
+        .unwrap();
+        let shared_engine = operator.engine();
+        let mut h = zeros();
+        for _ in 0..2 {
+            operator.apply(&psi, &mut h, None).unwrap();
+        }
+        let allocations = if threads == 1 {
+            measure(|| operator.apply(&psi, &mut h, None).unwrap())
+        } else {
+            measure_with_engine(&shared_engine, || {
+                operator.apply(&psi, &mut h, None).unwrap()
+            })
+        };
+        assert_eq!(
+            allocations, 0,
+            "{threads}-thread apply with uneven projector chunks allocated after warm-up"
+        );
+    }
+}
