@@ -410,7 +410,7 @@ Stage-counter notes:
 
 #### SIRIUS timer trees (`evo2` job 10852)
 
-Measured on `evo2` (job 10852, ended 2027-01-01 21:36 JST, 128 atoms, same input and driver build as job 10662, `SIRIUS_PRINT_TIMING=1`, 8 threads `taskset -c 0-7` then 1 thread `taskset -c 0`, `--mode=time-hs --warmup 1 --iters 3`). Whole-run timer trees, so they include setup; 12 `apply_h_s` calls = warmup + 3 iterations x {`H`, `S`, `H+S`}. The `median` printed by SIRIUS for `apply_h_s` is over all 12 calls (4 `H`-only, 4 `S`-only, 4 `H+S`), so it falls among the `H`-only calls and agrees with the `H` medians of job 10662 (8.25 s at 8 threads, 56.20 s at 1 thread). The driver's own per-kind medians are not part of this record.
+Measured on `evo2` (job 10852, ended 2027-01-01 21:36 JST, 128 atoms, same input and driver build as job 10662, `SIRIUS_PRINT_TIMING=1`, 8 threads `taskset -c 0-7` then 1 thread `taskset -c 0`, `--mode=time-hs --warmup 1 --iters 3`). Whole-run timer trees, so they include setup; 12 `apply_h_s` calls = warmup + 3 iterations x {`H`, `S`, `H+S`}. The `median` printed by SIRIUS for `apply_h_s` is over all 12 calls (4 `H`-only, 4 `S`-only, 4 `H+S`), so it falls among the `H`-only calls and agrees with the `H` medians of job 10662 (8.25 s at 8 threads, 56.20 s at 1 thread). The driver's own per-kind medians are given below.
 
 8 threads (total 114.88 s):
 - `Hamiltonian_k::apply_h_s` 12 calls 93.04 s 80.99%, median 8.34 s, min 4.30 s, max 10.49 s
@@ -425,6 +425,10 @@ Measured on `evo2` (job 10852, ended 2027-01-01 21:36 JST, 128 atoms, same input
   - `wf::inner` 12 calls 199.41 s 29.03%, median 16.62 s
   - `Non_local_operator::apply` 16 calls 262.91 s 38.28%, median 16.43 s
 - `Beta_projector_generator::generate` 12 calls 22.37 us; `Hamiltonian_k` 205.84 us (`prepare_k` 203.16 us); `Q_operator::initialize` 13.09 ms; `finalize` 1.38 ms
+
+The driver's own medians (warm-up and setup excluded): 1 thread `H` 56.15 s, `S` 33.08 s, `H+S` 72.62 s; 8 threads 8.34 s, 4.30 s, 10.49 s (consistent with job 10662: 56.2 / 72.7 s and 8.25 / 10.40 s).
+
+Timer scope (SIRIUS `035af6f` source): `Local_operator::apply_h` contains the SPFFT backward and forward transforms, the `V_eff` multiply and the kinetic term (SIRIUS has no separate FFT timer); `wf::inner` is the `<beta|phi>` projection and runs on every call; `Non_local_operator::apply` is the `D` application plus the back projection (and the `Q` application for `S`). Over the 12 `apply_h_s` calls (4 `H`-only, 4 `S`-only, 4 `H+S`): `Local_operator::apply_h` 8 calls, `wf::inner` 12, `Non_local_operator::apply` 16. Per `H`-only call at 1 thread: 23.11 + 16.62 + 16.43 = 56.16 s; `S`-only 16.62 + 16.43 = 33.05 s; `H+S` 23.11 + 16.62 + 2×16.43 = 72.59 s.
 
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 
@@ -457,6 +461,22 @@ Measured on `evo` (`shinaoka-EVO-X1Pro`, AMD Ryzen AI 9 HX 470, pinned to CPU 0 
 | 132³ | `skipped_fftw_measure` | 12.5547 | 11.8003 | 24.3550 | 1.10× / 1.22× |
 
 Skipping empty lines along axes 0 and 1 gives a 1.57×–1.91× per-direction speedup on both RustFFT and FFTW at both 27³ and 132³, close to the line-count ratios (1/0.508 = 1.97× and 1/0.553 = 1.81×). Through `tenferro-fft`'s current per-axis 1D `plan_many` path with this SSE2/AVX-only FFTW 3.3.11 build, FFTW is slower than RustFFT 6.4.1 (which uses AVX2+FMA at runtime).
+
+Measured on `evo2` (job 10762, EVO-X2, boost off, governor `performance`, 2942-2987 MHz, 16 CPUs, rustc 1.100.0, RustFFT 6.4.1, FFTW 3.3.11 conda-forge built with SSE2+AVX only, checkout `1525aa22`, `taskset -c 0`, `--warmup 5 --iters 25`, median ms per single 3D transform):
+
+| Box | Variant | Forward (ms) | Backward (ms) | Speedup vs full RustFFT (fwd / bwd) |
+|---|---|---:|---:|---:|
+| 27³ | `full_rustfft` | 0.0834 | 0.0956 | 1.00× / 1.00× |
+| 27³ | `skipped_rustfft` | 0.0519 | 0.0487 | 1.61× / 1.96× |
+| 27³ | `full_fftw_measure` | 0.2109 | 0.2241 | 0.40× / 0.43× |
+| 27³ | `skipped_fftw_measure` | 0.1202 | 0.1205 | 0.69× / 0.79× |
+| 132³ | `full_rustfft` | 18.38 | 19.81 | 1.00× / 1.00× |
+| 132³ | `skipped_rustfft` | 11.89 | 11.16 | 1.55× / 1.78× |
+| 132³ | `full_fftw_estimate` | 45.40 | 43.11 | 0.40× / 0.46× |
+| 132³ | `full_fftw_measure` | 30.34 | 31.87 | 0.61× / 0.62× |
+| 132³ | `skipped_fftw_measure` | 18.41 | 17.45 | 1.00× / 1.14× |
+
+Same conclusion as on `evo`: skipping empty lines gives 1.55×–1.96× per direction and FFTW with SSE2/AVX only is slower than RustFFT; active line fractions are 27³ 11.66/40.74/100 % (50.80 % total) and 132³ 16.67/49.24/100 % (55.30 %), same as on `evo`.
 
 ## What is missing below
 
