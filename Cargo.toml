@@ -25,8 +25,8 @@ repository = "https://github.com/shinaoka/tenro-rs"
 tenferro-cpu = { version = "0.19.0", default-features = false }
 tenferro-tensor = "0.19.0"
 tenferro-linalg = { version = "0.19.0", default-features = false }
-tenferro-fft = { git = "https://github.com/tensor4all/tenferro-sci-rs", rev = "a9151da63cc774a0d26803608116183f5c7d6e09" }
-tsci-specials = { git = "https://github.com/tensor4all/tenferro-sci-rs", rev = "a9151da63cc774a0d26803608116183f5c7d6e09" }
+tenferro-fft = { git = "https://github.com/tensor4all/tenferro-sci-rs", rev = "4d7929464f4222ffdca9113a62f5f637fde2f01f" }
+tsci-specials = { git = "https://github.com/tensor4all/tenferro-sci-rs", rev = "4d7929464f4222ffdca9113a62f5f637fde2f01f" }
 moyo = "0.23.0"
 threadteam = "0.7.5"
 xcx = "0.3.1"

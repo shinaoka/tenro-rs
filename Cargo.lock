@@ -1596,7 +1596,7 @@ dependencies = [
 [[package]]
 name = "tenferro-fft"
 version = "0.19.0"
-source = "git+https://github.com/tensor4all/tenferro-sci-rs?rev=a9151da63cc774a0d26803608116183f5c7d6e09#a9151da63cc774a0d26803608116183f5c7d6e09"
+source = "git+https://github.com/tensor4all/tenferro-sci-rs?rev=4d7929464f4222ffdca9113a62f5f637fde2f01f#4d7929464f4222ffdca9113a62f5f637fde2f01f"
 dependencies = [
  "computegraph",
  "libloading",
@@ -1956,7 +1956,7 @@ dependencies = [
 [[package]]
 name = "tsci-specials"
 version = "0.19.0"
-source = "git+https://github.com/tensor4all/tenferro-sci-rs?rev=a9151da63cc774a0d26803608116183f5c7d6e09#a9151da63cc774a0d26803608116183f5c7d6e09"
+source = "git+https://github.com/tensor4all/tenferro-sci-rs?rev=4d7929464f4222ffdca9113a62f5f637fde2f01f#4d7929464f4222ffdca9113a62f5f637fde2f01f"
 dependencies = [
  "astro-float-num",
  "colmat",
