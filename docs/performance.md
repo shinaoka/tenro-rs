@@ -251,6 +251,8 @@ columns and no physics. The first candidate also defines the single-node and the
 
 The FFT is 85–98 % of the cell (98 % at box48 1×1, 97 % at box96 1×1, 85 % at box96 1×16). Caveats: `mhz_median` is 2000 against the 3000 limit on runs of 3–5 s, so the sampler may catch idle CPUs; the FFT measured is that of f151a445, before tenferro-sci-rs#396; and the 4×4 box96 cell is anomalous (binding check and a box96 repeat with the new FFT are open follow-ups).
 
+**Large boxes: avoid the 192-type cache-set length.** The 192³ rows of job 10395 (`evo2`, 16 CPUs, 8 bands, 1 rank × 16 threads, warmup 1, iters 7; full table in [bench/fft/README.md](../bench/fft/README.md)) show the cache-set cliff at nx=192 with a `tenferro-fft` build that includes the tenferro-sci-rs#396 fix (the job 10395 binary; the `bench/fft/Cargo.lock` at the tested commit `393c6657` still pins crates.io `tenferro-fft` 0.19.0, before #396): at default pages, nx=192 has 3.3× (b) and 5.6× (c) the L2 misses of nx=194, and with huge pages (`glibc.malloc.hugetlb=1`) nx=192 blows up (b 6.68e9 misses and 9 s against 7 s; c 16.27e9 misses, 9 s and FFT 974 ms against 204 ms at nx=192 off). nx=194 is huge-page-insensitive; nx=200 is in between; 189 is clean. For a box whose length hits this conflict, pad the leading dimension to an even length such as 194, or avoid such box lengths (189, 194, 200 are fine); do not rely on huge pages for nx=192. The layout decision itself was made in #61.
+
 ## One GPU
 
 - Everything from ψ to H ψ, S ψ, residuals, subspace matrices and density stays on the device. Host copies happen only for I/O and
@@ -402,8 +404,8 @@ Checked on 2026-12-28 (tenferro-rs fdb685c1d, tenferro-sci-rs 9f8f3f9, pencil-rs
 | Batched FFT, GEMM, Cholesky, eigh on CUDA (c64, f64) | available | tenferro, tenferro-fft |
 | Writing into caller buffers | GEMM yes; other operations in progress ([tenferro-rs#3349](https://github.com/tensor4all/tenferro-rs/issues/3349)) | tenferro |
 | Orthonormalization and eigh without allocation at changing sizes | not checked; T0.4 (CPU) and T5.0 (GPU) test the loop Gram, orthonormalize, eigh, rotate, including loss of rank | tenferro, or an adapter in `tenro-planewave` |
-| Local batched FFT that skips zero columns | missing | tenferro-fft or `tenro-planewave` |
-| Distributed sphere FFT over the communicator of a column | missing; needed only if T0.3 says so | pencil-rs |
+| Local batched FFT that skips zero columns | missing ([tenferro-sci-rs#402](https://github.com/tensor4all/tenferro-sci-rs/issues/402), with the 27³/132³ measurements) | tenferro-fft or `tenro-planewave` |
+| Distributed sphere FFT over the communicator of a column | missing; not needed for the first version (variant (a) chosen in step 0.13), needed if variant (c) is chosen for more ranks than bands | pencil-rs |
 | MPI collectives on tensors | host point-to-point only ([tenferro-rs#2655](https://github.com/tensor4all/tenferro-rs/issues/2655)) | tenferro-mpi |
 | Block Davidson for generalized problems | re-exported but not validated; one process | `tenro-planewave::eigen` |
 | Large distributed subspace eigenproblem | CPU version exists, tuning open ([dlinalg-rs#14](https://github.com/tensor4all/dlinalg-rs/issues/14)) | dlinalg-rs |
