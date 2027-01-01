@@ -7,6 +7,8 @@
 //! `X = D P`, and `H psi += B X`.  In part 2a the overlap is `S = 1`; the
 //! optional S buffer is written as the identity image of `psi`, and the
 //! projector amplitudes are formed once so that 2b.2 can reuse them for S.
+//! With one spinor component `B X` is one GEMM per projector chunk (all atoms of
+//! the chunk); with two it is one GEMM per atom and component (issue #111).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -1765,6 +1767,70 @@ impl<T: WaveScalar> GatherLocal<T> {
     }
 }
 
+/// Whether the back projection runs one GEMM per projector chunk.
+///
+/// With one spinor component the `X` blocks of a chunk's atoms are stored as
+/// one matrix of `n_projectors` rows, so `H += B X` reads and writes the H block
+/// once per chunk instead of once per atom.  With two components the rows of an
+/// atom's block are `[basis, spinor]`, which do not form one strided matrix per
+/// component over the chunk, so that case stays per atom (issue #111).
+fn nonlocal_back_per_chunk(spinor: usize) -> bool {
+    spinor == 1
+}
+
+/// Leading dimension and first row of one atom's block in a `P` or `X` buffer
+/// of the current chunk: the chunk matrix (leading dimension = projector count
+/// of the chunk) for the per-chunk back projection, else the atom's own block.
+fn nonlocal_atom_layout<T: WaveScalar>(
+    chunk: &ChunkData<T>,
+    spinor: usize,
+    col_offset: usize,
+    rows: usize,
+) -> (usize, usize) {
+    if nonlocal_back_per_chunk(spinor) {
+        (chunk.n_projectors, col_offset)
+    } else {
+        (rows, 0)
+    }
+}
+
+/// `H += B_chunk X_chunk` (one spinor component) over `g_count` rows of the
+/// projector table starting at `g_start`.
+#[allow(clippy::too_many_arguments)]
+fn nonlocal_back_chunk<T: WaveScalar>(
+    engine: &mut CpuEngine,
+    chunk: &ChunkData<T>,
+    chunk_slice: &[Complex<T>],
+    g_start: usize,
+    g_count: usize,
+    x_chunk: &[Complex<T>],
+    count: usize,
+    h: &mut [Complex<T>],
+    h_band_stride: isize,
+) -> Result<(), PlanewaveError> {
+    let n_projectors = chunk.n_projectors;
+    T::gemm_into(
+        engine,
+        [g_count, n_projectors],
+        [1, chunk.g_max as isize],
+        g_start as isize,
+        chunk_slice,
+        [n_projectors, count],
+        [1, n_projectors as isize],
+        0,
+        x_chunk,
+        [g_count, count],
+        [1, h_band_stride],
+        0,
+        h,
+        1,
+        0,
+        false,
+        true,
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn nonlocal_pg1_band_range<T: WaveScalar>(
     worker: &mut NonlocalWorker<T>,
@@ -1783,6 +1849,7 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
 ) -> Result<(), PlanewaveError> {
     let mut stage_ns = [0u64; NONLOCAL_STAGES];
     let timed = timer.is_some();
+    let per_chunk = nonlocal_back_per_chunk(spinor);
     let mut atom_index = 0usize;
     for chunk in chunks.iter() {
         let chunk_slice = chunk.slot_slice(table_slot)?;
@@ -1791,7 +1858,8 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
         for &n_basis in &chunk.atom_basis {
             if n_basis > 0 {
                 let rows = n_basis * spinor;
-                let seg_len = rows.checked_mul(count).ok_or(PlanewaveError::BoxOverflow)?;
+                let (ld, row0) = nonlocal_atom_layout(chunk, spinor, col_offset, rows);
+                let seg_len = ld.checked_mul(count).ok_or(PlanewaveError::BoxOverflow)?;
                 if worker.p_buf.len() < seg_len {
                     worker
                         .p_buf
@@ -1817,8 +1885,8 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
                         (g_max * spin_axis) as isize,
                         psi_chunk,
                         [n_basis, count],
-                        [1, rows as isize],
-                        (n_basis * spin_axis) as isize,
+                        [1, ld as isize],
+                        (row0 + n_basis * spin_axis) as isize,
                         p_seg,
                         0,
                         0,
@@ -1844,12 +1912,12 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
                     0,
                     d_block,
                     [rows, count],
-                    [1, rows as isize],
-                    0,
+                    [1, ld as isize],
+                    row0 as isize,
                     p_seg,
                     [rows, count],
-                    [1, rows as isize],
-                    0,
+                    [1, ld as isize],
+                    row0 as isize,
                     x_seg,
                     1,
                     0,
@@ -1859,34 +1927,54 @@ fn nonlocal_pg1_band_range<T: WaveScalar>(
                 if let Some(start) = stage_start {
                     stage_ns[STAGE_NONLOCAL_D] += start.elapsed().as_nanos() as u64;
                 }
-                let stage_start = timed.then(Instant::now);
-                for spin_axis in 0..spinor {
-                    T::gemm_into(
-                        &mut worker.engine,
-                        [n_g, n_basis],
-                        [1, chunk_g_max as isize],
-                        (col_offset * chunk_g_max) as isize,
-                        chunk_slice,
-                        [n_basis, count],
-                        [1, rows as isize],
-                        (n_basis * spin_axis) as isize,
-                        x_seg,
-                        [n_g, count],
-                        [1, psi_band_stride],
-                        (g_max * spin_axis) as isize,
-                        h_chunk,
-                        1,
-                        0,
-                        false,
-                        true,
-                    )?;
-                }
-                if let Some(start) = stage_start {
-                    stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] += start.elapsed().as_nanos() as u64;
+                if !per_chunk {
+                    let stage_start = timed.then(Instant::now);
+                    for spin_axis in 0..spinor {
+                        T::gemm_into(
+                            &mut worker.engine,
+                            [n_g, n_basis],
+                            [1, chunk_g_max as isize],
+                            (col_offset * chunk_g_max) as isize,
+                            chunk_slice,
+                            [n_basis, count],
+                            [1, rows as isize],
+                            (n_basis * spin_axis) as isize,
+                            x_seg,
+                            [n_g, count],
+                            [1, psi_band_stride],
+                            (g_max * spin_axis) as isize,
+                            h_chunk,
+                            1,
+                            0,
+                            false,
+                            true,
+                        )?;
+                    }
+                    if let Some(start) = stage_start {
+                        stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] +=
+                            start.elapsed().as_nanos() as u64;
+                    }
                 }
             }
             col_offset += n_basis;
             atom_index += 1;
+        }
+        if per_chunk && chunk.n_projectors > 0 {
+            let stage_start = timed.then(Instant::now);
+            nonlocal_back_chunk(
+                &mut worker.engine,
+                chunk,
+                chunk_slice,
+                0,
+                n_g,
+                &worker.x_buf[..chunk.n_projectors * count],
+                count,
+                h_chunk,
+                psi_band_stride,
+            )?;
+            if let Some(start) = stage_start {
+                stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] += start.elapsed().as_nanos() as u64;
+            }
         }
     }
     if let Some(timer) = timer {
@@ -1988,6 +2076,7 @@ fn nonlocal_back_band_range<T: WaveScalar>(
 ) -> Result<(), PlanewaveError> {
     let mut stage_ns = [0u64; NONLOCAL_STAGES];
     let timed = timer.is_some();
+    let per_chunk = nonlocal_back_per_chunk(spinor);
     let mut atom_off = 0usize;
     let mut atom_index = 0usize;
     for chunk in chunks.iter() {
@@ -1998,13 +2087,15 @@ fn nonlocal_back_band_range<T: WaveScalar>(
             let rows = n_basis * spinor;
             let seg_len = rows * count;
             if n_basis > 0 {
-                if worker.x_buf.len() < seg_len {
+                let (ld, row0) = nonlocal_atom_layout(chunk, spinor, col_offset, rows);
+                let x_len = ld.checked_mul(count).ok_or(PlanewaveError::BoxOverflow)?;
+                if worker.x_buf.len() < x_len {
                     worker
                         .x_buf
-                        .resize(seg_len, Complex::new(T::zero(), T::zero()));
+                        .resize(x_len, Complex::new(T::zero(), T::zero()));
                 }
                 let p_seg = &worker.p_buf[atom_off..atom_off + seg_len];
-                let x_seg = &mut worker.x_buf[..seg_len];
+                let x_seg = &mut worker.x_buf[..x_len];
                 let d_block = d_blocks
                     .get(atom_index)
                     .ok_or(PlanewaveError::ShapeMismatch {
@@ -2024,8 +2115,8 @@ fn nonlocal_back_band_range<T: WaveScalar>(
                     0,
                     p_seg,
                     [rows, count],
-                    [1, rows as isize],
-                    0,
+                    [1, ld as isize],
+                    row0 as isize,
                     x_seg,
                     1,
                     0,
@@ -2035,35 +2126,55 @@ fn nonlocal_back_band_range<T: WaveScalar>(
                 if let Some(start) = stage_start {
                     stage_ns[STAGE_NONLOCAL_D] += start.elapsed().as_nanos() as u64;
                 }
-                let stage_start = timed.then(Instant::now);
-                for spin_axis in 0..spinor {
-                    T::gemm_into(
-                        &mut worker.engine,
-                        [n_g, n_basis],
-                        [1, chunk_g_max as isize],
-                        (col_offset * chunk_g_max) as isize,
-                        chunk_slice,
-                        [n_basis, count],
-                        [1, rows as isize],
-                        (n_basis * spin_axis) as isize,
-                        x_seg,
-                        [n_g, count],
-                        [1, psi_band_stride],
-                        (g_max * spin_axis) as isize,
-                        h_chunk,
-                        1,
-                        0,
-                        false,
-                        true,
-                    )?;
-                }
-                if let Some(start) = stage_start {
-                    stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] += start.elapsed().as_nanos() as u64;
+                if !per_chunk {
+                    let stage_start = timed.then(Instant::now);
+                    for spin_axis in 0..spinor {
+                        T::gemm_into(
+                            &mut worker.engine,
+                            [n_g, n_basis],
+                            [1, chunk_g_max as isize],
+                            (col_offset * chunk_g_max) as isize,
+                            chunk_slice,
+                            [n_basis, count],
+                            [1, rows as isize],
+                            (n_basis * spin_axis) as isize,
+                            x_seg,
+                            [n_g, count],
+                            [1, psi_band_stride],
+                            (g_max * spin_axis) as isize,
+                            h_chunk,
+                            1,
+                            0,
+                            false,
+                            true,
+                        )?;
+                    }
+                    if let Some(start) = stage_start {
+                        stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] +=
+                            start.elapsed().as_nanos() as u64;
+                    }
                 }
             }
             atom_off += seg_len;
             col_offset += n_basis;
             atom_index += 1;
+        }
+        if per_chunk && chunk.n_projectors > 0 {
+            let stage_start = timed.then(Instant::now);
+            nonlocal_back_chunk(
+                &mut worker.engine,
+                chunk,
+                chunk_slice,
+                0,
+                n_g,
+                &worker.x_buf[..chunk.n_projectors * count],
+                count,
+                h_chunk,
+                psi_band_stride,
+            )?;
+            if let Some(start) = stage_start {
+                stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] += start.elapsed().as_nanos() as u64;
+            }
         }
     }
     if let Some(timer) = timer {
@@ -2163,6 +2274,8 @@ fn nonlocal_apply_d<T: WaveScalar>(
     let mut atom_off = 0usize;
     let mut atom_index = 0usize;
     for chunk in chunks.iter() {
+        let chunk_off = atom_off;
+        let mut col_offset = 0usize;
         for &n_basis in &chunk.atom_basis {
             let rows = n_basis * spinor;
             let seg_len = rows * count;
@@ -2175,7 +2288,14 @@ fn nonlocal_apply_d<T: WaveScalar>(
                         actual: d_blocks.len(),
                     })?;
                 let p_seg = &p_buf[atom_off..atom_off + seg_len];
-                let x_seg = &mut x_buf[atom_off..atom_off + seg_len];
+                // `X` takes the chunk layout that the back projection reads.
+                let (ld, x_seg) = if nonlocal_back_per_chunk(spinor) {
+                    let chunk_len = chunk.n_projectors * count;
+                    let x_chunk = &mut x_buf[chunk_off..chunk_off + chunk_len];
+                    (chunk.n_projectors, &mut x_chunk[col_offset..])
+                } else {
+                    (rows, &mut x_buf[atom_off..atom_off + seg_len])
+                };
                 T::gemm_into(
                     engine,
                     [rows, rows],
@@ -2187,7 +2307,7 @@ fn nonlocal_apply_d<T: WaveScalar>(
                     0,
                     p_seg,
                     [rows, count],
-                    [1, rows as isize],
+                    [1, ld as isize],
                     0,
                     x_seg,
                     1,
@@ -2197,6 +2317,7 @@ fn nonlocal_apply_d<T: WaveScalar>(
                 )?;
             }
             atom_off += seg_len;
+            col_offset += n_basis;
             atom_index += 1;
         }
     }
@@ -2233,6 +2354,28 @@ fn nonlocal_g_split_back<T: WaveScalar>(
     let mut atom_off = 0usize;
     for chunk in chunks.iter() {
         let chunk_slice = chunk.slot_slice(table_slot)?;
+        if nonlocal_back_per_chunk(spinor) {
+            let x_len = chunk.n_projectors * count;
+            if x_len > 0 {
+                let stage_start = timed.then(Instant::now);
+                nonlocal_back_chunk(
+                    &mut worker.engine,
+                    chunk,
+                    chunk_slice,
+                    g_start,
+                    g_count,
+                    &x_buf[atom_off..atom_off + x_len],
+                    count,
+                    &mut worker.h_part[..part_len],
+                    g_count as isize,
+                )?;
+                if let Some(start) = stage_start {
+                    stage_ns[STAGE_NONLOCAL_BACK_PROJECTION] += start.elapsed().as_nanos() as u64;
+                }
+            }
+            atom_off += x_len;
+            continue;
+        }
         let chunk_g_max = chunk.g_max;
         let mut col_offset = 0usize;
         for &n_basis in &chunk.atom_basis {
