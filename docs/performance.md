@@ -370,7 +370,41 @@ Measured on `evo2` (job 10662), comparing `tenro` `main` `e16bd23d` (without #10
 
 What each side applies: tenro applies `H` only with `S = 1` (the overlap `S` is not applied in this driver), while SIRIUS times `H` alone and `H+S` together. Compare `H` with `H`, and compare `H+S` only when tenro applies both `H` and `S`.
 
-The time gate ("not above SIRIUS") is **not met** for this size (`1.26×` at 1 thread and `1.37×` at 8 threads on `H` vs `H`). The 1-thread per-stage split (`time_h_large --stages` alongside SIRIUS's timers) and a post-#106 8-thread rerun are pending.
+The time gate ("not above SIRIUS") is **not met** for this size (`1.26×` at 1 thread and `1.37×` at 8 threads on `H` vs `H`).
+
+To break down where the `H` time goes, `time_h_large` was run on `evo2` (job 10694, 2027-01-01 10:42–10:51, revision `dd857c3a`, which includes #106 via squash-merge `1525aa22`, 128 atoms, 640 bands, 132³ box, 2.97 GHz, medians of 3, `--warmup 1 --iters 3`, 0 steady-state allocations).
+
+At 1 thread with `--stages` (`time_h_large --threads 1 --stages --warmup 1 --iters 3`, serial wall clock, total `72307.9 ms`):
+
+| Stage | Median (ms) | Share |
+|---|---:|---:|
+| `fft_forward_r_to_g` | 12120.9 | 16.76 % |
+| `fft_backward_g_to_r` | 11964.3 | 16.55 % |
+| `gather` | 634.4 | 0.88 % |
+| `scatter` | 266.7 | 0.37 % |
+| `local_potential` | 2760.3 | 3.82 % |
+| `kinetic` | 65.8 | 0.09 % |
+| `nonlocal_projection` | 15502.3 | 21.44 % |
+| `nonlocal_d` | 7.2 | 0.01 % |
+| `nonlocal_back_projection` | 28979.9 | 40.08 % |
+| `stage_rest` | 1.0 | 0.00 % |
+| Total (`stage_total`) | 72307.9 | 100.00 % |
+
+Each stage row is a median over the 3 iterations; per-apply `stage_rest` is `1.0 ms` (so the serial per-apply stage sum plus `stage_rest` equals the total).
+
+At 8 threads in the same job (`--threads 8 --warmup 1 --iters 3`, 0 steady-state allocations):
+
+- Without `--stages`: median `11510.5 ms` (min `11311.4 ms`, max `11521.8 ms`).
+- With `--stages` (largest worker per stage, **not additive**): `stage_total_wall` `11217.9 ms`; `fft_forward_r_to_g` `1767.7 ms`, `fft_backward_g_to_r` `1667.4 ms`, `gather` `105.8 ms`, `scatter` `118.0 ms`, `local_potential` `356.2 ms`, `kinetic` `67.2 ms` (wall), `nonlocal` `7158.2 ms` (wall), with nonlocal sub-stage worker maxima `nonlocal_projection` `2630.3 ms`, `nonlocal_d` `3.0 ms`, and `nonlocal_back_projection` `4779.7 ms`.
+
+Reading the 1-thread breakdown: the nonlocal part (`nonlocal_projection` + `nonlocal_d` + `nonlocal_back_projection`) is 61.5 % of the `H` time, and `nonlocal_back_projection` alone (40.1 %) costs about twice `nonlocal_projection` (21.4 %); the two FFTs are 33.3 % together, `local_potential` is 3.8 %, and the rest is under 1.5 %.
+
+Proposed next step (no optimization work started yet): because back projection dominates, the next step would be to inspect how projectors are applied in `nonlocal_back_projection` (the G-row / projector loop and its memory access pattern) and check whether the line-selective FFT of `tenferro-sci-rs#403` changes the FFT share before any optimization.
+
+Stage-counter notes:
+- In the parallel G-row split path (`nonlocal_g_split_back` in `crates/tenro-planewave/src/operator.rs`), the `nonlocal_back_projection` counter excludes the `h_part` staging-buffer zero-fill (affects parallel timings only).
+- At more than 1 thread, `stage_sum_non_additive` sums the named stage counters rather than the wall total, so it excludes thread fork/join and the `P_G > 1` column reduction (while `stage_nonlocal_wall` reports the enclosing nonlocal interval).
+- In serial mode (`threads == 1`), untimed nonlocal dispatch overhead lands in `stage_rest`.
 
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 
