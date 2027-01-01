@@ -95,20 +95,25 @@ b48 r1t16 11.668 vs 11.703 ms (+0.3 %) and b48 t1 57.078 vs 56.541 ms
   job 10395 `B-p73.8-cache-sets` COMPLETED 0:0, allocated CPUs 0-15 (16 CPUs,
   SMT off, mask 0-15), `nproc 16`, nice 26000, 2027-01-01
   00:47:21–00:49:10 JST (1m49s). Governor `performance`, boost off,
-  `scaling_max` 3000 MHz; per-cell median MHz 2964.9–2988.3.
-- Software: `tenro-rs` commit
-  `393c6657e9db2f30c1d8fed97ef5ce08b3aa587a`, binary SHA-256
-  `9a775d7b...836461`. Dependency versions recorded in `bench/fft/Cargo.lock`
-  at that commit: `tenferro-cpu` 0.19.0, `tenferro-fft` 0.19.0 (includes the
-  tenferro-sci-rs#396 cache-set fix, PR #396 merged), `tenferro-tensor`
-  0.19.0, `pencil-array` and `pencil-fft` 0.1.0 at `pencil-rs` rev
-  `be9dd36df29a22c35e19bc916a1289044abe0457`, RustFFT 6.4.1.
+  `scaling_max` 3000 MHz; per-cell median MHz 2963.2–2988.3 over all 20
+  cells.
+- Software: the baseline commit is `tenro-rs`
+  `393c6657e9db2f30c1d8fed97ef5ce08b3aa587a`; the job 10395 binary has
+  SHA-256 `9a775d7b...836461`. The `bench/fft/Cargo.lock` at `393c6657` pins
+  crates.io `tenferro-fft` 0.19.0, which is **before** tenferro-sci-rs#396
+  (merged 2026-12-30T21:21:36Z, `019dd28e`), as well as `tenferro-cpu`
+  0.19.0, `tenferro-tensor` 0.19.0, `pencil-array` and `pencil-fft` 0.1.0 at
+  `pencil-rs` rev `be9dd36df29a22c35e19bc916a1289044abe0457`, and RustFFT
+  6.4.1. The actual job 10395 binary used a `tenferro-fft` build with
+  tenferro-sci-rs#396 merged (exact rev not relayed), so 10395 cannot be
+  reproduced from the unmodified `Cargo.lock` at `393c6657`.
 - Settings: bands=8, ranks=1, threads=16, warmup=1, iters=7; all 20 cells
   rc=0. `L2` = `l2_cache_req_stat.ic_dc_miss_in_l2`. Variant `b` = skip `none`
   / threading `over-bands`; variant `c` = skip `first-two-axes` / threading
   `inside-fft`. `off` = default, `on` = `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`.
-  The table below carries the medians; the per-iteration spread is in the
-  20-row summary file `~/work/p73.8-cache-sets/summary.tsv` on `evo2`.
+  The table below carries the medians. The per-iteration spread of these 20
+  cells was not part of the relayed table and is not committed here; it is
+  in `~/work/p73.8-cache-sets/{rows,summary}.tsv` on `evo2`.
 
 #### 192³ (n=192), nx=192/194/200
 
