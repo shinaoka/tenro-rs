@@ -410,7 +410,7 @@ Stage-counter notes:
 
 #### SIRIUS timer trees (`evo2` job 10852)
 
-Measured on `evo2` (job 10852, ended 2027-01-01 21:36 JST, 128 atoms, same input and driver build as job 10662, `SIRIUS_PRINT_TIMING=1`, 8 threads `taskset -c 0-7` then 1 thread `taskset -c 0`, `--mode=time-hs --warmup 1 --iters 3`). Whole-run timer trees, so they include setup; 12 `apply_h_s` calls = warmup + 3 iterations x {`H`, `S`, `H+S`}. The `median` printed by SIRIUS for `apply_h_s` is over all 12 calls (4 `H`-only, 4 `S`-only, 4 `H+S`), so it falls among the `H`-only calls and agrees with the `H` medians of job 10662 (8.25 s at 8 threads, 56.20 s at 1 thread). The driver's own per-kind medians are not part of this record.
+Measured on `evo2` (job 10852, ended 2027-01-01 21:36 JST, 128 atoms, same input and driver build as job 10662, `SIRIUS_PRINT_TIMING=1`, 8 threads `taskset -c 0-7` then 1 thread `taskset -c 0`, `--mode=time-hs --warmup 1 --iters 3`). Whole-run timer trees, so they include setup; 12 `apply_h_s` calls = warmup + 3 iterations x {`H`, `S`, `H+S`}. The `median` printed by SIRIUS for `apply_h_s` is over all 12 calls (4 `H`-only, 4 `S`-only, 4 `H+S`), so it falls among the `H`-only calls and agrees with the `H` medians of job 10662 (8.25 s at 8 threads, 56.20 s at 1 thread). The driver's own per-kind medians are given below.
 
 8 threads (total 114.88 s):
 - `Hamiltonian_k::apply_h_s` 12 calls 93.04 s 80.99%, median 8.34 s, min 4.30 s, max 10.49 s
