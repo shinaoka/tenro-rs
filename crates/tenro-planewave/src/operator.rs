@@ -673,6 +673,16 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
         self.nonlocal_g_row_split
     }
 
+    /// Enable or disable line-selective FFT in the local operator.
+    ///
+    /// Enabled by default. Disabling falls back to the full-box FFT path.
+    pub fn set_line_selective_fft(&mut self, enabled: bool) {
+        match &mut self.kernel {
+            LocalKernel::Direct(fft) => fft.set_line_selective(enabled),
+            LocalKernel::Gather(gather) => gather.serial_fft.set_line_selective(enabled),
+        }
+    }
+
     /// Coarse wavefunction box.
     pub fn coarse(&self) -> FftBox {
         self.coarse

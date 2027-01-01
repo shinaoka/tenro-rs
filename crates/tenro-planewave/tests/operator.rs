@@ -2287,3 +2287,145 @@ fn simulated_g_and_band_splits_g_row_fallback_matches_serial_and_is_deterministi
         "pg>1 G-row split mismatch: max_err={max_err:e}, scale={scale:e}"
     );
 }
+
+#[test]
+fn line_selective_fft_matches_full_box_apply_to_1e_12() {
+    let species = synthetic::norm_conserving().unwrap();
+    let basis = species_basis(&species);
+    let cell = cell_with_atoms(
+        [[6.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 6.0]],
+        &[([0.0, 0.0, 0.0], 0), ([0.25, 0.25, 0.25], 0)],
+    );
+    let coarse = FftBox::new([14, 16, 18]).unwrap();
+    let grid = ProcessGrid::serial();
+    let slots = vec![KsId { k: 0, spin: 0 }, KsId { k: 1, spin: 0 }];
+    let spheres = vec![
+        Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::Full, &cell).unwrap()),
+        Arc::new(Sphere::new([0.1, -0.2, 0.15], 2.0, GSphere::Full, &cell).unwrap()),
+    ];
+    let entries: Vec<(KsId, Arc<Sphere>)> = slots
+        .iter()
+        .enumerate()
+        .map(|(s, id)| (*id, Arc::clone(&spheres[s])))
+        .collect();
+    let g_map = Arc::new(GMap::partition(&entries, &grid).unwrap());
+    let maps: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .map(|(s, id)| {
+            (
+                *id,
+                Arc::new(SphereBoxMap::coarse(Arc::clone(&spheres[s]), coarse).unwrap()),
+            )
+        })
+        .collect();
+    let table = ProjectorTable::new(
+        &cell,
+        std::slice::from_ref(&species),
+        Arc::clone(&grid),
+        Arc::clone(&g_map),
+        &entries,
+        2,
+        6.0,
+    )
+    .unwrap();
+    let modes = vec![
+        ([1, 0, 0], Complex64::new(0.25, -0.1)),
+        ([0, 1, -1], Complex64::new(-0.15, 0.2)),
+    ];
+    let band_map = BandMap::block_cyclic(&[4, 3], &grid, 1, false).unwrap();
+
+    for spinor in [1usize, 2] {
+        let d_blocks = hermitian_blocks(
+            &[basis * spinor, basis * spinor],
+            0x5151_0000 + spinor as u64,
+        );
+        let pot_parts = if spinor == 1 {
+            let pot = mode_potential(coarse, 0.4, &modes);
+            (pot.shape().to_vec(), pot.as_slice().unwrap().to_vec())
+        } else {
+            let [n0, n1, n2] = coarse.dims();
+            let box_len = coarse.len();
+            let v0 = mode_potential(coarse, 0.4, &modes);
+            let vx = mode_potential(coarse, 0.12, &modes);
+            let vy = mode_potential(coarse, -0.08, &modes);
+            let vz = mode_potential(coarse, 0.19, &modes);
+            let mut v_data = vec![0.0f64; box_len * 4];
+            for (comp, field) in [&v0, &vx, &vy, &vz].iter().enumerate() {
+                v_data[comp * box_len..(comp + 1) * box_len]
+                    .copy_from_slice(field.as_slice().unwrap());
+            }
+            (vec![n0, n1, n2, 4], v_data)
+        };
+        for threads in [1usize, 2] {
+            let engine = if threads == 1 {
+                CpuEngine::serial()
+            } else {
+                let pool = tenferro_cpu::Pool::builder()
+                    .threads(threads)
+                    .build()
+                    .unwrap();
+                CpuEngine::try_new(pool).unwrap()
+            };
+            let mut op = PlaneWaveOperator::new(
+                engine,
+                coarse,
+                &cell,
+                spinor,
+                tensor_from_parts(&pot_parts.0, &pot_parts.1),
+                table.clone(),
+                maps.clone(),
+                d_blocks.clone(),
+                2,
+            )
+            .unwrap();
+            let psi = build_block(
+                &spheres,
+                &slots,
+                &grid,
+                &g_map,
+                &band_map,
+                spinor,
+                1,
+                1,
+                0x1234_5678 + spinor as u64,
+                true,
+            );
+            let mut h_new = build_block(
+                &spheres, &slots, &grid, &g_map, &band_map, spinor, 1, 1, 111, true,
+            );
+            let mut h_old = build_block(
+                &spheres, &slots, &grid, &g_map, &band_map, spinor, 1, 1, 222, true,
+            );
+
+            op.set_line_selective_fft(true);
+            op.apply(&psi, &mut h_new, None).unwrap();
+            op.set_line_selective_fft(false);
+            op.apply(&psi, &mut h_old, None).unwrap();
+
+            let shape = h_new.data().shape();
+            let mut max_err = 0.0f64;
+            let mut max_ref = 0.0f64;
+            for (slot_idx, _) in slots.iter().enumerate() {
+                let n_g = h_new.n_g()[slot_idx];
+                let n_b = h_new.band_local(slot_idx);
+                for b in 0..n_b {
+                    for s in 0..spinor {
+                        for row in 0..n_g {
+                            let idx = row + shape[0] * (s + spinor * (b + shape[2] * slot_idx));
+                            let a = h_new.data_slice()[idx];
+                            let r = h_old.data_slice()[idx];
+                            max_err = max_err.max((a - r).norm());
+                            max_ref = max_ref.max(r.norm());
+                        }
+                    }
+                }
+            }
+            let rel = max_err / max_ref.max(1.0);
+            assert!(
+                rel <= 1.0e-12,
+                "line-selective vs full-box apply mismatch (spinor={spinor}, threads={threads}): max_err={max_err:e}, max_ref={max_ref:e}, rel={rel:e}"
+            );
+        }
+    }
+}
