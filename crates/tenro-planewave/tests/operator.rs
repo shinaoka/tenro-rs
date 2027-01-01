@@ -1706,6 +1706,22 @@ fn stage_timer_splits_apply_without_changing_result() {
     assert!(timings.fft_backward_ns > 0, "backward FFT was not timed");
     assert!(timings.scatter_ns > 0, "scatter stage was not timed");
     assert!(timings.nonlocal_ns > 0, "nonlocal stage was not timed");
+    assert!(
+        timings.nonlocal_projection_ns > 0,
+        "nonlocal projection stage was not timed"
+    );
+    assert!(timings.nonlocal_d_ns > 0, "nonlocal D stage was not timed");
+    assert!(
+        timings.nonlocal_back_projection_ns > 0,
+        "nonlocal back-projection stage was not timed"
+    );
+    assert!(
+        timings.nonlocal_projection_ns
+            + timings.nonlocal_d_ns
+            + timings.nonlocal_back_projection_ns
+            <= timings.nonlocal_ns,
+        "serial nonlocal sub-stages exceeded nonlocal_ns"
+    );
     assert!(timings.kinetic_ns > 0, "kinetic stage was not timed");
     assert_eq!(
         timings.sum_ns(),
@@ -1717,7 +1733,11 @@ fn stage_timer_splits_apply_without_changing_result() {
             + timings.nonlocal_ns
             + timings.kinetic_ns
     );
-    assert_eq!(timed.take_stage_timings().unwrap().sum_ns(), 0);
+    let reset = timed.take_stage_timings().unwrap();
+    assert_eq!(reset.sum_ns(), 0);
+    assert_eq!(reset.nonlocal_projection_ns, 0);
+    assert_eq!(reset.nonlocal_d_ns, 0);
+    assert_eq!(reset.nonlocal_back_projection_ns, 0);
     timed.disable_stage_timing();
     assert!(timed.take_stage_timings().is_none());
 }

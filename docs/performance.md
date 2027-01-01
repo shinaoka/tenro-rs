@@ -313,9 +313,9 @@ cargo run --release -p tenro-planewave --example time_h -- --threads 8 --warmup 
 
 ### Timing driver for H on the size-M cell (issue #93)
 
-`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; `S = 1` is the current norm-conserving operator path. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1, 8 and 12 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98). For small band blocks at large `n_g` the nonlocal stage splits the local G rows across workers instead of splitting bands, so each worker reads only its slice of the projector table (issue #105; when the projector table is at least 4 MiB, the measured limit against the band-parallel path is 256 bands at 8 threads and 640 bands at 12 threads, the latter also the about 1 GiB staging-buffer cap, see `crates/tenro-planewave/src/operator.rs`). The path-selection limits (256 bands at 8 threads, 640 at 12) were measured on `evo`; on `evo2` the split still wins at the largest block (640 bands), so whether the limit is needed at all is to be looked at later.
+`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; `S = 1` is the current norm-conserving operator path. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1, 8 and 12 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98). Passing `--stages` enables the operator's zero-allocation stage timer and prints per-stage medians: at 1 thread it reports a serial wall-clock split (ms and percent of total) with the per-apply median untimed remainder `stage_rest`, `stage_sum`, and `stage_total`; at more than 1 thread it labels the per-worker stage maxima as non-additive rather than presenting a wall-clock split or `stage_rest`. The default output is unchanged when `--stages` is omitted. For small band blocks at large `n_g` the nonlocal stage splits the local G rows across workers instead of splitting bands, so each worker reads only its slice of the projector table (issue #105; when the projector table is at least 4 MiB, the measured limit against the band-parallel path is 256 bands at 8 threads and 640 bands at 12 threads, the latter also the about 1 GiB staging-buffer cap, see `crates/tenro-planewave/src/operator.rs`). The path-selection limits (256 bands at 8 threads, 640 at 12) were measured on `evo`. The limit ignores the projector count: with few projectors the split can be slower (follow-up).
 
-On `evo2` (job 10661, three rounds alternating `main` `082c927` against head `1b073f8`, median of the nonlocal stage in ms; CPU mask 0-11 for the 12-thread rows, same on both sides; host MHz not recorded here), every measured case is faster with the split, 1.4 to 6.9 times; 128 bands were not measured:
+On `evo2` (job 10661, three rounds alternating `main` `082c927` against head `1b073f8`, median of the nonlocal stage in ms; CPU mask 0-11 for the 12-thread rows, same on both sides; host MHz not recorded here; 128 bands were not measured): Every measured case is faster than `main` (1.4 to 6.9 times). The 8-thread, 640-band row uses the band-parallel path. `evo2` did not compare the two paths, so whether the limit is needed there is open.
 
 | Threads | Atoms | Bands | main (ms) | head (ms) | main/head |
 |---:|---:|---:|---:|---:|---:|
@@ -361,7 +361,52 @@ OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 \
 
 In `--mode=time-hs` (one rank, one k group, single node, SIRIUS commit `035af6f`), setup (context initialization, initial atomic density, effective potential with PBE XC and PAW `D`, k-point `Hamiltonian_k` preparation, and deterministic 640-band block initialization) runs outside the timer. Each timed iteration measures three calls to `Hamiltonian_k<double>::apply_h_s` on the same block after `--warmup` unrecorded warm-up iterations: `H` alone (`h_*_ms`, matching tenro's `H`-only path), `S` alone (`s_*_ms`), and combined `H` and `S` (`hs_*_ms`, sharing beta-projector generation and `<beta|phi>` as in Davidson). The driver prints `ranks`, `k_groups`, `threads` (`omp_get_max_threads()`), `plane_waves`, `fft_dims` (dense), `fft_coarse_dims` (coarse), `timed_scope`, and median/min/max ms for `H`, `S`, and combined `HS`.
 
-Paired 128-atom size-M numbers (both `time_h_large` and `tenro-sirius-reference --mode=time-hs` at `--warmup 1 --iters 3`, recording host, threads, SIRIUS commit `035af6f`, MHz, and `nproc`) are pending the joint `evo2` measurement job (not measured on `primerose`, where `$HOME/.cache/tenro/reference/sirius/install` is absent and heavy compute is restricted to Slurm). On `evo`, the 128-atom PAW/PBE case reached initial-density generation and exceeded 220 s at one thread (setup alone, before any timed row), so the paired `evo2` job needs a longer time limit for the 1-thread row.
+#### 128-atom comparison (`evo2` job 10662)
+
+Measured on `evo2` (job 10662), comparing `tenro` `main` `e16bd23d` (without #106; 132³ FFT box) against SIRIUS `035af6f` (135³ FFT box) at `--warmup 1 --iters 3`. All times are medians of three iterations with spread below 3 %:
+
+| Threads | tenro `H` (`S = 1`) | SIRIUS `H` | SIRIUS `H+S` | tenro / SIRIUS (`H` vs `H`) |
+|---:|---:|---:|---:|---:|
+| 1 | 70.9 s | 56.2 s | 72.7 s | 1.26× |
+| 8 | 11.30 s | 8.25 s | 10.40 s | 1.37× |
+
+What each side applies: tenro applies `H` only with `S = 1` (the overlap `S` is not applied in this driver), while SIRIUS times `H` alone and `H+S` together. Compare `H` with `H`, and compare `H+S` only when tenro applies both `H` and `S`.
+
+The time gate ("not above SIRIUS") is **not met** for this size (`1.26×` at 1 thread and `1.37×` at 8 threads on `H` vs `H`).
+
+To break down where the `H` time goes, `time_h_large` was run on `evo2` (job 10694, 2027-01-01 10:42–10:51, revision `dd857c3a`, which includes #106 via squash-merge `1525aa22`, 128 atoms, 640 bands, 132³ box, 2.97 GHz, medians of 3, `--warmup 1 --iters 3`, 0 steady-state allocations).
+
+At 1 thread with `--stages` (`time_h_large --threads 1 --stages --warmup 1 --iters 3`, serial wall clock, total `72307.9 ms`):
+
+| Stage | Median (ms) | Share |
+|---|---:|---:|
+| `fft_forward_r_to_g` | 12120.9 | 16.76 % |
+| `fft_backward_g_to_r` | 11964.3 | 16.55 % |
+| `gather` | 634.4 | 0.88 % |
+| `scatter` | 266.7 | 0.37 % |
+| `local_potential` | 2760.3 | 3.82 % |
+| `kinetic` | 65.8 | 0.09 % |
+| `nonlocal_projection` | 15502.3 | 21.44 % |
+| `nonlocal_d` | 7.2 | 0.01 % |
+| `nonlocal_back_projection` | 28979.9 | 40.08 % |
+| `stage_rest` | 1.0 | 0.00 % |
+| Total (`stage_total`) | 72307.9 | 100.00 % |
+
+Each stage row is a median over the 3 iterations; per-apply `stage_rest` is `1.0 ms` (so the serial per-apply stage sum plus `stage_rest` equals the total).
+
+At 8 threads in the same job (`--threads 8 --warmup 1 --iters 3`, 0 steady-state allocations):
+
+- Without `--stages`: median `11510.5 ms` (min `11311.4 ms`, max `11521.8 ms`).
+- With `--stages` (largest worker per stage, **not additive**): `stage_total_wall` `11217.9 ms`; `fft_forward_r_to_g` `1767.7 ms`, `fft_backward_g_to_r` `1667.4 ms`, `gather` `105.8 ms`, `scatter` `118.0 ms`, `local_potential` `356.2 ms`, `kinetic` `67.2 ms` (wall), `nonlocal` `7158.2 ms` (wall), with nonlocal sub-stage worker maxima `nonlocal_projection` `2630.3 ms`, `nonlocal_d` `3.0 ms`, and `nonlocal_back_projection` `4779.7 ms`.
+
+Reading the 1-thread breakdown: the nonlocal part (`nonlocal_projection` + `nonlocal_d` + `nonlocal_back_projection`) is 61.5 % of the `H` time, and `nonlocal_back_projection` alone (40.1 %) costs about twice `nonlocal_projection` (21.4 %); the two FFTs are 33.3 % together, `local_potential` is 3.8 %, and the rest is under 1.5 %.
+
+Proposed next step (no optimization work started yet): because back projection dominates, the next step would be to inspect how projectors are applied in `nonlocal_back_projection` (the G-row / projector loop and its memory access pattern) and check whether the line-selective FFT of `tenferro-sci-rs#403` changes the FFT share before any optimization.
+
+Stage-counter notes:
+- In the parallel G-row split path (`nonlocal_g_split_back` in `crates/tenro-planewave/src/operator.rs`), the `nonlocal_back_projection` counter excludes the `h_part` staging-buffer zero-fill (affects parallel timings only).
+- At more than 1 thread, `stage_sum_non_additive` sums the named stage counters rather than the wall total, so it excludes thread fork/join and the `P_G > 1` column reduction (while `stage_nonlocal_wall` reports the enclosing nonlocal interval).
+- In serial mode (`threads == 1`), untimed nonlocal dispatch overhead lands in `stage_rest`.
 
 ### One-core H FFT benchmark: skipped columns vs FFTW (issue #97)
 

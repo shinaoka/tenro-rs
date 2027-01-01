@@ -24,6 +24,19 @@
 //! `--threads N` builds a `tenferro_cpu::Pool` with `N` threads and hands it to
 //! `CpuEngine` (`CpuEngine::serial()` for `N = 1`), as in `time_h`. The driver
 //! does not pin itself; pin the process outside.
+//!
+//! `--stages` enables `PlaneWaveOperator`'s zero-allocation per-stage timer
+//! and prints per-stage medians over the timed iterations (`r -> G` forward
+//! FFT, `G -> r` backward FFT, sphere-to-box gather, box-to-sphere scatter,
+//! local potential, kinetic diagonal, nonlocal projection, nonlocal `D`, and
+//! nonlocal back-projection). At 1 thread, all stages are sequential
+//! wall-clock intervals on one thread, so the driver reports ms, percent of
+//! total, the per-apply median untimed remainder (`stage_rest`), `stage_sum`,
+//! and `stage_total`. At more than 1 thread, per-worker stage counters take
+//! the slowest worker independently per stage and can come from different
+//! workers, so the driver labels those worker maxima as non-additive rather
+//! than presenting a wall-clock split or `stage_rest`. Default is off, leaving
+//! output unchanged.
 #![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -44,7 +57,8 @@ use tenro_crystal::{Atom, Cell};
 use tenro_planewave::atoms::{ProjectorTable, VlocSum};
 use tenro_planewave::{
     BandMap, BlockOperator, DenseFft, DenseLayout, FftBox, GField, GMap, GSphere, KsId,
-    PlaneWaveOperator, ProcessGrid, RealField, Sphere, SphereBoxMap, WaveBlock, g_to_real,
+    PlaneWaveOperator, ProcessGrid, RealField, Sphere, SphereBoxMap, StageTimings, WaveBlock,
+    g_to_real,
 };
 
 const A_ANGSTROM: f64 = 5.43;
@@ -222,6 +236,37 @@ fn git_head() -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        0.5 * (values[mid - 1] + values[mid])
+    } else {
+        values[mid]
+    }
+}
+
+fn median_stage_ms(samples: &[StageTimings], extract: impl Fn(&StageTimings) -> u64) -> f64 {
+    let mut values: Vec<f64> = samples
+        .iter()
+        .map(|sample| extract(sample) as f64 * 1.0e-6)
+        .collect();
+    median(&mut values)
+}
+
+fn named_stages_sum_ms(sample: &StageTimings) -> f64 {
+    (sample.fft_backward_ns
+        + sample.fft_forward_ns
+        + sample.gather_ns
+        + sample.scatter_ns
+        + sample.local_potential_ns
+        + sample.kinetic_ns
+        + sample.nonlocal_projection_ns
+        + sample.nonlocal_d_ns
+        + sample.nonlocal_back_projection_ns) as f64
+        * 1.0e-6
+}
+
 fn parse_value(
     args: &mut impl Iterator<Item = String>,
     flag: &str,
@@ -236,15 +281,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut threads = 1usize;
     let mut warmup = 2usize;
     let mut iters = 10usize;
+    let mut stages = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--threads" => threads = parse_value(&mut args, "--threads")?,
             "--warmup" => warmup = parse_value(&mut args, "--warmup")?,
             "--iters" => iters = parse_value(&mut args, "--iters")?,
+            "--stages" => stages = true,
             other => {
                 return Err(format!(
-                    "unknown argument {other:?}; usage: time_h_large [--threads N] [--warmup N] [--iters N]"
+                    "unknown argument {other:?}; usage: time_h_large [--threads N] [--warmup N] [--iters N] [--stages]"
                 )
                 .into());
             }
@@ -331,6 +378,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut operator = PlaneWaveOperator::new(
         engine, coarse, &cell, 1, potential, table, maps, d_blocks, 1,
     )?;
+    if stages {
+        operator.enable_stage_timing();
+    }
 
     let band_map = BandMap::block_cyclic(&[BANDS], &grid, 1, false)?;
     let mut psi = WaveBlock::<f64>::zeros(
@@ -362,20 +412,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .apply(&psi, &mut h, None)
             .expect("steady-state apply");
     });
-    let mut samples = Vec::with_capacity(iters);
+    if stages {
+        let _ = operator.take_stage_timings();
+    }
+    let mut raw_samples = Vec::with_capacity(iters);
+    let mut stage_samples = if stages {
+        Vec::with_capacity(iters)
+    } else {
+        Vec::new()
+    };
     for _ in 0..iters {
         let start = Instant::now();
         operator.apply(&psi, &mut h, None)?;
-        samples.push(start.elapsed().as_secs_f64() * 1.0e3);
+        raw_samples.push(start.elapsed().as_secs_f64() * 1.0e3);
+        if stages {
+            stage_samples.push(
+                operator
+                    .take_stage_timings()
+                    .ok_or("stage timing was not enabled")?,
+            );
+        }
     }
-    samples.sort_by(|a, b| a.total_cmp(b));
-    let median = if samples.len() % 2 == 0 {
-        0.5 * (samples[samples.len() / 2 - 1] + samples[samples.len() / 2])
-    } else {
-        samples[samples.len() / 2]
-    };
-    let min = samples[0];
-    let max = samples[samples.len() - 1];
+    let mut sorted_samples = raw_samples.clone();
+    let median_ms = median(&mut sorted_samples);
+    let min = sorted_samples[0];
+    let max = sorted_samples[sorted_samples.len() - 1];
 
     println!("case size-m-128-atom");
     println!("cell diamond_si_supercell_4x4x4");
@@ -402,8 +463,118 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("iters {iters}");
     println!("git_head {}", git_head());
     println!("steady_state_allocations {allocations}");
-    println!("median_ms {median:.6}");
+    println!("median_ms {median_ms:.6}");
     println!("min_ms {min:.6}");
     println!("max_ms {max:.6}");
+
+    if stages {
+        // Note: `StageTimings::fft_backward_ns` times `fftn` (r -> G, forward
+        // transform in SIRIUS/physics convention) and `fft_forward_ns` times
+        // `ifftn` (G -> r, backward transform).
+        let fft_forward_r_to_g_ms =
+            median_stage_ms(&stage_samples, |sample| sample.fft_backward_ns);
+        let fft_backward_g_to_r_ms =
+            median_stage_ms(&stage_samples, |sample| sample.fft_forward_ns);
+        let gather_ms = median_stage_ms(&stage_samples, |sample| sample.gather_ns);
+        let scatter_ms = median_stage_ms(&stage_samples, |sample| sample.scatter_ns);
+        let local_potential_ms =
+            median_stage_ms(&stage_samples, |sample| sample.local_potential_ns);
+        let kinetic_ms = median_stage_ms(&stage_samples, |sample| sample.kinetic_ns);
+        let nonlocal_projection_ms =
+            median_stage_ms(&stage_samples, |sample| sample.nonlocal_projection_ns);
+        let nonlocal_d_ms = median_stage_ms(&stage_samples, |sample| sample.nonlocal_d_ns);
+        let nonlocal_back_projection_ms =
+            median_stage_ms(&stage_samples, |sample| sample.nonlocal_back_projection_ns);
+
+        if threads == 1 {
+            let mut per_apply_sum_ms: Vec<f64> =
+                stage_samples.iter().map(named_stages_sum_ms).collect();
+            let mut per_apply_rest_ms: Vec<f64> = raw_samples
+                .iter()
+                .zip(&per_apply_sum_ms)
+                .map(|(&total_ms, &sum_ms)| total_ms - sum_ms)
+                .collect();
+            let stage_sum_ms = median(&mut per_apply_sum_ms);
+            let stage_rest_ms = median(&mut per_apply_rest_ms);
+            let pct = |ms: f64| -> f64 {
+                if median_ms > 0.0 {
+                    100.0 * ms / median_ms
+                } else {
+                    0.0
+                }
+            };
+
+            println!("stage_mode serial_wall_clock");
+            println!(
+                "stage_fft_forward_r_to_g {fft_forward_r_to_g_ms:.6} ms {:.2}%",
+                pct(fft_forward_r_to_g_ms)
+            );
+            println!(
+                "stage_fft_backward_g_to_r {fft_backward_g_to_r_ms:.6} ms {:.2}%",
+                pct(fft_backward_g_to_r_ms)
+            );
+            println!(
+                "stage_gather_sphere_to_box {gather_ms:.6} ms {:.2}%",
+                pct(gather_ms)
+            );
+            println!(
+                "stage_scatter_box_to_sphere {scatter_ms:.6} ms {:.2}%",
+                pct(scatter_ms)
+            );
+            println!(
+                "stage_local_potential {local_potential_ms:.6} ms {:.2}%",
+                pct(local_potential_ms)
+            );
+            println!("stage_kinetic {kinetic_ms:.6} ms {:.2}%", pct(kinetic_ms));
+            println!(
+                "stage_nonlocal_projection {nonlocal_projection_ms:.6} ms {:.2}%",
+                pct(nonlocal_projection_ms)
+            );
+            println!(
+                "stage_nonlocal_d {nonlocal_d_ms:.6} ms {:.2}%",
+                pct(nonlocal_d_ms)
+            );
+            println!(
+                "stage_nonlocal_back_projection {nonlocal_back_projection_ms:.6} ms {:.2}%",
+                pct(nonlocal_back_projection_ms)
+            );
+            println!(
+                "stage_rest {stage_rest_ms:.6} ms {:.2}%",
+                pct(stage_rest_ms)
+            );
+            println!("stage_sum {stage_sum_ms:.6} ms {:.2}%", pct(stage_sum_ms));
+            println!("stage_total {median_ms:.6} ms {:.2}%", pct(median_ms));
+        } else {
+            // At >1 thread, per-worker local and nonlocal sub-stage counters
+            // report the maximum across workers independently per stage, so
+            // maxima may come from different workers and are non-additive.
+            let nonlocal_total_ms = median_stage_ms(&stage_samples, |sample| sample.nonlocal_ns);
+            let mut per_apply_sum_ms: Vec<f64> =
+                stage_samples.iter().map(named_stages_sum_ms).collect();
+            let stage_sum_ms = median(&mut per_apply_sum_ms);
+
+            println!("stage_mode parallel_worker_max_non_additive");
+            println!(
+                "stage_fft_forward_r_to_g_max_worker {fft_forward_r_to_g_ms:.6} ms non_additive"
+            );
+            println!(
+                "stage_fft_backward_g_to_r_max_worker {fft_backward_g_to_r_ms:.6} ms non_additive"
+            );
+            println!("stage_gather_sphere_to_box_max_worker {gather_ms:.6} ms non_additive");
+            println!("stage_scatter_box_to_sphere_max_worker {scatter_ms:.6} ms non_additive");
+            println!("stage_local_potential_max_worker {local_potential_ms:.6} ms non_additive");
+            println!("stage_kinetic_wall {kinetic_ms:.6} ms");
+            println!("stage_nonlocal_wall {nonlocal_total_ms:.6} ms");
+            println!(
+                "stage_nonlocal_projection_max_worker {nonlocal_projection_ms:.6} ms non_additive"
+            );
+            println!("stage_nonlocal_d_max_worker {nonlocal_d_ms:.6} ms non_additive");
+            println!(
+                "stage_nonlocal_back_projection_max_worker {nonlocal_back_projection_ms:.6} ms non_additive"
+            );
+            println!("stage_sum_non_additive {stage_sum_ms:.6} ms non_additive");
+            println!("stage_total_wall {median_ms:.6} ms");
+        }
+    }
     Ok(())
 }

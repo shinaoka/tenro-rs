@@ -445,6 +445,9 @@ fn operator_apply_eight_threads_does_not_allocate_after_warmup() {
     );
     let timings = operator_8t.take_stage_timings().unwrap();
     assert!(timings.nonlocal_ns > 0);
+    assert!(timings.nonlocal_projection_ns > 0);
+    assert!(timings.nonlocal_d_ns > 0);
+    assert!(timings.nonlocal_back_projection_ns > 0);
 
     stop.store(true, Ordering::Relaxed);
     noise.join().unwrap();
@@ -670,6 +673,9 @@ fn operator_apply_g_row_split_small_bands_does_not_allocate_at_8_and_12_threads(
         );
         let timings = operator.take_stage_timings().unwrap();
         assert!(timings.nonlocal_ns > 0);
+        assert!(timings.nonlocal_projection_ns > 0);
+        assert!(timings.nonlocal_d_ns > 0);
+        assert!(timings.nonlocal_back_projection_ns > 0);
 
         let mut h_repeat = WaveBlock::<f64>::zeros(
             vec![slot],
