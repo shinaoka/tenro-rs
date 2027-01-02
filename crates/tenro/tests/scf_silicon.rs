@@ -808,8 +808,9 @@ fn scf_silicon() {
     assert!((electron_count - electron_number).abs() < 1.0e-9);
 
     // Committed SIRIUS 7.13 reference energies for `stage2-gate-nc-lda`
-    // (`reference/gate-case-manifest.tsv`): checked unconditionally in CI and
-    // locally on this fixed 25/100 Ry, 27^3 Gamma input.
+    // (`reference/gate-case-manifest.tsv`): checked in CI (where `si-nc-lda` is
+    // fetched and its absence is an error) and locally when `Si.pw-mt_fhi.UPF`
+    // is cached, on this fixed 25/100 Ry, 27^3 Gamma input.
     let committed_ref = load_committed_reference();
     let num_atoms = cell.atoms().len() as f64;
     let tol_ha = SILICON_SCF_ENERGY_TOL_MRY_PER_ATOM * HA_PER_MRY * num_atoms;
