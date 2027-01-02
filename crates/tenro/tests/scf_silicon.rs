@@ -11,6 +11,8 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell as ThreadCell;
+use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -46,7 +48,20 @@ const SOLVER_SUBSPACE: usize = 32;
 /// QE 7.6 (conda-forge build mpi_openmpi_hdb26816_104), black-box run at the
 /// same cutoffs (ecutwfc 25 Ry, ecutrho 100 Ry), 27^3 FFT grid, 1x1x1 Gamma
 /// mesh and Si.pw-mt_fhi.UPF: `! total energy = -14.61337023 Ry`.
+/// Kept for diagnostic printout; the QE comparison basis uses `Si.pz-vbc.UPF`
+/// (`docs/testing.md`).
 const QE_TOTAL_ENERGY_RY: f64 = -14.61337023;
+
+/// Proposed tolerance (mRy/atom) for the silicon SCF total energy and energy
+/// terms against the stored reference (pending owner decision; see
+/// `docs/testing.md`). `0.002 mRy/atom` equals `1.0e-6 Ha/atom` (`2.0e-6 Ha`
+/// for the two-atom diamond Si cell).
+const SILICON_SCF_ENERGY_TOL_MRY_PER_ATOM: f64 = 0.002;
+const HA_PER_MRY: f64 = 0.5e-3;
+const EXPECTED_SIRIUS_CASE: &str = "stage2-gate-nc-lda";
+const EXPECTED_SIRIUS_VERSION: &str = "035af6f177f761aa2eb9fdb94b30921f9c0a6b2e";
+const EXPECTED_SIRIUS_DATASET: &str =
+    "si-nc-lda=6af85a098ae3dbc4b76c3995bda941d2b67950df43d4a4c3dc7db41bae27e35c";
 
 struct CountingAllocator;
 
@@ -269,6 +284,107 @@ struct EnergyReport {
     band_sum: f64,
     direct_total: f64,
     harris_total: f64,
+}
+
+struct CommittedSiliconReference {
+    total: f64,
+    kin: f64,
+    kin_smooth_pw: f64,
+    vloc: f64,
+    e_hartree: f64,
+    exc: f64,
+    ewald: f64,
+    eval_sum: f64,
+}
+
+impl CommittedSiliconReference {
+    fn nonlocal(&self) -> f64 {
+        self.kin - self.kin_smooth_pw
+    }
+}
+
+fn load_committed_reference() -> CommittedSiliconReference {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference/gate-case-manifest.tsv");
+    let content = fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "committed reference manifest {} must be readable in CI and locally: {error}",
+            path.display()
+        )
+    });
+    let mut lines = content.lines();
+    let header = lines
+        .next()
+        .expect("reference/gate-case-manifest.tsv must have a header line");
+    let columns: Vec<&str> = header.split('\t').collect();
+    assert_eq!(
+        columns,
+        [
+            "case", "quantity", "program", "version", "value", "unit", "input", "datasets",
+            "command", "machine", "source"
+        ],
+        "unexpected header in {}",
+        path.display()
+    );
+    let mut values = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            fields.len(),
+            11,
+            "malformed row in {}: {line}",
+            path.display()
+        );
+        if fields[0] != EXPECTED_SIRIUS_CASE {
+            continue;
+        }
+        assert_eq!(
+            fields[2], "SIRIUS",
+            "unexpected program for {EXPECTED_SIRIUS_CASE}"
+        );
+        assert_eq!(
+            fields[3], EXPECTED_SIRIUS_VERSION,
+            "unexpected SIRIUS version for {EXPECTED_SIRIUS_CASE}"
+        );
+        assert_eq!(
+            fields[5], "Ha",
+            "unexpected unit for {EXPECTED_SIRIUS_CASE}"
+        );
+        assert_eq!(
+            fields[7], EXPECTED_SIRIUS_DATASET,
+            "unexpected dataset provenance for {EXPECTED_SIRIUS_CASE}"
+        );
+        let value: f64 = fields[4].parse().unwrap_or_else(|error| {
+            panic!("invalid float {:?} for {}: {error}", fields[4], fields[1])
+        });
+        let prior = values.insert(fields[1].to_owned(), value);
+        assert!(
+            prior.is_none(),
+            "duplicate quantity {} for {EXPECTED_SIRIUS_CASE}",
+            fields[1]
+        );
+    }
+    let take = |name: &str| -> f64 {
+        *values.get(name).unwrap_or_else(|| {
+            panic!(
+                "missing {EXPECTED_SIRIUS_CASE} quantity {name:?} in {}",
+                path.display()
+            )
+        })
+    };
+    CommittedSiliconReference {
+        total: take("total"),
+        kin: take("kin"),
+        kin_smooth_pw: take("kin_smooth_pw"),
+        vloc: take("vloc"),
+        e_hartree: take("e_hartree"),
+        exc: take("exc"),
+        ewald: take("ewald"),
+        eval_sum: take("eval_sum"),
+    }
 }
 
 fn stored_reference() -> Option<ReferenceFile> {
@@ -691,42 +807,53 @@ fn scf_silicon() {
     assert!((report.direct_total - report.harris_total).abs() < 1.0e-6);
     assert!((electron_count - electron_number).abs() < 1.0e-9);
 
-    // Stored SIRIUS energy-terms record: compare term by term.
+    // Committed SIRIUS 7.13 reference energies for `stage2-gate-nc-lda`
+    // (`reference/gate-case-manifest.tsv`): checked unconditionally in CI and
+    // locally on this fixed 25/100 Ry, 27^3 Gamma input.
+    let committed_ref = load_committed_reference();
+    let num_atoms = cell.atoms().len() as f64;
+    let tol_ha = SILICON_SCF_ENERGY_TOL_MRY_PER_ATOM * HA_PER_MRY * num_atoms;
+    let compare = |name: &str, got: f64, expected: f64| {
+        let diff_ha = (got - expected).abs();
+        let diff_mry_atom = diff_ha / (HA_PER_MRY * num_atoms);
+        eprintln!(
+            "SIRIUS {name}: got {got:.10} Ha, ref {expected:.10} Ha, diff {diff_ha:.3e} Ha ({diff_mry_atom:.6} mRy/atom, tol {SILICON_SCF_ENERGY_TOL_MRY_PER_ATOM} mRy/atom)"
+        );
+        assert!(
+            diff_ha <= tol_ha,
+            "energy term {name}: got {got:e} Ha, reference {expected:e} Ha, diff {diff_ha:e} Ha ({diff_mry_atom:.6} mRy/atom) > {tol_ha:e} Ha ({SILICON_SCF_ENERGY_TOL_MRY_PER_ATOM} mRy/atom)"
+        );
+    };
+    compare("kin_smooth_pw", report.kinetic, committed_ref.kin_smooth_pw);
+    compare("nonlocal", report.nonlocal, committed_ref.nonlocal());
+    compare("kin", report.kinetic + report.nonlocal, committed_ref.kin);
+    compare("vloc", report.local, committed_ref.vloc);
+    compare("e_hartree", report.hartree, committed_ref.e_hartree);
+    compare("exc", report.xc, committed_ref.exc);
+    compare("ewald", report.ewald, committed_ref.ewald);
+    compare("eval_sum", report.band_sum, committed_ref.eval_sum);
+    compare("total", report.direct_total, committed_ref.total);
+
+    // Full out-of-tree SIRIUS `.ref` record when present: verify manifest
+    // consistency and compare the converged Kohn-Sham eigenvalues.
     if let Some(reference) = stored_reference() {
         let record = reference.record("energy-terms").unwrap();
-        let num_atoms = cell.atoms().len() as f64;
-        let tol = 1.0e-6 * num_atoms;
-        let compare = |name: &str, got: f64, expected: f64| {
-            let diff = (got - expected).abs();
-            eprintln!("SIRIUS {name}: got {got:.10}, ref {expected:.10}, diff {diff:.3e}");
+        for (name, committed) in [
+            ("kin_smooth_pw", committed_ref.kin_smooth_pw),
+            ("kin", committed_ref.kin),
+            ("vloc", committed_ref.vloc),
+            ("e_hartree", committed_ref.e_hartree),
+            ("exc", committed_ref.exc),
+            ("ewald", committed_ref.ewald),
+            ("eval_sum", committed_ref.eval_sum),
+            ("total", committed_ref.total),
+        ] {
+            let from_ref = record.scalar(name).unwrap();
             assert!(
-                diff <= tol,
-                "energy term {name}: got {got:e}, reference {expected:e}, diff {diff:e} > {tol:e}"
+                (from_ref - committed).abs() <= 1.0e-15 * committed.abs().max(1.0),
+                "committed manifest disagrees with stored .ref for {name}: manifest {committed:e}, .ref {from_ref:e}"
             );
-        };
-        compare(
-            "kin",
-            report.kinetic + report.nonlocal,
-            record.scalar("kin").unwrap(),
-        );
-        compare("vloc", report.local, record.scalar("vloc").unwrap());
-        compare(
-            "e_hartree",
-            report.hartree,
-            record.scalar("e_hartree").unwrap(),
-        );
-        compare("exc", report.xc, record.scalar("exc").unwrap());
-        compare("ewald", report.ewald, record.scalar("ewald").unwrap());
-        compare(
-            "eval_sum",
-            report.band_sum,
-            record.scalar("eval_sum").unwrap(),
-        );
-        compare(
-            "total",
-            report.direct_total,
-            record.scalar("total").unwrap(),
-        );
+        }
         let ref_bands = record
             .expect_f64_shape("band_energies", &[1, 1, 14])
             .unwrap();
@@ -744,7 +871,7 @@ fn scf_silicon() {
     let qe_total_ha = 0.5 * QE_TOTAL_ENERGY_RY;
     let qe_diff_mry_atom = (report.direct_total - qe_total_ha) * 2000.0 / cell.atoms().len() as f64;
     eprintln!(
-        "QE black-box total {:.10} Ha, tenro {:.10} Ha, difference {:.4} mRy/atom (target 0.01 mRy/atom)",
+        "QE black-box total {:.10} Ha, tenro {:.10} Ha, difference {:.4} mRy/atom (documented projector-cutoff offset on Si.pw-mt_fhi.UPF; QE comparison basis uses Si.pz-vbc.UPF)",
         qe_total_ha, report.direct_total, qe_diff_mry_atom
     );
 

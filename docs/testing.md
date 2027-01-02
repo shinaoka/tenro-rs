@@ -107,9 +107,23 @@ DFTK v0.8.2 (Julia 1.13.1, same 537 plane waves, 27^3 FFT grid, Gamma, fixed occ
 
 Between DFTK's original and cutoff-375 runs (only the projector cutoff index changes; `V_loc` and the mesh are identical) DFTK moves by (mRy/atom): kinetic +0.01720, nonlocal -0.00541, local -0.14808, one-electron -0.13629, Hartree +0.02394, XC -0.00533, Ewald 0, total -0.11768. Tenro is unchanged between those two runs because its truncated projector table is already identical (beta is zero beyond index 345). The local term therefore moves through the self-consistent density response to the projector change; the nonlocal term itself changes by only -0.00541 mRy/atom. At the 4x mesh with the cutoff at the same radius the two codes agree term by term to <= 2.1e-5 mRy/atom and in total to 1e-6 mRy/atom (~1.3e-9 Ha). With cutoff index 345 tenro approaches QE's limit only at first order in the mesh spacing; moving the cutoff out makes the codes agree at the common limit. DFTK agrees with QE (total 0.00027 mRy/atom) while tenro agrees with the stored SIRIUS 7.13 energy terms (total 0.0004 mRy/atom). Eigenvalues relative to the highest occupied level agree with QE within QE's 0.1 meV print precision (absolute offset about 0.27 meV).
 
-### Silicon SCF gate file (step 2a.8)
+### Silicon SCF comparison basis with QE, CI check and proposed tolerance (step 2a.8)
 
-The QE gate of the silicon SCF uses `Si.pz-vbc.UPF` (NC, no core correction, radial mesh 431, `l_max=1`, 2 projectors, local l=0; SHA-256 `e8d933754cd51c6bb4b2a809151f89e0647e53d878bab88d26e1b5a5d68d5217`). Settings: diamond primitive cell a = 5.43 Å (two Si atoms), ecutwfc 80 Ry / ecutrho 320 Ry, FFT 43^3, k mesh 1x1x1 Gamma, fixed occupations, 8 electrons, LDA-PW (QE `input_dft='PW'`). QE 7.6 (conda-forge `qe-7.6-mpi_openmpi_hdb26816_104`, black box) against tenro branch `t3.1-scf-silicon`, head `4c51b3b7`. Energies in Ha per two-atom cell; difference in mRy/atom:
+#### QE comparison basis and reference provenance
+
+The QE comparison basis for norm-conserving LDA silicon SCF uses `Si.pz-vbc.UPF` (NC, no core correction, radial mesh 431, `l_max=1`, 2 projectors, local `l=0`; SHA-256 `e8d933754cd51c6bb4b2a809151f89e0647e53d878bab88d26e1b5a5d68d5217`). Fixed settings: diamond primitive cell `a = 5.43 Å` (two Si atoms at `(0, 0, 0)` and `(1/4, 1/4, 1/4)`), `ecutwfc = 80 Ry` / `ecutrho = 320 Ry`, FFT `43^3`, k mesh `1x1x1` Gamma, fixed occupations, 8 electrons, LDA-PW (QE `input_dft='PW'`).
+
+`Si.pw-mt_fhi.UPF` (`si-nc-lda`, 25/100 Ry, `27^3` box) is not the QE comparison basis because its radial projector tables (`PP_BETA.1/2/3`, 495-point logarithmic mesh) end discontinuously at `cutoff_radius_index="345"` (nonzero at index 345, exact zeros from index 346 onward). Tenro and SIRIUS transform the projectors on the full radial mesh including that step, while QE and DFTK truncate at `cutoff_radius_index` and exclude it, causing the `-0.1065 mRy/atom` (`-0.106520 mRy/atom`) total-energy offset documented in the subsection above (issue #72 comments 8238899140 and 8239346337). Refining the radial mesh and moving the cutoff into the zero tail removes the offset (`+0.00001 mRy/atom` vs QE, `-0.000001 mRy/atom` vs DFTK).
+
+Reference values come from:
+
+- **QE 7.6** (black-box runs of conda-forge `qe-7.6-mpi_openmpi_hdb26816_104`; QE source is never read): `Si.pz-vbc.UPF` at 80/320 Ry (`43^3` box) and 50/200 Ry (`35^3` box), and `Si.pw-mt_fhi.UPF` at 25/100 Ry (`27^3` box); recorded on issue #72 (comments 8238899140, 8239346337 and 8242346243).
+- **SIRIUS 7.13.0** (commit `035af6f177f761aa2eb9fdb94b30921f9c0a6b2e`, step-0.6 component driver `stage2-gate-nc-lda` on `Si.pw-mt_fhi.UPF`, 25/100 Ry, `27^3` box, 1x1x1 Gamma, LDA-PW): full record out of tree (`~/work/tenro-ref/p68.3/stage2-gate-nc-lda/stage2-gate-nc-lda.ref`) and all converged energy terms committed in `reference/gate-case-manifest.tsv`.
+- **DFTK v0.8.2** (Julia 1.13.1, independent cross-check on `Si.pw-mt_fhi.UPF` at 25/100 Ry, `27^3` box, with `pseudo_type` changed `SL -> NC` and byte-identical numerical tables; issue #72 comments 8238899140 and 8239346337).
+
+#### Measured differences
+
+On the QE comparison basis (`Si.pz-vbc.UPF`, 80/320 Ry, `43^3` box, QE 7.6 black box against tenro branch `t3.1-scf-silicon`, head `4c51b3b7`; energies in Ha per two-atom cell, difference in mRy/atom; issue #72 comment 8238899140 Table 2 and comment 8242346243):
 
 | term | tenro | QE | tenro − QE (mRy/atom) |
 |---|---:|---:|---:|
@@ -119,7 +133,21 @@ The QE gate of the silicon SCF uses `Si.pz-vbc.UPF` (NC, no core correction, rad
 | Ewald | -8.3994718665 | -8.3994718650 | -0.000002 |
 | total | -7.2938588701 | -7.2938582750 | -0.000595 |
 
-Also checked at 50 Ry / 200 Ry, FFT 35^3 with the same conclusion: tenro − QE = -0.0006 mRy/atom, 17x below the 0.01 mRy/atom target. The numbers are recorded on issue #72 (comment 8238899140, Table 2); the cause of the `Si.pw-mt_fhi.UPF` offset is recorded in the subsection above and in #72 comment 8239346337.
+Also checked at 50 Ry / 200 Ry, FFT `35^3` with the same result: `tenro - QE = -0.0006 mRy/atom`.
+
+Summary of all equal-discretization cross-code total-energy and largest-term differences for diamond Si (2-atom cell; `1e-6 Ha/atom = 0.002 mRy/atom`):
+
+| Comparison | Dataset and settings | Total diff (mRy/atom) | Largest energy-term diff (mRy/atom) | Source |
+|---|---|---:|---:|---|
+| tenro − QE 7.6 | `Si.pz-vbc.UPF`, 80/320 Ry, `43^3` | -0.000595 (`-0.0006`) | one-electron -0.000682 | #72 comment 8238899140 Table 2, 8242346243 |
+| tenro − SIRIUS 7.13 | `Si.pw-mt_fhi.UPF`, 25/100 Ry, `27^3` (`stage2-gate-nc-lda`) | -0.000368 (`~0.0004`) | `eval_sum` -0.000520 (`e_hartree` -0.000217, `kin` -0.000195) | #72 comment 8238899140 Table 1, 8239346799, `reference/gate-case-manifest.tsv` |
+| DFTK v0.8.2 − QE 7.6 | `Si.pw-mt_fhi.UPF` (`SL -> NC`), 25/100 Ry, `27^3` | -0.000266 (`~0.00027`) | one-electron -0.000355 | #72 comment 8238899140 Table 1 |
+
+#### CI check and proposed tolerance (pending owner decision)
+
+- **CI check (`crates/tenro/tests/scf_silicon.rs`)**: runs in pull-request CI (`test (tenro)`, `msrv`, `no-mpi`, `mpi` in `.github/workflows/ci.yml`) and nightly CI (`.github/workflows/nightly.yml`) on the fast fixed `stage2-gate-nc-lda` input (`Si.pw-mt_fhi.UPF`, 25/100 Ry, `27^3` box, 1x1x1 Gamma, 2 atoms, fixed occupations, LDA-PW; dataset `si-nc-lda` fetched by `scripts/fetch-datasets.py`). It unconditionally loads the committed SIRIUS 7.13 energy values for `stage2-gate-nc-lda` from `reference/gate-case-manifest.tsv` and asserts the converged total energy (`direct_total`) and every reported energy term (`kin_smooth_pw`, `nonlocal`, `kin`, `vloc`, `e_hartree`, `exc`, `ewald`, `eval_sum`) within the proposed tolerance below (when the full out-of-tree `.ref` record is also present, it additionally verifies consistency with `.ref` and checks the eigenvalues within `1e-6 Ha`).
+- **Proposed tolerance (status: proposed, awaiting owner decision)**: **`0.002 mRy/atom`** (`= 1.0e-6 Ha/atom = 2.0e-6 Ha` per two-atom Si cell), used for both the silicon SCF CI assertions (`SILICON_SCF_ENERGY_TOL_MRY_PER_ATOM` in `crates/tenro/tests/scf_silicon.rs`) and the silicon SCF comparison basis against QE/SIRIUS.
+- **Reason**: Across all three equal-discretization silicon comparisons, total-energy differences are `0.000266 mRy/atom` (`DFTK - QE`), `0.000368 mRy/atom` (`tenro - SIRIUS`), and `0.000595 mRy/atom` (`tenro - QE` on `Si.pz-vbc.UPF`), and the largest individual energy-term differences are `0.000520 mRy/atom` (`eval_sum`, `tenro - SIRIUS`) and `0.000682 mRy/atom` (`one-electron`, `tenro - QE`). Setting the tolerance to `0.002 mRy/atom` (`1.0e-6 Ha/atom`) gives a `3.4x` margin on `tenro - QE` total energy (`2.9x` on its largest term), a `5.4x` margin on `tenro - SIRIUS` total energy (`3.8x` on `eval_sum`), and a `7.5x` margin on `DFTK - QE`. It matches the existing `1e-6 Ha/atom` SIRIUS energy-term target below (so no existing tolerance is weakened) while remaining `5x` tighter than the general `0.01 mRy/atom` QE total-energy target above (which remains unchanged). If the owner chooses a different number, updating the CI assertion is a one-line change to `SILICON_SCF_ENERGY_TOL_MRY_PER_ATOM`.
 
 ## Tolerances against SIRIUS for components (same input, same grids)
 
