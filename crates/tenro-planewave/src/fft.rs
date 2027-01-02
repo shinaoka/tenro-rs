@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tenferro_cpu::CpuEngine;
-use tenferro_fft::{FftExecutor, FftNorm, FftnOptions};
+use tenferro_fft::{FftExecutor, FftLines, FftNorm, FftnOptions};
 use tenferro_tensor::{
     Complex, Complex64, TensorViewMut, TensorWrite, TypedTensor, TypedTensorViewMut,
 };
@@ -70,6 +70,11 @@ impl<T: WaveScalar> WorkerSlot<T> {
     }
 }
 
+struct SlotLineOpts {
+    g_to_r: FftnOptions,
+    r_to_g: FftnOptions,
+}
+
 /// One-rank variant (a) wavefunction FFT: whole FFTs of distributed bands, one
 /// thread team over bands, `batch_size` bands per batch/thread.
 pub struct WavefunctionFft<T: WaveScalar> {
@@ -81,6 +86,8 @@ pub struct WavefunctionFft<T: WaveScalar> {
     batch_size: usize,
     threads: usize,
     opts: FftnOptions,
+    line_opts: BTreeMap<KsId, SlotLineOpts>,
+    line_selective: bool,
     workers: Vec<WorkerSlot<T>>,
     batches: Vec<BatchDesc>,
     shares: Vec<usize>,
@@ -151,6 +158,29 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         let opts = FftnOptions::default()
             .axes(vec![0, 1, 2])
             .norm(FftNorm::Forward);
+        let n0 = coarse.dims()[0];
+        let mut line_opts = BTreeMap::new();
+        for id in &slots {
+            let map = map_table
+                .get(id)
+                .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+            let mut sticks: Vec<usize> = map
+                .box_indices()
+                .iter()
+                .map(|&box_index| box_index / n0)
+                .collect();
+            sticks.sort_unstable();
+            sticks.dedup();
+            let g_to_r = FftnOptions::default()
+                .axes(vec![0, 1, 2])
+                .norm(FftNorm::Forward)
+                .lines(Some(FftLines::nonzero_input(sticks.clone())));
+            let r_to_g = FftnOptions::default()
+                .axes(vec![2, 1, 0])
+                .norm(FftNorm::Forward)
+                .lines(Some(FftLines::needed_output(sticks)));
+            line_opts.insert(*id, SlotLineOpts { g_to_r, r_to_g });
+        }
         let threads = engine.num_threads().max(1);
         let box_capacity = coarse
             .len()
@@ -173,10 +203,24 @@ impl<T: WaveScalar> WavefunctionFft<T> {
             batch_size,
             threads,
             opts,
+            line_opts,
+            line_selective: true,
             workers,
             batches: Vec::new(),
             shares: vec![1usize; threads],
         })
+    }
+
+    /// Enable or disable line-selective FFT in [`Self::apply_local`].
+    ///
+    /// Enabled by default. Disabling falls back to transforming the full box.
+    pub fn set_line_selective(&mut self, enabled: bool) {
+        self.line_selective = enabled;
+    }
+
+    /// Whether [`Self::apply_local`] uses line-selective FFTs.
+    pub fn line_selective(&self) -> bool {
+        self.line_selective
     }
 
     /// Coarse box.
@@ -383,6 +427,8 @@ impl<T: WaveScalar> WavefunctionFft<T> {
             g_map,
             maps,
             opts,
+            line_opts,
+            line_selective,
             workers,
             batches,
             shares,
@@ -394,6 +440,9 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         let shares_ref: &[usize] = &shares[..tasks];
         let worker_slots = &mut workers[..tasks];
         let maps_ref: &BTreeMap<KsId, Arc<SphereBoxMap>> = maps;
+        let opts_ref: &FftnOptions = opts;
+        let line_opts_ref: &BTreeMap<KsId, SlotLineOpts> = line_opts;
+        let use_line_selective = *line_selective;
         let batches_ref: &[BatchDesc] = batches;
         let block_slots_ref: &[KsId] = block_slots;
         let g_map_ref: &GMap = g_map.as_ref();
@@ -413,6 +462,14 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                             let map = maps_ref
                                 .get(&id)
                                 .ok_or(PlanewaveError::MissingKsId { id })?;
+                            let (g_to_r_opts, r_to_g_opts) = if use_line_selective {
+                                let slot_line = line_opts_ref
+                                    .get(&id)
+                                    .ok_or(PlanewaveError::MissingKsId { id })?;
+                                (&slot_line.g_to_r, &slot_line.r_to_g)
+                            } else {
+                                (opts_ref, opts_ref)
+                            };
                             let spin = id.spin;
                             let n_g_local = n_g[slot_index];
                             let count = batch.count;
@@ -451,7 +508,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                 &mut slot.engine,
                                 &shape,
                                 &mut slot.box_buf[..needed],
-                                opts,
+                                g_to_r_opts,
                             )?;
                             if let Some(start) = stage_start {
                                 stage_ns[STAGE_FFT_FORWARD] += start.elapsed().as_nanos() as u64;
@@ -514,7 +571,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                 &mut slot.engine,
                                 &shape,
                                 &mut slot.box_buf[..needed],
-                                opts,
+                                r_to_g_opts,
                             )?;
                             if let Some(start) = stage_start {
                                 stage_ns[STAGE_FFT_BACKWARD] += start.elapsed().as_nanos() as u64;
