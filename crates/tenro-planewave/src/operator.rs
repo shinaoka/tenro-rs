@@ -568,7 +568,7 @@ impl<T: WaveScalar> PlaneWaveOperator<T> {
     /// PAW species, or remove it with `None` (`S = 1`).
     ///
     /// `q_blocks[atom]` has the layout of the `D` blocks of [`Self::new`] (see
-    /// [`crate::overlap_blocks`]); `q` does not depend on the spin. The
+    /// [`crate::AugmentationIntegrals::overlap_blocks`]); `q` does not depend on the spin. The
     /// projections `B^H psi` are formed once per [`BlockOperator::apply`] and
     /// used for both `H` and `S`.
     ///
@@ -970,10 +970,12 @@ impl<T: WaveScalar> GatherLocal<T> {
             let counts: Vec<usize> = (0..psi.slots().len())
                 .map(|slot| psi.band_local(slot))
                 .collect();
-            let band_map = match self.mode {
-                GSphere::Full => BandMap::block_cyclic(&counts, &self.serial_grid, 1, false)?,
-                GSphere::RealGamma => BandMap::block_cyclic(&counts, &self.serial_grid, 2, true)?,
+            let (block_size, gamma_pairs) = match self.mode {
+                GSphere::Full => (1, false),
+                GSphere::RealGamma => (2, true),
             };
+            let band_map =
+                BandMap::block_cyclic(&counts, &self.serial_grid, block_size, gamma_pairs)?;
             let serial_in = WaveBlock::zeros(
                 psi.slots().to_vec(),
                 self.mode,

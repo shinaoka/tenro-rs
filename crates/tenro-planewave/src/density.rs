@@ -259,11 +259,6 @@ impl<T: WaveScalar> Density<T> {
     }
 
     fn validate_block(&self, psi: &WaveBlock<T>) -> Result<(), PlanewaveError> {
-        if psi.sphere() == GSphere::RealGamma {
-            return Err(PlanewaveError::Unsupported {
-                what: "RealGamma density (step 2b.2)",
-            });
-        }
         if psi.slots() != self.slots.as_slice() {
             return Err(PlanewaveError::IncompatibleBlocks { what: "slots" });
         }
@@ -533,16 +528,26 @@ impl<T: WaveScalar> GatherState<T> {
         let rebuild = match &self.serial_block {
             Some(block) => {
                 block.spinor() != spinor
+                    || block.sphere() != psi.sphere()
                     || block.slots() != self.slots.as_slice()
                     || (0..slots_len).any(|slot| block.band_local(slot) != self.local_counts[slot])
             }
             None => true,
         };
         if rebuild {
-            let band_map = BandMap::block_cyclic(&self.local_counts, &self.serial_grid, 1, false)?;
+            let (block_size, gamma_pairs) = match psi.sphere() {
+                GSphere::Full => (1, false),
+                GSphere::RealGamma => (2, true),
+            };
+            let band_map = BandMap::block_cyclic(
+                &self.local_counts,
+                &self.serial_grid,
+                block_size,
+                gamma_pairs,
+            )?;
             let block = WaveBlock::zeros(
                 self.slots.clone(),
-                GSphere::Full,
+                psi.sphere(),
                 spinor,
                 Arc::clone(&self.serial_grid),
                 Arc::clone(&self.serial_g_map),
