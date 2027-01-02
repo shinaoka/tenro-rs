@@ -21,6 +21,7 @@ pub mod eigen_bridge;
 pub mod error;
 pub mod fft;
 pub mod fields;
+mod nonlocal;
 pub mod operator;
 pub mod potential;
 mod scalar;
