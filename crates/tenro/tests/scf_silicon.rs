@@ -52,8 +52,8 @@ const SOLVER_SUBSPACE: usize = 32;
 /// (`docs/testing.md`).
 const QE_TOTAL_ENERGY_RY: f64 = -14.61337023;
 
-/// Proposed tolerance (mRy/atom) for the silicon SCF total energy and energy
-/// terms against the stored reference (pending owner decision; see
+/// Tolerance (mRy/atom) for the silicon SCF total energy and energy terms
+/// against the stored reference, approved by the owner on 2027-01-02 (see
 /// `docs/testing.md`). `0.002 mRy/atom` equals `1.0e-6 Ha/atom` (`2.0e-6 Ha`
 /// for the two-atom diamond Si cell).
 const SILICON_SCF_ENERGY_TOL_MRY_PER_ATOM: f64 = 0.002;
