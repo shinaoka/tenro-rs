@@ -1050,7 +1050,8 @@ fn projector_table_typed_errors() {
     let gamma = Arc::new(Sphere::new([0.0, 0.0, 0.0], 1.0, GSphere::RealGamma, &cell).unwrap());
     let gamma_entries = vec![(id, Arc::clone(&gamma))];
     let gamma_map = Arc::new(GMap::partition(&gamma_entries, &grid).unwrap());
-    let err = ProjectorTable::new(
+    // Projectors on the half sphere are those of the full sphere at the stored G.
+    let half = ProjectorTable::new(
         &cell,
         std::slice::from_ref(&species),
         Arc::clone(&grid),
@@ -1059,8 +1060,33 @@ fn projector_table_typed_errors() {
         1,
         2.0,
     )
-    .unwrap_err();
-    assert!(matches!(err, PlanewaveError::Unsupported { .. }));
+    .unwrap();
+    let full = Arc::new(Sphere::new([0.0, 0.0, 0.0], 1.0, GSphere::Full, &cell).unwrap());
+    let full_entries = vec![(id, Arc::clone(&full))];
+    let full_map = Arc::new(GMap::partition(&full_entries, &grid).unwrap());
+    let whole = ProjectorTable::new(
+        &cell,
+        std::slice::from_ref(&species),
+        Arc::clone(&grid),
+        full_map,
+        &full_entries,
+        1,
+        2.0,
+    )
+    .unwrap();
+    let (mut half, mut whole) = (half.chunks(), whole.chunks());
+    while let Some(chunk) = half.next_chunk().unwrap() {
+        let reference = whole.next_chunk().unwrap().unwrap();
+        for (row, g) in gamma.g_vecs().iter().enumerate() {
+            let full_row = full.g_vecs().iter().position(|other| other == g).unwrap();
+            for column in 0..chunk.n_projectors() {
+                assert_eq!(
+                    chunk.value(0, row, column).unwrap(),
+                    reference.value(0, full_row, column).unwrap()
+                );
+            }
+        }
+    }
 
     let bad_cell = cell_with_atoms(
         [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],

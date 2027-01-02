@@ -24,8 +24,9 @@ use crate::eigen::types::{GSphere, KsId, RitzValues, SubspaceBlock, Tensor, Wave
 pub type SharedEngine = Rc<RefCell<CpuEngine>>;
 
 fn reject_real_gamma(sphere: GSphere, context: &'static str) -> Result<()> {
-    // The half sphere needs the weighted real inner product (step 2b.2); the
-    // plain complex product of the stored rows would be silently wrong.
+    // The half sphere needs the weighted real inner product, which this metric
+    // does not have; the plain complex product of the stored rows would be
+    // silently wrong.
     match sphere {
         GSphere::Full => Ok(()),
         GSphere::RealGamma => Err(EigenError::Unsupported {

@@ -20,8 +20,9 @@ use tenro_crystal::{Atom, Cell};
 use tenro_planewave::atoms::ProjectorTable;
 use tenro_planewave::eigen::SharedEngine;
 use tenro_planewave::{
-    BandMap, BlockOperator, FftBox, GMap, GSphere, KsId, PlaneWaveOperator, ProcessGrid, Sphere,
-    SphereBoxMap, WaveBlock,
+    AugmentationIntegrals, BandMap, BlockOperator, DenseLayout, Density, FftBox, GField, GMap,
+    GSphere, KsId, PlaneWaveOperator, ProcessGrid, RealField, Sphere, SphereBoxMap, WaveBlock,
+    ionic_d_blocks,
 };
 
 struct CountingAllocator;
@@ -822,6 +823,187 @@ fn operator_apply_uneven_projector_chunks_does_not_allocate_after_warmup() {
         assert_eq!(
             allocations, 0,
             "{threads}-thread apply with uneven projector chunks allocated after warm-up"
+        );
+    }
+}
+
+#[test]
+fn h_and_s_in_both_sphere_modes_do_not_allocate_after_warmup() {
+    // H and S with an overlap metric, on full and half spheres, in the
+    // band-parallel and the G-row split path; also both diagonals, the D update,
+    // the density and the augmentation integrals of an SCF step.
+    let species = [species_18_projectors(), synthetic::ultrasoft().unwrap()];
+    let basis_of = |index: usize| -> usize {
+        species[index]
+            .projectors
+            .iter()
+            .map(|channel| 2 * channel.l + 1)
+            .sum()
+    };
+    let symmetric = |n: usize, seed: u64| -> Vec<Complex64> {
+        hermitian(n, seed)
+            .iter()
+            .map(|value| Complex64::new(value.re, 0.0))
+            .collect()
+    };
+    let slot = KsId { k: 0, spin: 0 };
+    let grid = ProcessGrid::serial();
+    // (atoms, cutoff, box, bands, threads, G-row split)
+    for (n_atoms, cutoff, n, n_bands, threads, split) in [
+        (4usize, 2.0, 12usize, 5usize, 1usize, false),
+        (4, 2.0, 12, 7, 4, false),
+        (20, 15.0, 30, 3, 4, true),
+    ] {
+        let atoms: Vec<usize> = (0..n_atoms)
+            .map(|atom| usize::from(atom % 4 == 3))
+            .collect();
+        let cell = Cell::new(
+            [[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 9.0]],
+            atoms
+                .iter()
+                .enumerate()
+                .map(|(atom, &index)| {
+                    let x = atom as f64 / n_atoms as f64;
+                    Atom::new([x, (3.0 * x).fract(), (5.0 * x).fract()], index).unwrap()
+                })
+                .collect(),
+        )
+        .unwrap();
+        let coarse = FftBox::new([n, n, n]).unwrap();
+        let d: Vec<Vec<Complex64>> = atoms
+            .iter()
+            .enumerate()
+            .map(|(atom, &index)| symmetric(basis_of(index), 501 + atom as u64))
+            .collect();
+        let q: Vec<Vec<Complex64>> = atoms
+            .iter()
+            .enumerate()
+            .map(|(atom, &index)| symmetric(basis_of(index), 601 + atom as u64))
+            .collect();
+        for mode in [GSphere::Full, GSphere::RealGamma] {
+            let sphere = Arc::new(Sphere::new([0.0; 3], cutoff, mode, &cell).unwrap());
+            let entries = vec![(slot, Arc::clone(&sphere))];
+            let g_map = Arc::new(GMap::partition(&entries, &grid).unwrap());
+            let map = Arc::new(SphereBoxMap::coarse(Arc::clone(&sphere), coarse).unwrap());
+            let table = ProjectorTable::new(
+                &cell,
+                &species,
+                Arc::clone(&grid),
+                Arc::clone(&g_map),
+                &entries,
+                3,
+                6.0,
+            )
+            .unwrap();
+            let engine = if threads == 1 {
+                CpuEngine::serial()
+            } else {
+                let pool = tenferro_cpu::Pool::builder()
+                    .threads(threads)
+                    .build()
+                    .unwrap();
+                CpuEngine::try_new(pool).unwrap()
+            };
+            let mut operator = PlaneWaveOperator::new(
+                engine,
+                coarse,
+                &cell,
+                1,
+                potential(coarse),
+                table,
+                vec![(slot, Arc::clone(&map))],
+                d.clone(),
+                1,
+            )
+            .unwrap();
+            operator.set_overlap(Some(&q)).unwrap();
+            let shared = operator.engine();
+            let bands =
+                BandMap::block_cyclic(&[n_bands], &grid, 2, mode == GSphere::RealGamma).unwrap();
+            let zeros = || {
+                WaveBlock::<f64>::zeros(
+                    vec![slot],
+                    mode,
+                    1,
+                    Arc::clone(&grid),
+                    Arc::clone(&g_map),
+                    bands.clone(),
+                )
+                .unwrap()
+            };
+            let (mut psi, mut h, mut s) = (zeros(), zeros(), zeros());
+            let mut rng = 0x2b02u64;
+            for value in psi.data_mut() {
+                *value = random_complex(&mut rng);
+            }
+            let diagonal = || {
+                TypedTensor::from_vec_col_major([sphere.len(), 1, 1], vec![0.0f64; sphere.len()])
+                    .unwrap()
+            };
+            let (mut h_diag, mut s_diag) = (diagonal(), diagonal());
+            let mut plan = Density::new(
+                &mut shared.borrow_mut(),
+                cell.volume(),
+                coarse,
+                coarse,
+                DenseLayout::serial(),
+                Arc::clone(&grid),
+                vec![slot],
+                Arc::clone(&g_map),
+                vec![(slot, map)],
+                1,
+            )
+            .unwrap();
+            let mut rho = RealField::zeros(coarse, 1).unwrap();
+            let weights = vec![vec![1.0; n_bands]];
+            let what = format!("{mode:?}, {threads} threads, split {split}");
+            for round in 0..3 {
+                let measured = measure_with_engine(&shared, || {
+                    operator.apply(&psi, &mut h, Some(&mut s)).unwrap();
+                });
+                assert!(round < 2 || measured == 0, "H and S ({what}): {measured}");
+                #[cfg(debug_assertions)]
+                assert_eq!(operator.nonlocal_g_row_split_taken(), split, "{what}");
+                let measured = measure_with_engine(&shared, || {
+                    operator.update_d_blocks(&d).unwrap();
+                    operator
+                        .diagonals(&[slot], &mut h_diag, Some(&mut s_diag))
+                        .unwrap();
+                });
+                assert!(
+                    round < 2 || measured == 0,
+                    "D update, diagonals ({what}): {measured}"
+                );
+                let measured = measure_with_engine(&shared, || {
+                    plan.compute_coarse(&mut shared.borrow_mut(), &psi, &weights, &mut rho)
+                        .unwrap();
+                });
+                assert!(round < 2 || measured == 0, "density ({what}): {measured}");
+            }
+        }
+    }
+
+    let species = [synthetic::ultrasoft().unwrap()];
+    let cell = Cell::new(
+        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]],
+        vec![Atom::new([0.1, 0.2, 0.3], 0).unwrap()],
+    )
+    .unwrap();
+    let sphere = Arc::new(Sphere::density(8.0, &cell).unwrap());
+    let mut field = GField::zeros(Arc::clone(&sphere), 1).unwrap();
+    field.data_mut()[sphere.g0_index().unwrap()] = Complex64::new(0.3, 0.0);
+    let mut augmentation = AugmentationIntegrals::new(&cell, &species, 4.1).unwrap();
+    let mut d = ionic_d_blocks(&cell, &species, 1).unwrap();
+    let mut engine = CpuEngine::serial();
+    for round in 0..3 {
+        let measured = measure(|| {
+            augmentation
+                .add_potential_integrals(&mut engine, &field, 1, &mut d)
+                .unwrap();
+        });
+        assert!(
+            round < 2 || measured == 0,
+            "augmentation integrals: {measured}"
         );
     }
 }

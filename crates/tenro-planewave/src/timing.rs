@@ -29,7 +29,9 @@ pub(crate) const STAGE_NONLOCAL_BACK_PROJECTION: usize = 2;
 /// into `P` and write-back into `H ψ`). They do not include the `P_G > 1`
 /// column reduction and its packing/unpacking or thread fork/join overhead,
 /// which remain inside `nonlocal_ns`. They are not added on top of
-/// `nonlocal_ns` in [`Self::sum_ns`].
+/// `nonlocal_ns` in [`Self::sum_ns`]. When `S ψ` is requested from an operator
+/// with an overlap metric, `X = q P` counts as `nonlocal_d_ns` and
+/// `S ψ += B X` as `nonlocal_back_projection_ns`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageTimings {
     /// Gather of the sphere coefficients into the coarse box.

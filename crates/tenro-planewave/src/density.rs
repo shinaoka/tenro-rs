@@ -4,8 +4,9 @@
 //! zero-padded to the dense box through [`BoxMap`].  The occupations are the
 //! integration weights `F = w_k f` returned by `tenro-scf-tools`; `f` already
 //! contains the spin degeneracy, so no further factor of two is applied.
-//! Augmentation charge, occupation matrices, symmetrization and the RealGamma
-//! mode belong to later steps.
+//! Real orbitals on the half sphere at Gamma are transformed two per box.
+//! Augmentation charge, occupation matrices and symmetrization belong to later
+//! steps.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
