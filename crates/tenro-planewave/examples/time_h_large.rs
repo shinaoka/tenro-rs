@@ -41,8 +41,9 @@
 //! `--overlap` applies `H` and `S` together, with the overlap `q_ij` of the
 //! dataset (the counterpart of the `hs_*_ms` rows of the SIRIUS driver).
 //! `--gamma` stores real orbitals on the half sphere at Gamma. `--bands N`
-//! replaces the 640 bands. Each option adds its own output line and leaves the
-//! default output unchanged.
+//! replaces the 640 bands. `--overlap` and `--gamma` each add an output line;
+//! `--bands` changes the value of the existing `bands` line. Without these
+//! options the output is unchanged.
 #![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -417,6 +418,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = 0x5eed_1234u64;
     for value in psi.data_mut() {
         *value = Complex64::new(lcg(&mut rng), lcg(&mut rng));
+    }
+    if gamma {
+        // The G = 0 coefficient of a real orbital is real.
+        let g0 = sphere
+            .g0_index()
+            .ok_or("the half sphere must contain G = 0")?;
+        for band in psi.data_mut().chunks_exact_mut(sphere.len()) {
+            band[g0].im = 0.0;
+        }
     }
     let mut h = WaveBlock::<f64>::zeros(
         vec![slot],

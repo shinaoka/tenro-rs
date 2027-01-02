@@ -936,6 +936,13 @@ fn h_and_s_in_both_sphere_modes_do_not_allocate_after_warmup() {
             for value in psi.data_mut() {
                 *value = random_complex(&mut rng);
             }
+            if mode == GSphere::RealGamma {
+                // The G = 0 coefficient of a real orbital is real.
+                let g0 = sphere.g0_index().unwrap();
+                for band in psi.data_mut().chunks_exact_mut(sphere.len()) {
+                    band[g0].im = 0.0;
+                }
+            }
             let diagonal = || {
                 TypedTensor::from_vec_col_major([sphere.len(), 1, 1], vec![0.0f64; sphere.len()])
                     .unwrap()

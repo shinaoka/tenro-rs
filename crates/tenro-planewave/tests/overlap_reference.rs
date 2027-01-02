@@ -2,7 +2,8 @@
 //! cells against the stored SIRIUS records (step 2b.2).
 //!
 //! The records live outside the repository (`reference/README.md`); without
-//! them, or without the datasets, the tests print a message and pass.
+//! them, or without the datasets, the tests print a message and pass. With
+//! `TENRO_REFERENCE_DIR` set, a missing record or dataset is a failure.
 
 mod common;
 
@@ -26,6 +27,17 @@ use tenro_planewave::{
 const COMPONENT: f64 = 1.0e-6;
 /// Tolerance of eigenvalues in hartree (`docs/testing.md`).
 const EIGENVALUE: f64 = 1.0e-6;
+/// Limit of `||H psi - e S psi||` of a stored orbital in hartree.
+///
+/// The stored orbitals come from a last Davidson run that stops when no
+/// eigenvalue, of occupied or empty bands, changes by more than
+/// `step_iter_solver_tolerance = 1e-12` Ha. With the residual `r`, such a change
+/// is `r^H (H - e S)^-1 r >= |r|^2 / w`, where `w` is the largest value of
+/// `H - e S`, about the kinetic cutoff `gk_cutoff^2 / 2 = 12.5` Ha. So the
+/// records fix the residual only to `sqrt(1e-12 * 12.5) = 3.5e-6` Ha. The
+/// differences of `q` and `D` (1e-8) are far below that. The test checks that
+/// the two numbers of the record still support this limit.
+const RESIDUAL: f64 = 3.6e-6;
 
 const ID: KsId = KsId { k: 0, spin: 0 };
 
@@ -197,6 +209,17 @@ fn check(actual: impl Iterator<Item = Complex64>, expected: &[Complex64], what: 
     );
 }
 
+/// Largest residual norm; every one must be finite and within [`RESIDUAL`].
+fn check_residuals(norms_sq: &[f64], what: &str) -> f64 {
+    let mut worst = 0.0f64;
+    for (band, norm) in norms_sq.iter().map(|value| value.sqrt()).enumerate() {
+        // A NaN fails this comparison, but would be lost in `f64::max`.
+        assert!(norm <= RESIDUAL, "{what}, band {band}: residual {norm:e}");
+        worst = worst.max(norm);
+    }
+    worst
+}
+
 fn complex(values: &[f64]) -> Vec<Complex64> {
     values
         .iter()
@@ -309,6 +332,15 @@ fn stored_wavefunctions_are_s_orthonormal_eigenvectors() {
             .expect_f64_shape("band_energies", &[1, 1, n_bands])
             .unwrap();
         let gk = record.scalar("gk_cutoff").unwrap();
+        let step = case
+            .record("scf-step")
+            .scalar("step_iter_solver_tolerance")
+            .unwrap();
+        assert!(
+            (step * 0.5 * gk * gk).sqrt() <= RESIDUAL,
+            "{}: the record is converged to {step:e} Ha only",
+            case.name
+        );
         let sphere =
             Arc::new(Sphere::new([0.0; 3], 0.5 * gk * gk, GSphere::Full, &case.cell).unwrap());
         let n_g = sphere.len();
@@ -416,7 +448,8 @@ fn stored_wavefunctions_are_s_orthonormal_eigenvectors() {
                 worst_h = worst_h.max((h[i + n_bands * j] - delta * energies[j]).norm());
             }
         }
-        let worst_residual = residuals.iter().copied().fold(0.0, f64::max).sqrt();
+        assert_eq!(residuals.len(), n_bands, "{}", case.name);
+        let worst_residual = check_residuals(&residuals, case.name);
         eprintln!(
             "{}: <psi|S|psi> - 1 {worst_s:e}, <psi|H|psi> - e {worst_h:e} Ha, residual norm {worst_residual:e}",
             case.name
@@ -452,7 +485,9 @@ fn stored_wavefunctions_are_s_orthonormal_eigenvectors() {
         for (a, b) in full.2.iter().zip(&gamma.2) {
             worst = worst.max((a.sqrt() - b.sqrt()).abs());
         }
-        let worst_real = gamma.2.iter().copied().fold(0.0, f64::max).sqrt();
+        assert_eq!(gamma.2.len(), 2 * n_bands, "{}", case.name);
+        check_residuals(&full.2, &format!("{}: real parts, full sphere", case.name));
+        let worst_real = check_residuals(&gamma.2, &format!("{}: real Gamma", case.name));
         eprintln!(
             "{}: real Gamma against full sphere {worst:e}, residual norm {worst_real:e}",
             case.name

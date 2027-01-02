@@ -47,6 +47,11 @@ pub fn stored_reference(case: &str) -> Option<ReferenceFile> {
 
 pub fn stored_species(filename: &str) -> Option<Species> {
     let Some(path) = dataset::test_file(filename).expect("dataset lookup") else {
+        let required = reference_dir().is_some_and(|(_, required)| required);
+        assert!(
+            !required,
+            "TENRO_REFERENCE_DIR is set, but dataset {filename} is missing"
+        );
         eprintln!("skipping: dataset {filename} is missing");
         return None;
     };
