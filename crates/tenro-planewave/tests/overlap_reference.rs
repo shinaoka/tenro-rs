@@ -29,14 +29,18 @@ const COMPONENT: f64 = 1.0e-6;
 const EIGENVALUE: f64 = 1.0e-6;
 /// Limit of `||H psi - e S psi||` of a stored orbital in hartree.
 ///
-/// The stored orbitals come from a last Davidson run that stops when no
-/// eigenvalue, of occupied or empty bands, changes by more than
-/// `step_iter_solver_tolerance = 1e-12` Ha. With the residual `r`, such a change
-/// is `r^H (H - e S)^-1 r >= |r|^2 / w`, where `w` is the largest value of
-/// `H - e S`, about the kinetic cutoff `gk_cutoff^2 / 2 = 12.5` Ha. So the
-/// records fix the residual only to `sqrt(1e-12 * 12.5) = 3.5e-6` Ha. The
-/// differences of `q` and `D` (1e-8) are far below that. The test checks that
-/// the two numbers of the record still support this limit.
+/// This is a regression threshold for the stored records, not a derived bound.
+/// The largest residuals measured on the full sphere / at real Gamma are
+/// 7.31e-7 / 6.90e-7 Ha (ultrasoft) and 8.61e-7 / 8.58e-7 Ha (PAW).
+///
+/// The size is plausible for the convergence of the records. Their last Davidson
+/// run stops when no eigenvalue changes by more than
+/// `step_iter_solver_tolerance = 1e-12` Ha. With the kinetic cutoff
+/// `gk_cutoff^2 / 2 = 12.5` Ha as the energy scale of `H - e S`, this
+/// corresponds to residuals of the order of `sqrt(1e-12 * 12.5) = 3.5e-6` Ha.
+/// That is a scale estimate only: `H - e S` is indefinite for the higher bands,
+/// and the cutoff is not an upper bound of it. The test checks that the two
+/// numbers of the record still give this scale.
 const RESIDUAL: f64 = 3.6e-6;
 
 const ID: KsId = KsId { k: 0, spin: 0 };
@@ -63,7 +67,11 @@ fn cases() -> Vec<Case> {
         ("us", "Si.pz-n-rrkjus_psl.0.1.UPF"),
         ("paw", "Si.pz-n-kjpaw_psl.0.1.UPF"),
     ] {
-        let (Some(file), Some(species)) = (stored_reference(name), stored_species(dataset)) else {
+        // The dataset is needed, and in CI required, only where a record exists.
+        let Some(file) = stored_reference(name) else {
+            continue;
+        };
+        let Some(species) = stored_species(dataset) else {
             continue;
         };
         let record = file.record("d-operator").unwrap();
@@ -189,20 +197,34 @@ impl Case {
     }
 }
 
+/// Largest of `values`; every one must be finite.
+///
+/// `f64::max` drops a NaN, and an infinite scale would accept any difference.
+fn largest(values: impl IntoIterator<Item = f64>, what: &str) -> f64 {
+    let mut worst = 0.0f64;
+    for (index, value) in values.into_iter().enumerate() {
+        assert!(value.is_finite(), "{what}, element {index}: {value:e}");
+        worst = worst.max(value);
+    }
+    worst
+}
+
 /// Largest difference relative to the largest reference element.
 fn check(actual: impl Iterator<Item = Complex64>, expected: &[Complex64], what: &str) {
-    let scale = expected
-        .iter()
-        .map(|value| value.norm())
-        .fold(0.0, f64::max);
-    let mut worst = 0.0f64;
-    let mut count = 0;
-    for (value, reference) in actual.zip(expected) {
-        worst = worst.max((value - reference).norm());
-        count += 1;
-    }
-    assert_eq!(count, expected.len(), "{what}");
-    eprintln!("{what}: largest difference {:e} of {scale:e}", worst);
+    let actual: Vec<Complex64> = actual.collect();
+    assert_eq!(actual.len(), expected.len(), "{what}");
+    let scale = largest(
+        expected.iter().map(|value| value.norm()),
+        &format!("{what}, reference"),
+    );
+    let worst = largest(
+        actual
+            .iter()
+            .zip(expected)
+            .map(|(value, reference)| (value - reference).norm()),
+        &format!("{what}, difference"),
+    );
+    eprintln!("{what}: largest difference {worst:e} of {scale:e}");
     assert!(
         scale > 0.0 && worst <= COMPONENT * scale,
         "{what}: {worst:e} of {scale:e}"
@@ -440,14 +462,27 @@ fn stored_wavefunctions_are_s_orthonormal_eigenvectors() {
         };
 
         let (h, s, residuals) = run(GSphere::Full, n_bands, &coefficient, &|band| energies[band]);
-        let (mut worst_s, mut worst_h) = (0.0f64, 0.0f64);
-        for j in 0..n_bands {
-            for i in 0..n_bands {
-                let delta = if i == j { 1.0 } else { 0.0 };
-                worst_s = worst_s.max((s[i + n_bands * j] - delta).norm());
-                worst_h = worst_h.max((h[i + n_bands * j] - delta * energies[j]).norm());
+        assert_eq!(s.len(), n_bands * n_bands, "{}", case.name);
+        assert_eq!(h.len(), n_bands * n_bands, "{}", case.name);
+        let delta = |index: usize| {
+            if index % n_bands == index / n_bands {
+                1.0
+            } else {
+                0.0
             }
-        }
+        };
+        let worst_s = largest(
+            s.iter()
+                .enumerate()
+                .map(|(index, value)| (value - delta(index)).norm()),
+            &format!("{}: <psi|S|psi> - 1", case.name),
+        );
+        let worst_h = largest(
+            h.iter()
+                .enumerate()
+                .map(|(index, value)| (value - delta(index) * energies[index / n_bands]).norm()),
+            &format!("{}: <psi|H|psi> - e", case.name),
+        );
         assert_eq!(residuals.len(), n_bands, "{}", case.name);
         let worst_residual = check_residuals(&residuals, case.name);
         eprintln!(
@@ -473,18 +508,24 @@ fn stored_wavefunctions_are_s_orthonormal_eigenvectors() {
         let energy = |band: usize| energies[band / 2];
         let full = run(GSphere::Full, 2 * n_bands, &part, &energy);
         let gamma = run(GSphere::RealGamma, 2 * n_bands, &part, &energy);
-        let mut worst = 0.0f64;
-        for (a, b) in full
+        assert_eq!(full.0.len(), gamma.0.len(), "{}", case.name);
+        assert_eq!(full.1.len(), gamma.1.len(), "{}", case.name);
+        assert_eq!(full.2.len(), gamma.2.len(), "{}", case.name);
+        let matrices = full
             .0
             .iter()
             .zip(&gamma.0)
             .chain(full.1.iter().zip(&gamma.1))
-        {
-            worst = worst.max((a - b).norm());
-        }
-        for (a, b) in full.2.iter().zip(&gamma.2) {
-            worst = worst.max((a.sqrt() - b.sqrt()).abs());
-        }
+            .map(|(a, b)| (a - b).norm());
+        let norms = full
+            .2
+            .iter()
+            .zip(&gamma.2)
+            .map(|(a, b)| (a.sqrt() - b.sqrt()).abs());
+        let worst = largest(
+            matrices.chain(norms),
+            &format!("{}: real Gamma against full sphere", case.name),
+        );
         assert_eq!(gamma.2.len(), 2 * n_bands, "{}", case.name);
         check_residuals(&full.2, &format!("{}: real parts, full sphere", case.name));
         let worst_real = check_residuals(&gamma.2, &format!("{}: real Gamma", case.name));
