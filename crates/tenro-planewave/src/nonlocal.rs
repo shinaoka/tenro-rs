@@ -1615,7 +1615,6 @@ impl<E: NonlocalElem> Nonlocal<E> {
             };
             worker.err = result.err();
         })?;
-        drop(task_slots);
         first_error(workers)
     }
 

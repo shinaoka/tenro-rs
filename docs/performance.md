@@ -423,6 +423,17 @@ Stage-counter notes:
 - At more than 1 thread, `stage_sum_non_additive` sums the named stage counters rather than the wall total, so it excludes thread fork/join and the `P_G > 1` column reduction (while `stage_nonlocal_wall` reports the enclosing nonlocal interval).
 - In serial mode (`threads == 1`), untimed nonlocal dispatch overhead lands in `stage_rest`.
 
+**H and S, and real Γ (step 2b.2).** With an overlap metric, `P = B^H psi` is formed once and used for `H += B (D P)` and `S += B (q P)`; the additional cost of `S` is one more small product per atom and one more back projection. Local measurement on one workstation (i9-13900HX, pinned with `taskset`, 128 atoms, 132³ box, `--warmup 1`, medians of 2 or 3 iterations, 0 steady-state allocations); these are not the `evo2` rows of the time gate, which are still to be measured:
+
+| Threads | Bands | Mode | `H` | `H+S` | `H+S` / `H` |
+|---:|---:|---|---:|---:|---:|
+| 1 | 64 | full sphere | 12.3 s | 16.8 s | 1.36 |
+| 1 | 64 | real Γ | 4.44 s | 5.63 s | 1.27 |
+| 8 | 640 | full sphere | 19.7 s | 25.2 s | 1.28 |
+| 8 | 640 | real Γ | 8.11 s | 10.97 s | 1.35 |
+
+`H` alone on the full sphere did not change with this step: 19.5 to 19.6 s before and 19.6 to 19.7 s after at 8 threads and 640 bands, 12.3 to 12.4 s before and 12.2 to 12.6 s after at 1 thread and 64 bands.
+
 #### SIRIUS timer trees (`evo2` job 10852)
 
 Measured on `evo2` (job 10852, ended 2027-01-01 21:36 JST, 128 atoms, same input and driver build as job 10662, `SIRIUS_PRINT_TIMING=1`, 8 threads `taskset -c 0-7` then 1 thread `taskset -c 0`, `--mode=time-hs --warmup 1 --iters 3`). Whole-run timer trees, so they include setup; 12 `apply_h_s` calls = warmup + 3 iterations x {`H`, `S`, `H+S`}. The `median` printed by SIRIUS for `apply_h_s` is over all 12 calls (4 `H`-only, 4 `S`-only, 4 `H+S`), so it falls among the `H`-only calls and agrees with the `H` medians of job 10662 (8.25 s at 8 threads, 56.20 s at 1 thread). The driver's own per-kind medians are given below.

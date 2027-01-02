@@ -405,7 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         operator.enable_stage_timing();
     }
 
-    let band_map = BandMap::block_cyclic(&[bands], &grid, 1, gamma)?;
+    let band_map = BandMap::block_cyclic(&[bands], &grid, if gamma { 2 } else { 1 }, gamma)?;
     let mut psi = WaveBlock::<f64>::zeros(
         vec![slot],
         mode,

@@ -579,7 +579,7 @@ mod tests {
             .collect();
         let real = f64::as_real(&a).unwrap();
         assert_eq!(real.len(), 2 * a.len());
-        for (pair, value) in real.chunks_exact(2).zip(&a) {
+        for (pair, value) in real.as_chunks::<2>().0.iter().zip(&a) {
             assert_eq!((pair[0], pair[1]), (value.re, value.im));
         }
         assert!(f64::as_real(&[]).unwrap().is_empty());

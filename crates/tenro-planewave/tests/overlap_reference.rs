@@ -431,7 +431,7 @@ fn stored_wavefunctions_are_s_orthonormal_eigenvectors() {
                 coefficient(g, band / 2),
                 coefficient(g.map(|x| -x), band / 2),
             );
-            if band % 2 == 0 {
+            if band.is_multiple_of(2) {
                 (plus + minus.conj()) * 0.5
             } else {
                 (plus - minus.conj()) * Complex64::new(0.0, -0.5)
