@@ -19,14 +19,14 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/shinaoka/tenro-rs"
 
 [workspace.dependencies]
-# tenferro has no facade crate; these are the current crates.io releases (0.19.0).
-# tenferro-fft and tsci-specials are pinned to tenferro-sci-rs main (merge of #396)
-# for the part 2a H timing measurement; they return to published releases later.
-tenferro-cpu = { version = "0.19.0", default-features = false }
-tenferro-tensor = "0.19.0"
-tenferro-linalg = { version = "0.19.0", default-features = false }
-tenferro-fft = { git = "https://github.com/tensor4all/tenferro-sci-rs", rev = "6520d13685561715af6cd42a776a68e33c71f83d" }
-tsci-specials = { git = "https://github.com/tensor4all/tenferro-sci-rs", rev = "6520d13685561715af6cd42a776a68e33c71f83d" }
+# tenferro has no facade crate; these are the current crates.io releases (0.19.1).
+# tenferro-fft and tsci-specials are the crates.io 0.19.1 releases
+# (line-selective FFT, tensor4all/tenferro-sci-rs#413).
+tenferro-cpu = { version = "0.19.1", default-features = false }
+tenferro-tensor = "0.19.1"
+tenferro-linalg = { version = "0.19.1", default-features = false }
+tenferro-fft = "0.19.1"
+tsci-specials = "0.19.1"
 moyo = "0.23.0"
 threadteam = "0.7.5"
 xcx = "0.3.1"
