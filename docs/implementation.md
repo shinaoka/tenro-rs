@@ -110,8 +110,8 @@ Step 2a.7 also needs 2a.3: Hartree and LDA can be written and tested before it, 
 What part 2a contains and what it leaves to 2b:
 
 - **Ranks.** The physics runs on one rank. Only the ownership maps and layout types of 2a.1 are tested on simulated ranks. MPI starts at 2b.7.
-- **H and S.** 2a.4 applies H for norm-conserving data. The argument for S exists from the start and is `None`. S, augmentation and the time gate of H **and** S belong to 2b.2; 2a.4 records the time of H.
-- **Real Γ.** 2a.1 has the half sphere in the types and the ownership tests. Transforms, H and densities with it come in 2b.2; in 2a they return an error.
+- **H and S.** 2a.4 applies H for norm-conserving data. The argument for S exists from the start and is `None`. S, augmentation and the time gate of H **and** S belong to 2b.2; 2a.4 records the time of H. An operator without an overlap metric has S = 1 and copies ψ when S ψ is asked for.
+- **Real Γ.** 2a.1 has the half sphere in the types and the ownership tests. Transforms, projectors, H, S, overlaps and densities have it since 2b.2. The eigensolver and its metric still return a typed error for it.
 - **V_loc.** `atoms` computes the sum over atoms $V_{loc}(\mathbf G)$ on the dense sphere (2a.3). `potential` adds it to Hartree and XC and brings the sum to the wavefunction box (2a.7); this is what "local" means in T2.6.
 - **Projectors.** The interface with chunks exists, and the blocks are stored. The generation on demand is not written in 2a.
 - **Start.** 2a.8 uses random start vectors with a fixed seed and the start density of the book (Hamiltonian and density). Atomic orbitals as start states come in 3.1.

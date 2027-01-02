@@ -541,7 +541,7 @@ fn simulated_ownership_shapes_match_serial_with_nan_padding_and_locks() {
 }
 
 #[test]
-fn empty_parts_and_real_gamma_rejection() {
+fn empty_parts_and_real_gamma_density() {
     let cell = cubic_cell(4.0);
     let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.0, GSphere::Full, &cell).unwrap());
     assert_eq!(sphere.len(), 1);
@@ -607,14 +607,14 @@ fn empty_parts_and_real_gamma_rejection() {
         }
     }
 
-    // RealGamma is accepted by the layout types but density execution returns
-    // an unsupported error in part 2a.
+    // Two real orbitals on the half sphere: the constant, and
+    // sqrt(2) cos(G.r) with c(G) = c(-G) = 1 / sqrt(2).
     let gamma = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::RealGamma, &cell).unwrap());
     let grid = ProcessGrid::serial();
     let id = slots[0];
     let g_map = Arc::new(GMap::partition(&[(id, Arc::clone(&gamma))], &grid).unwrap());
     let band_map = BandMap::block_cyclic(&[2usize], &grid, 2, true).unwrap();
-    let block = WaveBlock::<f64>::zeros(
+    let mut block = WaveBlock::<f64>::zeros(
         slots.clone(),
         GSphere::RealGamma,
         1,
@@ -641,10 +641,18 @@ fn empty_parts_and_real_gamma_rejection() {
     )
     .unwrap();
     let mut out = RealField::zeros(gamma_coarse, 1).unwrap();
-    let err = density
-        .compute_coarse(&mut engine, &block, &[vec![1.0, 1.0]], &mut out)
-        .unwrap_err();
-    assert!(matches!(err, PlanewaveError::Unsupported { .. }));
+    let g0 = gamma.g0_index().unwrap();
+    let wave = gamma.g_vecs().iter().position(|&g| g == [1, 0, 0]).unwrap();
+    block.data_mut()[g0] = Complex64::new(1.0, 0.0);
+    block.data_mut()[wave + gamma.len()] = Complex64::new(0.5f64.sqrt(), 0.0);
+    density
+        .compute_coarse(&mut engine, &block, &[vec![1.0, 0.5]], &mut out)
+        .unwrap();
+    for (index, value) in out.data_slice().iter().enumerate() {
+        let phase = 2.0 * std::f64::consts::PI * (index % 8) as f64 / 8.0;
+        let expected = (1.0 + 0.5 * 2.0 * phase.cos().powi(2)) / cell.volume();
+        assert!((value - expected).abs() < 1.0e-13);
+    }
 }
 
 #[test]

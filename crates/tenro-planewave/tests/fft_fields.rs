@@ -297,7 +297,7 @@ fn spinor_layout_padding_nan_and_density() {
 }
 
 #[test]
-fn real_gamma_transform_and_pg_rejections() {
+fn real_gamma_transform_round_trip_and_pg_rejection() {
     let cell = cubic_cell(4.0);
     let gamma = Arc::new(Sphere::new([0.0, 0.0, 0.0], 2.0, GSphere::RealGamma, &cell).unwrap());
     let box_ = FftBox::new([8, 8, 8]).unwrap();
@@ -336,11 +336,38 @@ fn real_gamma_transform_and_pg_rejections() {
             1,
         )?;
         let v = TypedTensor::from_vec_col_major([8, 8, 8], vec![1.0f64; box_.len()]).unwrap();
-        let err = fft
-            .apply_local(&mut engine, &v, &block, &mut out)
-            .unwrap_err();
-        assert!(matches!(err, PlanewaveError::Unsupported { .. }));
-        let _ = &mut block;
+        // V = 1 returns the coefficients: two bands in one box, and the real
+        // coefficient at G = 0.
+        let mut seed = 77u64;
+        for value in block.data_mut() {
+            *value = random_complex(&mut seed);
+        }
+        let g0 = gamma_c.g0_index().unwrap();
+        for band in 0..2 {
+            block.data_mut()[g0 + gamma_c.len() * band].im = 0.0;
+        }
+        fft.apply_local(&mut engine, &v, &block, &mut out)?;
+        for (actual, expected) in out.data_slice().iter().zip(block.data_slice()) {
+            assert!((actual - expected).norm() < 1.0e-13);
+        }
+        // Each expanded orbital is real in space, and gathers back.
+        let mut boxes = TypedTensor::from_vec_col_major(
+            [8, 8, 8, 1, 2, 1],
+            vec![Complex64::new(0.0, 0.0); 2 * box_.len()],
+        )
+        .unwrap();
+        fft.expand_block(&mut engine, &block, &mut boxes)?;
+        assert!(
+            boxes
+                .as_slice()
+                .unwrap()
+                .iter()
+                .all(|value| value.im.abs() < 1.0e-12)
+        );
+        fft.gather_block(&mut engine, &boxes, &mut out)?;
+        for (actual, expected) in out.data_slice().iter().zip(block.data_slice()) {
+            assert!((actual - expected).norm() < 1.0e-13);
+        }
         Ok(())
     })
     .unwrap();

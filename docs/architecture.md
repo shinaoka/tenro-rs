@@ -33,7 +33,8 @@ fields    dense-grid and G-space fields; map between the wavefunction box and th
 atoms     projector tables, blocks in chunks by atom ranges, augmentation functions, structure factors
 operator  block application of H and S
 eigen     block Davidson; knows only the traits BlockOperator and BlockMetric
-metric    BlockMetric: one rank with tenferro; with MPI the adapter to dlinalg-rs
+metric    inner products and norms with the weights of the sphere mode; BlockMetric: one rank with tenferro;
+          with MPI the adapter to dlinalg-rs
 density   valence density, occupation matrices, augmentation charge, symmetrization
           (operations from crystal, rotation of harmonics from atomdata)
 potential Hartree, local, XC

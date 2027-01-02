@@ -1,4 +1,7 @@
 #![allow(dead_code)]
+
+pub mod reference;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

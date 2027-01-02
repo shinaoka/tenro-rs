@@ -78,7 +78,7 @@ impl<O: LayoutBlockOperator<f64>> LayoutOperator<O> {
     ) -> Result<Self, PlanewaveError> {
         if template.sphere != crate::eigen::GSphere::Full || sphere != GSphere::Full {
             return Err(PlanewaveError::Unsupported {
-                what: "eigen bridge on the half sphere at Gamma (step 2b.2)",
+                what: "eigensolver on the half sphere at Gamma",
             });
         }
         if grid.pg() != 1 || grid.pb() != 1 {

@@ -3,8 +3,9 @@
 use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftnOptions};
 use tenferro_tensor::{
-    Complex, Complex32, Complex64, DType, DotGeneralAccumulation, DotGeneralConfig, TensorDot,
-    TensorRead, TensorView, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+    Complex, Complex32, Complex64, ContractionScalar, DType, DotGeneralAccumulation,
+    DotGeneralConfig, TensorDot, TensorRead, TensorView, TensorViewMut, TensorWrite,
+    TypedTensorView, TypedTensorViewMut,
 };
 
 /// Real scalar of a wavefunction block (`f64` or `f32`).
@@ -66,6 +67,41 @@ pub trait WaveScalar: Copy + PartialEq + Send + Sync + 'static {
         lhs_conj: bool,
         accumulate: bool,
     ) -> Result<(), tenferro_tensor::Error>;
+
+    /// Real matrix product `out = alpha * lhs * rhs` (or `out += ...`) on
+    /// arbitrary rank-2 strided slices.
+    ///
+    /// This is the GEMM of the half sphere at Gamma, where a complex column of
+    /// `n` rows is a real column of `2 n` rows (see [`Self::as_real`]).
+    #[allow(clippy::too_many_arguments)]
+    fn real_gemm_into(
+        engine: &mut CpuEngine,
+        alpha: Self,
+        lhs_shape: [usize; 2],
+        lhs_strides: [isize; 2],
+        lhs_offset: isize,
+        lhs: &[Self],
+        rhs_shape: [usize; 2],
+        rhs_strides: [isize; 2],
+        rhs_offset: isize,
+        rhs: &[Self],
+        out_shape: [usize; 2],
+        out_strides: [isize; 2],
+        out_offset: isize,
+        out: &mut [Self],
+        contract_lhs: usize,
+        contract_rhs: usize,
+        accumulate: bool,
+    ) -> Result<(), tenferro_tensor::Error>;
+
+    /// The same memory as interleaved `(re, im)` pairs, without a copy.
+    fn as_real(data: &[Complex<Self>]) -> Result<&[Self], tenferro_tensor::Error>;
+
+    /// Call `f` on the same memory as mutable `(re, im)` pairs, without a copy.
+    fn with_real_mut<R>(
+        data: &mut [Complex<Self>],
+        f: impl FnOnce(&mut [Self]) -> R,
+    ) -> Result<R, tenferro_tensor::Error>;
 }
 
 fn col_major_strides(shape: &[usize]) -> [isize; 8] {
@@ -112,7 +148,7 @@ fn rebase_slice_mut<T>(slice: &mut [T], strides: [isize; 2], offset: isize) -> (
 }
 
 macro_rules! impl_scalar {
-    ($real:ty, $complex:ty, $view:ident, $view_mut:ident, $dtype:expr) => {
+    ($real:ty, $complex:ty, $view:ident, $view_mut:ident, $dtype:expr, $real_view:ident, $real_dtype:expr) => {
         impl WaveScalar for $real {
             #[inline]
             fn zero() -> Self {
@@ -251,12 +287,88 @@ macro_rules! impl_scalar {
                     out_write,
                 )
             }
+
+            #[allow(clippy::too_many_arguments)]
+            fn real_gemm_into(
+                engine: &mut CpuEngine,
+                alpha: Self,
+                lhs_shape: [usize; 2],
+                lhs_strides: [isize; 2],
+                lhs_offset: isize,
+                lhs: &[Self],
+                rhs_shape: [usize; 2],
+                rhs_strides: [isize; 2],
+                rhs_offset: isize,
+                rhs: &[Self],
+                out_shape: [usize; 2],
+                out_strides: [isize; 2],
+                out_offset: isize,
+                out: &mut [Self],
+                contract_lhs: usize,
+                contract_rhs: usize,
+                accumulate: bool,
+            ) -> Result<(), tenferro_tensor::Error> {
+                let (lhs, lhs_offset) = rebase_slice(lhs, lhs_strides, lhs_offset);
+                let (rhs, rhs_offset) = rebase_slice(rhs, rhs_strides, rhs_offset);
+                let (out, out_offset) = rebase_slice_mut(out, out_strides, out_offset);
+                let lhs_view =
+                    TypedTensorView::<$real>::from_slice(lhs_shape, lhs_strides, lhs_offset, lhs)?;
+                let rhs_view =
+                    TypedTensorView::<$real>::from_slice(rhs_shape, rhs_strides, rhs_offset, rhs)?;
+                let out_view = TypedTensorViewMut::<$real>::from_slice(
+                    out_shape,
+                    out_strides,
+                    out_offset,
+                    out,
+                )?;
+                let mut accumulation = if accumulate {
+                    DotGeneralAccumulation::add_to($real_dtype)?
+                } else {
+                    DotGeneralAccumulation::overwrite($real_dtype)?
+                };
+                accumulation.alpha = ContractionScalar::$real_view(alpha);
+                let config = DotGeneralConfig {
+                    lhs_contracting_dims: [contract_lhs].as_slice().into(),
+                    rhs_contracting_dims: [contract_rhs].as_slice().into(),
+                    lhs_batch_dims: [].as_slice().into(),
+                    rhs_batch_dims: [].as_slice().into(),
+                };
+                engine.dot_general_read_into_accum(
+                    TensorRead::from_view(TensorView::$real_view(lhs_view)),
+                    TensorRead::from_view(TensorView::$real_view(rhs_view)),
+                    &config,
+                    accumulation,
+                    TensorWrite::from_view(TensorViewMut::$real_view(out_view)),
+                )
+            }
+
+            fn as_real(data: &[Complex<Self>]) -> Result<&[Self], tenferro_tensor::Error> {
+                if data.is_empty() {
+                    return Ok(&[]);
+                }
+                let view =
+                    TypedTensorView::<$complex>::from_slice([data.len()], [1isize], 0, data)?;
+                view.as_real_view()?.as_slice()
+            }
+
+            fn with_real_mut<R>(
+                data: &mut [Complex<Self>],
+                f: impl FnOnce(&mut [Self]) -> R,
+            ) -> Result<R, tenferro_tensor::Error> {
+                if data.is_empty() {
+                    return Ok(f(&mut []));
+                }
+                let mut view =
+                    TypedTensorViewMut::<$complex>::from_slice([data.len()], [1isize], 0, data)?;
+                let mut real = view.as_real_view_mut()?;
+                Ok(f(real.host_storage_mut()?))
+            }
         }
     };
 }
 
-impl_scalar!(f64, Complex64, C64, C64, DType::C64);
-impl_scalar!(f32, Complex32, C32, C32, DType::C32);
+impl_scalar!(f64, Complex64, C64, C64, DType::C64, F64, DType::F64);
+impl_scalar!(f32, Complex32, C32, C32, DType::C32, F32, DType::F32);
 
 /// Complex addition.
 #[inline]
@@ -452,6 +564,54 @@ mod tests {
                     (got - doubled).norm() <= 1.0e-14,
                     "accumulate mismatch at {idx} (threads={threads}): {got:?} vs {doubled:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn real_views_share_memory_and_real_gemm_matches_the_half_sphere_sum() {
+        let (n, m, k) = (7usize, 3usize, 4usize);
+        let a: Vec<Complex64> = (0..n * m)
+            .map(|i| Complex64::new((i as f64 * 0.7).sin(), (i as f64 * 0.3).cos()))
+            .collect();
+        let b: Vec<Complex64> = (0..n * k)
+            .map(|i| Complex64::new((i as f64 * 0.2).cos(), (i as f64 * 0.9).sin()))
+            .collect();
+        let real = f64::as_real(&a).unwrap();
+        assert_eq!(real.len(), 2 * a.len());
+        for (pair, value) in real.as_chunks::<2>().0.iter().zip(&a) {
+            assert_eq!((pair[0], pair[1]), (value.re, value.im));
+        }
+        assert!(f64::as_real(&[]).unwrap().is_empty());
+        let mut copy = a.clone();
+        f64::with_real_mut(&mut copy, |values| values[3] = -5.0).unwrap();
+        assert_eq!(copy[1], Complex64::new(a[1].re, -5.0));
+
+        let mut out = vec![1.0f64; m * k];
+        f64::real_gemm_into(
+            &mut CpuEngine::serial(),
+            2.0,
+            [2 * n, m],
+            [1, 2 * n as isize],
+            0,
+            real,
+            [2 * n, k],
+            [1, 2 * n as isize],
+            0,
+            f64::as_real(&b).unwrap(),
+            [m, k],
+            [1, m as isize],
+            0,
+            &mut out,
+            0,
+            0,
+            true,
+        )
+        .unwrap();
+        for col in 0..k {
+            for row in 0..m {
+                let sum: Complex64 = (0..n).map(|g| a[g + n * row].conj() * b[g + n * col]).sum();
+                assert!((out[row + m * col] - 1.0 - 2.0 * sum.re).abs() < 1.0e-13);
             }
         }
     }

@@ -70,13 +70,122 @@ impl<T: WaveScalar> WorkerSlot<T> {
     }
 }
 
+/// Bands that share one complex box.
+fn bands_per_box(mode: GSphere) -> usize {
+    match mode {
+        GSphere::Full => 1,
+        GSphere::RealGamma => 2,
+    }
+}
+
+/// Expand `columns` coefficient columns (leading extent `g_max`) into cleared
+/// boxes: one box per column on the full sphere.
+///
+/// At real Gamma columns `2 j` and `2 j + 1` fill box `j` with
+/// `c_1(G) + i c_2(G)` at `G` and `c_1(G)^* + i c_2(G)^*` at `-G`, whose
+/// transform is `psi_1(r) + i psi_2(r)`; a last odd column is alone. The
+/// coefficient at `G = 0` is real.
+fn fill_boxes<T: WaveScalar>(
+    map: &SphereBoxMap,
+    g_local: &[usize],
+    box_len: usize,
+    source: &[Complex<T>],
+    g_max: usize,
+    columns: usize,
+    boxes: &mut [Complex<T>],
+) {
+    if map.sphere().mode() == GSphere::Full {
+        for column in 0..columns {
+            let values = &source[g_max * column..][..g_local.len()];
+            let target = &mut boxes[box_len * column..][..box_len];
+            for (&value, &global_g) in values.iter().zip(g_local) {
+                target[map.box_index(global_g)] = value;
+            }
+        }
+        return;
+    }
+    let zero = Complex::new(T::zero(), T::zero());
+    for (pair, target) in boxes.chunks_exact_mut(box_len).enumerate() {
+        let first = &source[g_max * 2 * pair..][..g_local.len()];
+        let second =
+            (2 * pair + 1 < columns).then(|| &source[g_max * (2 * pair + 1)..][..g_local.len()]);
+        for (row, &global_g) in g_local.iter().enumerate() {
+            let a = first[row];
+            let b = second.map_or(zero, |values| values[row]);
+            let index = map.box_index(global_g);
+            match map.partner_box_index(global_g) {
+                Some(partner) => {
+                    target[index] = Complex::new(a.re.sub(b.im), a.im.add(b.re));
+                    target[partner] = Complex::new(a.re.add(b.im), b.re.sub(a.im));
+                }
+                None => target[index] = Complex::new(a.re, b.re),
+            }
+        }
+    }
+}
+
+/// Collect coefficient columns from boxes, the inverse of [`fill_boxes`].
+///
+/// At real Gamma `c_1 = (phi(G) + phi(-G)^*) / 2` and
+/// `c_2 = (phi(G) - phi(-G)^*) / (2 i)`.
+fn take_boxes<T: WaveScalar>(
+    map: &SphereBoxMap,
+    g_local: &[usize],
+    box_len: usize,
+    boxes: &[Complex<T>],
+    target: &mut [Complex<T>],
+    g_max: usize,
+    columns: usize,
+) {
+    if map.sphere().mode() == GSphere::Full {
+        for column in 0..columns {
+            let source = &boxes[box_len * column..][..box_len];
+            let values = &mut target[g_max * column..][..g_local.len()];
+            for (value, &global_g) in values.iter_mut().zip(g_local) {
+                *value = source[map.box_index(global_g)];
+            }
+        }
+        return;
+    }
+    if g_local.is_empty() {
+        return;
+    }
+    let half = T::from_f64(0.5);
+    let zero = T::zero();
+    for (column, values) in target.chunks_mut(g_max).take(columns).enumerate() {
+        let source = &boxes[box_len * (column / 2)..][..box_len];
+        for (value, &global_g) in values.iter_mut().zip(g_local) {
+            let plus = source[map.box_index(global_g)];
+            *value = match (map.partner_box_index(global_g), column % 2) {
+                (Some(partner), 0) => {
+                    let minus = source[partner];
+                    Complex::new(
+                        half.mul(plus.re.add(minus.re)),
+                        half.mul(plus.im.sub(minus.im)),
+                    )
+                }
+                (Some(partner), _) => {
+                    let minus = source[partner];
+                    Complex::new(
+                        half.mul(plus.im.add(minus.im)),
+                        half.mul(minus.re.sub(plus.re)),
+                    )
+                }
+                (None, 0) => Complex::new(plus.re, zero),
+                (None, _) => Complex::new(plus.im, zero),
+            };
+        }
+    }
+}
+
 struct SlotLineOpts {
     g_to_r: FftnOptions,
     r_to_g: FftnOptions,
 }
 
 /// One-rank variant (a) wavefunction FFT: whole FFTs of distributed bands, one
-/// thread team over bands, `batch_size` bands per batch/thread.
+/// thread team over bands, `batch_size` bands per batch/thread (pairs of bands
+/// for real wavefunctions at Gamma).
 pub struct WavefunctionFft<T: WaveScalar> {
     coarse: FftBox,
     grid: Arc<ProcessGrid>,
@@ -164,10 +273,15 @@ impl<T: WaveScalar> WavefunctionFft<T> {
             let map = map_table
                 .get(id)
                 .ok_or(PlanewaveError::MissingKsId { id: *id })?;
+            // At real Gamma the boxes also hold the partners at -G.
+            let partners =
+                (0..map.box_indices().len()).filter_map(|row| map.partner_box_index(row));
             let mut sticks: Vec<usize> = map
                 .box_indices()
                 .iter()
-                .map(|&box_index| box_index / n0)
+                .copied()
+                .chain(partners)
+                .map(|box_index| box_index / n0)
                 .collect();
             sticks.sort_unstable();
             sticks.dedup();
@@ -238,7 +352,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         &self.slots
     }
 
-    /// Batch size (bands per batch/thread).
+    /// Batch size (bands, or pairs of bands at real Gamma, per batch/thread).
     pub fn batch_size(&self) -> usize {
         self.batch_size
     }
@@ -255,11 +369,6 @@ impl<T: WaveScalar> WavefunctionFft<T> {
     }
 
     fn validate_block(&self, block: &WaveBlock<T>) -> Result<(), PlanewaveError> {
-        if block.sphere() == GSphere::RealGamma {
-            return Err(PlanewaveError::Unsupported {
-                what: "RealGamma wavefunction transform (step 2b.2)",
-            });
-        }
         for id in block.slots() {
             if self.slots.binary_search(id).is_err() {
                 return Err(PlanewaveError::IncompatibleBlocks { what: "slots" });
@@ -294,13 +403,17 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         Ok(())
     }
 
+    /// Split the local bands into batches of at most `batch_size` boxes per
+    /// spinor component. At real Gamma a box holds two bands, so a slot with an
+    /// odd band count ends with one band alone.
     fn build_batches(&mut self, block: &WaveBlock<T>) {
+        let batch_bands = self.batch_size * bands_per_box(block.sphere());
         self.batches.clear();
         for slot in 0..block.slots().len() {
             let local_bands = block.band_local(slot);
             let mut start = 0usize;
             while start < local_bands {
-                let count = self.batch_size.min(local_bands - start);
+                let count = batch_bands.min(local_bands - start);
                 self.batches.push(BatchDesc {
                     slot,
                     local_start: start,
@@ -345,8 +458,11 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         Ok(())
     }
 
-    /// Full sphere → coarse box → multiply by `v` → coarse box → sphere round
-    /// trip per batch, on the workers of `engine`'s team.
+    /// Sphere → coarse box → multiply by `v` → coarse box → sphere round trip
+    /// per batch, on the workers of `engine`'s team.
+    ///
+    /// Real wavefunctions on the half sphere at Gamma are transformed two at a
+    /// time as `psi_1 + i psi_2`, which the real potential does not mix.
     ///
     /// Normalization: the forward transform is the plain sum `e^{+iG·r}` and
     /// the backward transform carries `1/N`. The caller applies `1/√Ω` in
@@ -447,6 +563,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         let block_slots_ref: &[KsId] = block_slots;
         let g_map_ref: &GMap = g_map.as_ref();
         let v_scalar = v_rank == 3;
+        let mode = psi.sphere();
 
         let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
             let token = exec.token();
@@ -473,7 +590,8 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                             let spin = id.spin;
                             let n_g_local = n_g[slot_index];
                             let count = batch.count;
-                            let needed = box_len * spinor * count;
+                            let boxes = count.div_ceil(bands_per_box(mode));
+                            let needed = box_len * spinor * boxes;
                             let g_local = g_map_ref.local_slot(id)?;
                             let stage_start = timer.map(|_| Instant::now());
                             if slot.box_buf.len() < needed {
@@ -481,27 +599,22 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                     .resize(needed, Complex::new(T::zero(), T::zero()));
                             }
                             slot.box_buf[..needed].fill(Complex::new(T::zero(), T::zero()));
-                            for b in 0..count {
-                                for spin_axis in 0..spinor {
-                                    for (row, &global_g) in
-                                        g_local.iter().take(n_g_local).enumerate()
-                                    {
-                                        let box_index = map.box_index(global_g);
-                                        let local_band = batch.local_start + b;
-                                        let src = row
-                                            + out_shape[0]
-                                                * (spin_axis
-                                                    + spinor
-                                                        * (local_band + out_shape[2] * slot_index));
-                                        let dst = box_index + box_len * (spin_axis + spinor * b);
-                                        slot.box_buf[dst] = psi_data[src];
-                                    }
-                                }
-                            }
+                            let first = out_shape[0]
+                                * spinor
+                                * (batch.local_start + out_shape[2] * slot_index);
+                            fill_boxes(
+                                map,
+                                &g_local[..n_g_local],
+                                box_len,
+                                &psi_data[first..],
+                                out_shape[0],
+                                spinor * count,
+                                &mut slot.box_buf[..needed],
+                            );
                             if let Some(start) = stage_start {
                                 stage_ns[STAGE_GATHER] += start.elapsed().as_nanos() as u64;
                             }
-                            let shape = [dims[0], dims[1], dims[2], spinor, count];
+                            let shape = [dims[0], dims[1], dims[2], spinor, boxes];
                             let stage_start = timer.map(|_| Instant::now());
                             T::ifftn_in_place(
                                 &mut slot.executor,
@@ -519,13 +632,13 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                 if spinor == 1 {
                                     let component = if v_scalar || v_ncomp == 1 { 0 } else { spin };
                                     let vval = v_data[r + box_len * component];
-                                    for b in 0..count {
+                                    for b in 0..boxes {
                                         let index = r + box_len * b;
                                         slot.box_buf[index] = cscale(slot.box_buf[index], vval);
                                     }
                                 } else if v_scalar || v_ncomp == 1 {
                                     let vval = v_data[r];
-                                    for b in 0..count {
+                                    for b in 0..boxes {
                                         let base = r + box_len * (2 * b);
                                         slot.box_buf[base] = cscale(slot.box_buf[base], vval);
                                         slot.box_buf[base + box_len] =
@@ -538,7 +651,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                     let vz = v_data[r + box_len * 3];
                                     let v00 = v0.add(vz);
                                     let v11 = v0.sub(vz);
-                                    for b in 0..count {
+                                    for b in 0..boxes {
                                         let base = r + box_len * (2 * b);
                                         let a = slot.box_buf[base];
                                         let c = slot.box_buf[base + box_len];
@@ -581,23 +694,15 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                 what: "wavefunction output mutex poisoned",
                             })?;
                             let out_data: &mut [Complex<T>] = &mut guard;
-                            for b in 0..count {
-                                for spin_axis in 0..spinor {
-                                    for (row, &global_g) in
-                                        g_local.iter().take(n_g_local).enumerate()
-                                    {
-                                        let box_index = map.box_index(global_g);
-                                        let local_band = batch.local_start + b;
-                                        let dst = row
-                                            + out_shape[0]
-                                                * (spin_axis
-                                                    + spinor
-                                                        * (local_band + out_shape[2] * slot_index));
-                                        let src = box_index + box_len * (spin_axis + spinor * b);
-                                        out_data[dst] = slot.box_buf[src];
-                                    }
-                                }
-                            }
+                            take_boxes(
+                                map,
+                                &g_local[..n_g_local],
+                                box_len,
+                                &slot.box_buf[..needed],
+                                &mut out_data[first..],
+                                out_shape[0],
+                                spinor * count,
+                            );
                             if let Some(start) = stage_start {
                                 stage_ns[STAGE_SCATTER] += start.elapsed().as_nanos() as u64;
                             }
@@ -720,6 +825,7 @@ impl<T: WaveScalar> WavefunctionFft<T> {
         let batches_ref: &[BatchDesc] = batches;
         let block_slots_ref: &[KsId] = block_slots;
         let g_map_ref: &GMap = g_map.as_ref();
+        let mode = psi.sphere();
 
         let result = engine.with_exec(|exec| -> Result<(), PlanewaveError> {
             let token = exec.token();
@@ -740,31 +846,27 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                 .ok_or(PlanewaveError::MissingKsId { id })?;
                             let n_g_local = n_g[slot_index];
                             let count = batch.count;
-                            let needed = box_len * spinor * count;
+                            let boxes = count.div_ceil(bands_per_box(mode));
+                            let needed = box_len * spinor * boxes;
                             if slot.box_buf.len() < needed {
                                 slot.box_buf
                                     .resize(needed, Complex::new(T::zero(), T::zero()));
                             }
                             slot.box_buf[..needed].fill(Complex::new(T::zero(), T::zero()));
                             let g_local = g_map_ref.local_slot(id)?;
-                            for b in 0..count {
-                                for spin_axis in 0..spinor {
-                                    for (row, &global_g) in
-                                        g_local.iter().take(n_g_local).enumerate()
-                                    {
-                                        let box_index = map.box_index(global_g);
-                                        let local_band = batch.local_start + b;
-                                        let src = row
-                                            + psi_shape[0]
-                                                * (spin_axis
-                                                    + spinor
-                                                        * (local_band + psi_shape[2] * slot_index));
-                                        let dst = box_index + box_len * (spin_axis + spinor * b);
-                                        slot.box_buf[dst] = psi_data[src];
-                                    }
-                                }
-                            }
-                            let shape = [dims[0], dims[1], dims[2], spinor, count];
+                            let first = psi_shape[0]
+                                * spinor
+                                * (batch.local_start + psi_shape[2] * slot_index);
+                            fill_boxes(
+                                map,
+                                &g_local[..n_g_local],
+                                box_len,
+                                &psi_data[first..],
+                                psi_shape[0],
+                                spinor * count,
+                                &mut slot.box_buf[..needed],
+                            );
+                            let shape = [dims[0], dims[1], dims[2], spinor, boxes];
                             T::ifftn_in_place(
                                 &mut slot.executor,
                                 &mut slot.engine,
@@ -772,6 +874,22 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                                 &mut slot.box_buf[..needed],
                                 opts,
                             )?;
+                            if mode == GSphere::RealGamma {
+                                // |psi_1|^2 and |psi_2|^2 are the squares of the
+                                // real and imaginary parts.
+                                let bands = &weights[slot_index][batch.local_start..][..count];
+                                for (b, pair) in bands.chunks(2).enumerate() {
+                                    let w1 = pair[0];
+                                    let w2 = pair.get(1).copied().unwrap_or_else(T::zero);
+                                    let values = &slot.box_buf[box_len * b..][..box_len];
+                                    for (sum, value) in slot.density_buf.iter_mut().zip(values) {
+                                        *sum = sum
+                                            .add(w1.mul(value.re.mul(value.re)))
+                                            .add(w2.mul(value.im.mul(value.im)));
+                                    }
+                                }
+                                continue;
+                            }
                             for b in 0..count {
                                 let weight = weights[slot_index][batch.local_start + b];
                                 if spinor == 1 {
@@ -893,14 +1011,15 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                         .resize(needed, Complex::new(T::zero(), T::zero()));
                 }
                 worker.box_buf[..needed].fill(Complex::new(T::zero(), T::zero()));
-                for spin_axis in 0..spinor {
-                    for (row, &global_g) in g_local.iter().take(n_g_local).enumerate() {
-                        let box_index = map.box_index(global_g);
-                        let src = row
-                            + g_max * (spin_axis + spinor * (band + band_local_max * slot_index));
-                        worker.box_buf[box_index + box_len * spin_axis] = psi_data[src];
-                    }
-                }
+                fill_boxes(
+                    map,
+                    &g_local[..n_g_local],
+                    box_len,
+                    &psi_data[g_max * spinor * (band + band_local_max * slot_index)..],
+                    g_max,
+                    spinor,
+                    &mut worker.box_buf[..needed],
+                );
                 let fft_shape = [dims[0], dims[1], dims[2], spinor];
                 T::ifftn_in_place(
                     &mut worker.executor,
@@ -987,14 +1106,15 @@ impl<T: WaveScalar> WavefunctionFft<T> {
                     &self.opts,
                 )?;
                 let block_data = block.data_mut();
-                for spin_axis in 0..spinor {
-                    for (row, &global_g) in g_local.iter().take(n_g_local).enumerate() {
-                        let box_index = map.box_index(global_g);
-                        let dst = row
-                            + g_max * (spin_axis + spinor * (band + band_local_max * slot_index));
-                        block_data[dst] = worker.box_buf[box_index + box_len * spin_axis];
-                    }
-                }
+                take_boxes(
+                    map,
+                    &g_local[..n_g_local],
+                    box_len,
+                    &worker.box_buf[..needed],
+                    &mut block_data[g_max * spinor * (band + band_local_max * slot_index)..],
+                    g_max,
+                    spinor,
+                );
             }
         }
         Ok(())

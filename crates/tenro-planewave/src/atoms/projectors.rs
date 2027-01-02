@@ -19,7 +19,7 @@ use tenro_crystal::Cell;
 use super::{complex_mul, minus_i_pow, norm_sq, phase_from_fractional, species_projector_count};
 use crate::comm::ProcessGrid;
 use crate::error::PlanewaveError;
-use crate::sphere::{GMap, GSphere, KsId, Sphere};
+use crate::sphere::{GMap, KsId, Sphere};
 
 const HARMONIC_SLOTS: usize = (MAX_HARMONIC_L + 1) * (MAX_HARMONIC_L + 1);
 
@@ -275,7 +275,8 @@ impl ProjectorTable {
     /// Chunks split the cell atoms into contiguous ranges of
     /// `atom_chunk_size` atoms. Within an atom, columns follow the species
     /// projector channels in dataset order and, for each channel, the real
-    /// harmonics in the book's order (`S_{l,mu}`).
+    /// harmonics in the book's order (`S_{l,mu}`). On the half sphere at Gamma
+    /// the values are those of the stored G vectors.
     ///
     /// # Errors
     ///
@@ -284,7 +285,6 @@ impl ProjectorTable {
     /// positive, [`PlanewaveError::IncompatibleBlocks`],
     /// [`PlanewaveError::MissingKsId`], or [`PlanewaveError::ShapeMismatch`]
     /// if `g_owner`, `grid`, and `spheres` disagree,
-    /// [`PlanewaveError::Unsupported`] for `GSphere::RealGamma`,
     /// [`PlanewaveError::InvalidAtomSpecies`] for an out-of-range species
     /// index, [`PlanewaveError::QOutOfRange`] if any `|k + G|` exceeds
     /// `q_max`, [`PlanewaveError::InvalidData`] or
@@ -325,11 +325,6 @@ impl ProjectorTable {
             let sphere = sphere_map
                 .get(id)
                 .ok_or(PlanewaveError::MissingKsId { id: *id })?;
-            if sphere.mode() != GSphere::Full {
-                return Err(PlanewaveError::Unsupported {
-                    what: "projectors on the half sphere at Gamma (step 2b.2)",
-                });
-            }
             let owned = g_owner.owner_slot(*id)?.len();
             if sphere.len() != owned {
                 return Err(PlanewaveError::ShapeMismatch {
@@ -545,6 +540,7 @@ impl ProjectorTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sphere::GSphere;
     use tenro_atomdata::synthetic;
     use tenro_crystal::{Atom, Cell};
 

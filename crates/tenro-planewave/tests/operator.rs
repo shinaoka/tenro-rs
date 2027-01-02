@@ -1464,22 +1464,28 @@ fn operator_typed_errors_and_real_gamma_diagonal_note() {
     let err = op.apply(&psi, &mut wrong, None).unwrap_err();
     assert!(matches!(err, PlanewaveError::IncompatibleBlocks { .. }));
 
-    // The half-sphere RealGamma mode is rejected for H execution in 2a.4.
+    // The half sphere is a mode of the whole operator: real orbitals are refused
+    // by an operator on full spheres (the positive tests are in
+    // tests/overlap_gamma.rs).
     let gamma_cell = cubic_cell(4.0);
     let gamma =
         Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.8, GSphere::RealGamma, &gamma_cell).unwrap());
-    let entries = vec![(KsId { k: 0, spin: 0 }, gamma)];
-    let table_err = ProjectorTable::new(
-        &gamma_cell,
-        std::slice::from_ref(&setup.species),
-        ProcessGrid::serial(),
-        Arc::new(GMap::partition(&entries, &ProcessGrid::serial()).unwrap()),
-        &entries,
-        1,
-        4.0,
-    )
-    .unwrap_err();
-    assert!(matches!(table_err, PlanewaveError::Unsupported { .. }));
+    let id = setup.slots[0];
+    let grid = ProcessGrid::serial();
+    let g_map = Arc::new(GMap::partition(&[(id, gamma)], &grid).unwrap());
+    let zeros = || {
+        WaveBlock::<f64>::zeros(
+            vec![id],
+            GSphere::RealGamma,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            BandMap::block_cyclic(&[1], &grid, 2, true).unwrap(),
+        )
+        .unwrap()
+    };
+    let err = op.apply(&zeros(), &mut zeros(), None).unwrap_err();
+    assert!(matches!(err, PlanewaveError::ModeMismatch { .. }));
 }
 
 #[test]

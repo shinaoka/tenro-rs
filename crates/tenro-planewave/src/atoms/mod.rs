@@ -1,5 +1,5 @@
-//! Atomic quantities on the plane-wave layout: projector blocks, `V_loc(G)`
-//! and the atomic start density.
+//! Atomic quantities on the plane-wave layout: projector blocks, atom blocks of
+//! `D` and `q`, `V_loc(G)` and the atomic start density.
 //!
 //! The formulas are those of the specification book
 //! (`ab-initio-common-rust-substrate` at `SPEC_VERSION`
@@ -10,6 +10,7 @@
 //! `035af6f177f761aa2eb9fdb94b30921f9c0a6b2e` (BSD-3-Clause); no code was
 //! copied.
 
+mod augmentation;
 mod projectors;
 mod start_density;
 mod vloc;
@@ -21,6 +22,7 @@ use tenro_crystal::Cell;
 
 use crate::error::PlanewaveError;
 
+pub use augmentation::{AugmentationIntegrals, ionic_d_blocks};
 pub use projectors::{ProjectorChunk, ProjectorChunkSource, ProjectorTable, StoredProjectorChunks};
 pub use start_density::{StartDensity, StartDensityWarning, start_density};
 pub use vloc::{VlocSum, VlocTable};

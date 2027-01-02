@@ -37,6 +37,13 @@
 //! workers, so the driver labels those worker maxima as non-additive rather
 //! than presenting a wall-clock split or `stage_rest`. Default is off, leaving
 //! output unchanged.
+//!
+//! `--overlap` applies `H` and `S` together, with the overlap `q_ij` of the
+//! dataset (the counterpart of the `hs_*_ms` rows of the SIRIUS driver).
+//! `--gamma` stores real orbitals on the half sphere at Gamma. `--bands N`
+//! replaces the 640 bands. `--overlap` and `--gamma` each add an output line;
+//! `--bands` changes the value of the existing `bands` line. Without these
+//! options the output is unchanged.
 #![allow(unsafe_code)] // A counting global allocator must be declared `unsafe impl`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -54,7 +61,7 @@ use tenro_atomdata::bessel::extended_q_max;
 use tenro_atomdata::dataset;
 use tenro_atomdata::upf;
 use tenro_crystal::{Atom, Cell};
-use tenro_planewave::atoms::{ProjectorTable, VlocSum};
+use tenro_planewave::atoms::{AugmentationIntegrals, ProjectorTable, VlocSum};
 use tenro_planewave::{
     BandMap, BlockOperator, DenseFft, DenseLayout, FftBox, GField, GMap, GSphere, KsId,
     PlaneWaveOperator, ProcessGrid, RealField, Sphere, SphereBoxMap, StageTimings, WaveBlock,
@@ -282,6 +289,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut warmup = 2usize;
     let mut iters = 10usize;
     let mut stages = false;
+    let mut overlap = false;
+    let mut gamma = false;
+    let mut bands = BANDS;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -289,17 +299,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--warmup" => warmup = parse_value(&mut args, "--warmup")?,
             "--iters" => iters = parse_value(&mut args, "--iters")?,
             "--stages" => stages = true,
+            "--overlap" => overlap = true,
+            "--gamma" => gamma = true,
+            "--bands" => bands = parse_value(&mut args, "--bands")?,
             other => {
                 return Err(format!(
-                    "unknown argument {other:?}; usage: time_h_large [--threads N] [--warmup N] [--iters N] [--stages]"
+                    "unknown argument {other:?}; usage: time_h_large [--threads N] [--warmup N] [--iters N] [--stages] [--overlap] [--gamma] [--bands N]"
                 )
                 .into());
             }
         }
     }
-    if threads == 0 || iters == 0 {
-        return Err("--threads and --iters must be at least 1".into());
+    if threads == 0 || iters == 0 || bands == 0 {
+        return Err("--threads, --iters and --bands must be at least 1".into());
     }
+    let mode = if gamma {
+        GSphere::RealGamma
+    } else {
+        GSphere::Full
+    };
 
     let species = upf::from_file(&dataset_path()?)?;
     let cell = build_cell()?;
@@ -314,16 +332,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let coarse = FftBox::new(FFT_DIMS)?;
     let potential = build_potential(&cell, &species, coarse)?;
 
-    let sphere = Arc::new(Sphere::new(
-        [0.0, 0.0, 0.0],
-        0.5 * ECUTWFC_RY,
-        GSphere::Full,
-        &cell,
-    )?);
-    if sphere.len() != EXPECTED_PLANE_WAVES {
+    let sphere = Arc::new(Sphere::new([0.0, 0.0, 0.0], 0.5 * ECUTWFC_RY, mode, &cell)?);
+    // The half sphere holds G = 0 and one of each pair +-G.
+    let plane_waves = if gamma {
+        2 * sphere.len() - 1
+    } else {
+        sphere.len()
+    };
+    if plane_waves != EXPECTED_PLANE_WAVES {
         return Err(format!(
-            "size-M cell expects {EXPECTED_PLANE_WAVES} plane waves, got {}",
-            sphere.len()
+            "size-M cell expects {EXPECTED_PLANE_WAVES} plane waves, got {plane_waves}"
         )
         .into());
     }
@@ -378,14 +396,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut operator = PlaneWaveOperator::new(
         engine, coarse, &cell, 1, potential, table, maps, d_blocks, 1,
     )?;
+    if overlap {
+        // Only Q(0) is used here; the q range of the table is the smallest useful one.
+        let augmentation =
+            AugmentationIntegrals::new(&cell, std::slice::from_ref(&species), extended_q_max(0.0))?;
+        operator.set_overlap(Some(&augmentation.overlap_blocks(1)?))?;
+    }
     if stages {
         operator.enable_stage_timing();
     }
 
-    let band_map = BandMap::block_cyclic(&[BANDS], &grid, 1, false)?;
+    let band_map = BandMap::block_cyclic(&[bands], &grid, if gamma { 2 } else { 1 }, gamma)?;
     let mut psi = WaveBlock::<f64>::zeros(
         vec![slot],
-        GSphere::Full,
+        mode,
         1,
         Arc::clone(&grid),
         Arc::clone(&g_map),
@@ -395,21 +419,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for value in psi.data_mut() {
         *value = Complex64::new(lcg(&mut rng), lcg(&mut rng));
     }
+    if gamma {
+        // The G = 0 coefficient of a real orbital is real.
+        let g0 = sphere
+            .g0_index()
+            .ok_or("the half sphere must contain G = 0")?;
+        for band in psi.data_mut().chunks_exact_mut(sphere.len()) {
+            band[g0].im = 0.0;
+        }
+    }
     let mut h = WaveBlock::<f64>::zeros(
         vec![slot],
-        GSphere::Full,
+        mode,
         1,
         Arc::clone(&grid),
         Arc::clone(&g_map),
-        band_map,
+        band_map.clone(),
     )?;
+    let mut s = if overlap {
+        Some(WaveBlock::<f64>::zeros(
+            vec![slot],
+            mode,
+            1,
+            Arc::clone(&grid),
+            Arc::clone(&g_map),
+            band_map,
+        )?)
+    } else {
+        None
+    };
 
     for _ in 0..warmup {
-        operator.apply(&psi, &mut h, None)?;
+        operator.apply(&psi, &mut h, s.as_mut())?;
     }
     let allocations = measure_allocations(|| {
         operator
-            .apply(&psi, &mut h, None)
+            .apply(&psi, &mut h, s.as_mut())
             .expect("steady-state apply");
     });
     if stages {
@@ -423,7 +468,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     for _ in 0..iters {
         let start = Instant::now();
-        operator.apply(&psi, &mut h, None)?;
+        operator.apply(&psi, &mut h, s.as_mut())?;
         raw_samples.push(start.elapsed().as_secs_f64() * 1.0e3);
         if stages {
             stage_samples.push(
@@ -448,7 +493,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cell.volume() / cell.atoms().len() as f64
     );
     println!("plane_waves {}", sphere.len());
-    println!("bands {BANDS}");
+    println!("bands {bands}");
     println!(
         "fft_dims {} {} {}",
         coarse.dims()[0],
@@ -462,6 +507,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("warmup {warmup}");
     println!("iters {iters}");
     println!("git_head {}", git_head());
+    if overlap {
+        println!("applied h_and_s");
+    }
+    if gamma {
+        println!("sphere real_gamma");
+    }
     println!("steady_state_allocations {allocations}");
     println!("median_ms {median_ms:.6}");
     println!("min_ms {min:.6}");

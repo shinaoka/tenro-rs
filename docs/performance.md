@@ -74,7 +74,7 @@ Two modes, chosen once per calculation and recorded in every wavefunction block 
   $\langle a|b\rangle = 2\,\mathrm{Re}\sum_{G>0}a_G^*b_G + a_0b_0$, where the sum runs over one of each pair ±G and $a_0$ is real. GEMMs are real GEMMs on the
   coefficients as pairs of reals, with a correction for G = 0. Two bands share one complex FFT; an odd last band goes alone. (The book leaves this open; it is the choice of tenro.) Spinors and overlaps for Wannier functions never use this mode; runs for Wannier functions use the full sphere also at Γ.
 
-Projections, overlaps, H, S, residual norms and densities of the Γ mode are tested against the full mode.
+Projections, overlaps, H, S, residual norms and densities of the Γ mode are tested against the full mode (`tests/overlap_gamma.rs`). The eigensolver does not accept the Γ mode yet.
 
 ### Batches over k points
 
@@ -313,7 +313,7 @@ cargo run --release -p tenro-planewave --example time_h -- --threads 8 --warmup 
 
 ### Timing driver for H on the size-M cell (issue #93)
 
-`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; `S = 1` is the current norm-conserving operator path. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1, 8 and 12 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98). Passing `--stages` enables the operator's zero-allocation stage timer and prints per-stage medians: at 1 thread it reports a serial wall-clock split (ms and percent of total) with the per-apply median untimed remainder `stage_rest`, `stage_sum`, and `stage_total`; at more than 1 thread it labels the per-worker stage maxima as non-additive rather than presenting a wall-clock split or `stage_rest`. The default output is unchanged when `--stages` is omitted. For small band blocks at large `n_g` the nonlocal stage splits the local G rows across workers instead of splitting bands, so each worker reads only its slice of the projector table (issue #105; when the projector table is at least 4 MiB, the measured limit against the band-parallel path is 256 bands at 8 threads and 640 bands at 12 threads, the latter also the about 1 GiB staging-buffer cap, see `crates/tenro-planewave/src/operator.rs`). The path-selection limits (256 bands at 8 threads, 640 at 12) were measured on `evo`. The limit ignores the projector count: with few projectors the split can be slower (follow-up).
+`crates/tenro-planewave/examples/time_h_large.rs` times one block application of `PlaneWaveOperator` (`H`, `S = 1`, one rank, one k group, variant (a), batch 1) on the size-M target row: a 4×4×4 supercell of the two-atom diamond Si primitive cell (128 atoms, lattice constant 5.43 Å, 135.05 bohr³ per atom), one k point at Γ, cutoff 50 Ry (25 Ha, `|G+k| <= 7.071 bohr^-1`), 640 bands, and 18 projectors per atom from the `si-paw-pbe` dataset (its six beta channels; the 13 in the target-size table is a generic estimate). The sphere has 103,379 plane waves; the FFT box is 132×132×132 (the smallest smooth box that strictly contains the sphere's difference range and the dense sphere at `pw_cutoff = 2 gk_cutoff`). The potential is the bare, unscreened ionic local potential `V_loc(G)` of the 128 Si atoms from `si-paw-pbe` (summed over the atoms, with no screening by the electron density), evaluated on the dense sphere (100 Ha) and transformed to the 132³ dense/coarse box; it is finite and reproducible from the dataset alone. The ionic `D` blocks come from the dataset's `D^ion`; the default applies `H` alone. `--overlap` applies `H` and `S` together with the overlap `q_ij` of the dataset (to compare with the `hs_*_ms` rows of SIRIUS), `--gamma` uses real orbitals on the half sphere, and `--bands N` changes the number of bands; `time_h_large` prints one more line for `--overlap` and for `--gamma`. No dataset file is stored in the repository. Steady-state allocations of one `apply` are 0 at 1, 8 and 12 threads (the 14,978 allocations previously seen at 8 threads were eliminated in issue #98). Passing `--stages` enables the operator's zero-allocation stage timer and prints per-stage medians: at 1 thread it reports a serial wall-clock split (ms and percent of total) with the per-apply median untimed remainder `stage_rest`, `stage_sum`, and `stage_total`; at more than 1 thread it labels the per-worker stage maxima as non-additive rather than presenting a wall-clock split or `stage_rest`. The default output is unchanged when `--stages` is omitted. For small band blocks at large `n_g` the nonlocal stage splits the local G rows across workers instead of splitting bands, so each worker reads only its slice of the projector table (issue #105; when the projector table is at least 4 MiB, the measured limit against the band-parallel path is 256 bands at 8 threads and 640 bands at 12 threads, the latter also the about 1 GiB staging-buffer cap, see `crates/tenro-planewave/src/nonlocal.rs`). The path-selection limits (256 bands at 8 threads, 640 at 12) were measured on `evo`. The limit ignores the projector count: with few projectors the split can be slower (follow-up).
 
 On `evo2` (job 10661, three rounds alternating `main` `082c927` against head `1b073f8`, median of the nonlocal stage in ms; CPU mask 0-11 for the 12-thread rows, same on both sides; host MHz not recorded here; 128 bands were not measured): Every measured case is faster than `main` (1.4 to 6.9 times). The 8-thread, 640-band row uses the band-parallel path. `evo2` did not compare the two paths, so whether the limit is needed there is open.
 
@@ -339,6 +339,8 @@ On `evo2` (job 10661, three rounds alternating `main` `082c927` against head `1b
 python3 scripts/fetch-datasets.py --only si-paw-pbe
 cargo run --release -p tenro-planewave --example time_h_large -- --threads 1 --warmup 1 --iters 3
 cargo run --release -p tenro-planewave --example time_h_large -- --threads 8 --warmup 1 --iters 3
+cargo run --release -p tenro-planewave --example time_h_large -- --threads 1 --warmup 1 --iters 3 --overlap
+cargo run --release -p tenro-planewave --example time_h_large -- --threads 8 --warmup 1 --iters 3 --overlap
 python3 scripts/write-large-h-case-inputs.py --workdir $HOME/work/tenro-ref/size-m-128
 python3 scripts/build-sirius-driver.py \
   --root "$HOME/.cache/tenro/reference/sirius" \
@@ -370,7 +372,7 @@ Measured on `evo2` (job 10662), comparing `tenro` `main` `e16bd23d` (without #10
 | 1 | 70.9 s | 56.2 s | 72.7 s | 1.26× |
 | 8 | 11.30 s | 8.25 s | 10.40 s | 1.37× |
 
-What each side applies: tenro applies `H` only with `S = 1` (the overlap `S` is not applied in this driver), while SIRIUS times `H` alone and `H+S` together. Compare `H` with `H`, and compare `H+S` only when tenro applies both `H` and `S`.
+What each side applies: tenro applies `H` only with `S = 1` (these rows were measured before the driver had `--overlap`), while SIRIUS times `H` alone and `H+S` together. Compare `H` with `H`, and compare `H+S` only when tenro applies both `H` and `S`.
 
 The time gate ("not above SIRIUS") is **not met** for this size (`1.26×` at 1 thread and `1.37×` at 8 threads on `H` vs `H`).
 
@@ -417,9 +419,20 @@ A buffer that holds one chunk has `(projectors of the largest chunk) x (bands of
 
 Stage-counter notes:
 - The back-projection GEMM is timed once per projector chunk with `spinor = 1` and once per atom with `spinor = 2`, and charged to `nonlocal_back_projection`.
-- In the parallel G-row split path (`nonlocal_g_split_back` in `crates/tenro-planewave/src/operator.rs`), the `nonlocal_back_projection` counter also includes the final add of the workers' `h_part` staging buffers into `H`, but excludes their zero-fill (affects parallel timings only).
+- In the parallel G-row split path (`back_g_range` in `crates/tenro-planewave/src/nonlocal.rs`), the `nonlocal_back_projection` counter also includes the final add of the workers' `h_part` staging buffers into `H`, but excludes their zero-fill (affects parallel timings only).
 - At more than 1 thread, `stage_sum_non_additive` sums the named stage counters rather than the wall total, so it excludes thread fork/join and the `P_G > 1` column reduction (while `stage_nonlocal_wall` reports the enclosing nonlocal interval).
 - In serial mode (`threads == 1`), untimed nonlocal dispatch overhead lands in `stage_rest`.
+
+**H and S, and real Γ (step 2b.2).** With an overlap metric, `P = B^H psi` is formed once and used for `H += B (D P)` and `S += B (q P)`; the additional cost of `S` is one more small product per atom and one more back projection. Local measurement on one workstation (i9-13900HX, pinned with `taskset`, 128 atoms, 132³ box, `--warmup 1`, medians of 2 or 3 iterations, 0 steady-state allocations); these are not the `evo2` rows of the time gate, which are still to be measured:
+
+| Threads | Bands | Mode | `H` | `H+S` | `H+S` / `H` |
+|---:|---:|---|---:|---:|---:|
+| 1 | 64 | full sphere | 12.3 s | 16.8 s | 1.36 |
+| 1 | 64 | real Γ | 4.44 s | 5.63 s | 1.27 |
+| 8 | 640 | full sphere | 19.7 s | 25.2 s | 1.28 |
+| 8 | 640 | real Γ | 8.11 s | 10.97 s | 1.35 |
+
+`H` alone on the full sphere did not change with this step: 19.5 to 19.6 s before and 19.6 to 19.7 s after at 8 threads and 640 bands, 12.3 to 12.4 s before and 12.2 to 12.6 s after at 1 thread and 64 bands.
 
 #### SIRIUS timer trees (`evo2` job 10852)
 
